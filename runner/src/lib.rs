@@ -149,13 +149,7 @@ impl DispatchV1 {
                 .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
             || repository != request.repository
             || golem != request.golem
-            || request.golem.is_empty()
-            || request.golem.len() > 64
-            || !request.golem.bytes().all(|byte| {
-                byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_".contains(&byte)
-            })
-            || request.golem == "_golems"
-            || ["stop", "seat", "help"].contains(&request.golem.to_ascii_lowercase().as_str())
+            || !router::valid_golem_name(&request.golem)
             || request.head_sha.len() != 40
             || !request
                 .head_sha
@@ -993,6 +987,8 @@ mod tests {
         }
         for (golem, accepted) in [
             ("lower_09-name", true),
+            ("security", true),
+            ("copilot-instructions", false),
             ("_", true),
             ("-hello", true),
             ("Upper", false),

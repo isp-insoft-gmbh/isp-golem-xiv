@@ -83,8 +83,32 @@ pub fn valid_delivery(delivery: &str) -> bool {
         })
 }
 
+// Exact stems of reserved .md files, never case-folded: security.md is a golem.
+fn reserved_golem_stem(name: &str) -> bool {
+    matches!(
+        name,
+        "_golems"
+            | "AGENTS"
+            | "CLAUDE"
+            | "GEMINI"
+            | "README"
+            | "CONTRIBUTING"
+            | "CHANGELOG"
+            | "CODE_OF_CONDUCT"
+            | "SECURITY"
+            | "LICENSE"
+            | "SUPPORT"
+            | "copilot-instructions"
+    )
+}
+
 #[must_use]
 pub fn valid_golem_name(name: &str) -> bool {
+    valid_recorded_golem_name(name) && !reserved_golem_stem(name)
+}
+
+// Old audits and cursors can still contain a formerly runnable name.
+fn valid_recorded_golem_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && name
@@ -349,6 +373,9 @@ pub fn parse_golem(name: &str, document: &str) -> Golem {
     };
     if !valid_golem_name(name) {
         golem.errors.push("invalid or reserved golem name".into());
+        if reserved_golem_stem(name) {
+            return golem;
+        }
     }
     if document.len() > FILE_BYTES_MAX {
         golem.errors.push("golem exceeds 64 KiB".into());
@@ -535,12 +562,16 @@ pub const DASHBOARD_MARKER: &str = "<!-- isp-golem-xiv kind=dashboard -->";
 
 /// Exactly the files of the onboarding pull request.
 #[must_use]
-pub fn onboarding_files() -> [(&'static str, String); 2] {
+pub fn onboarding_files() -> [(&'static str, String); 3] {
     [
         (".golems/_golems.md", format!("{HOUSE_RULES}\n")),
         (
             ".golems/hello.md",
             "---\n---\nLook around this repository and reply with what you see: its purpose, layout, toolchain, and how to build and test it.\nChange nothing in the repository.\n".into(),
+        ),
+        (
+            ".golems/AGENTS.md",
+            "When editing golem definitions, use the [golem authoring index](https://isp-insoft-gmbh.github.io/isp-golem-xiv/llms.txt).\n".into(),
         ),
     ]
 }
@@ -557,6 +588,7 @@ pub fn onboarding_body(toolchain: Option<&str>) -> String {
         String::new(),
         "**House rules.** `.golems/_golems.md` holds rules every golem in this repository follows, like a briefing; edit it to describe how work is done here.".to_owned(),
         "`.golems/hello.md` is a first golem that changes nothing and reports what it sees.".to_owned(),
+        "`.golems/AGENTS.md` links to the authoring guide for coding agents editing definitions.".to_owned(),
         String::new(),
         format!("**Toolchain.** {toolchain}"),
         String::new(),

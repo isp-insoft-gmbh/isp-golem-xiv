@@ -488,11 +488,15 @@ fn dashboard_refusals_answer_the_person_with_marker_and_remedy() {
 }
 
 #[test]
-fn onboarding_adds_exactly_house_rules_and_hello_and_explains_toolchain_and_seat() {
+fn onboarding_adds_house_rules_hello_and_authoring_guidance_and_explains_toolchain_and_seat() {
     let files = router::onboarding_files();
     assert_eq!(
         files.each_ref().map(|(path, _)| *path),
-        [".golems/_golems.md", ".golems/hello.md"]
+        [
+            ".golems/_golems.md",
+            ".golems/hello.md",
+            ".golems/AGENTS.md"
+        ]
     );
     assert_eq!(files[0].1.trim(), router::HOUSE_RULES);
     let hello = parse_golem("hello", &files[1].1);

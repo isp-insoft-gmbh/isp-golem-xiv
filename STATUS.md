@@ -23,6 +23,13 @@ Oliver decided that 1.0 is the next `v<n>` release after these land, each as its
 v26 is the 1.0 milestone release; Codex/OpenAI and Pi/OpenAI passed live fixture canaries in approved writable disposable workspaces.
 Claude Code/Anthropic remains inconclusive: its check was queued with no matching run or reply observed before verified test-repository cleanup ([EVIDENCE.md](EVIDENCE.md#2026-11-26-v26-live-harness-canaries)).
 
+## Local authoring fix (2026-12-03)
+
+Branch `fix/golem-authoring-index` adds the Pages authoring index, a third starter file for developers' coding agents, and exact reserved filenames at discovery and runner validation.
+Existing starter PRs are not changed; `security.md` remains a valid golem filename.
+[Local verification](EVIDENCE.md#2026-12-03-golem-authoring-index-and-reserved-definitions) passed; the changes are not published or deployed.
+Live acceptance for the new starter set is pending approval.
+
 ## Open gaps
 
 - The admin UI separates Operations and Repositories, with an owner-only Queue, exact pending cancellation, and Verify and release for already bound runs with terminal proof and a verified check or audit.

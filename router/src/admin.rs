@@ -3,7 +3,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    OPS, OUTCOMES, PROVIDERS, valid_delivery, valid_golem_name, valid_login, valid_repository,
+    OPS, OUTCOMES, PROVIDERS, valid_delivery, valid_login, valid_recorded_golem_name,
+    valid_repository,
 };
 
 pub const PAGE_SIZE: u64 = 10;
@@ -129,7 +130,7 @@ impl Audit {
             || !valid_delivery(&audit.generation)
             || !sha(&audit.request_tag)
             || !valid_repository(&audit.repository)
-            || !valid_golem_name(&audit.golem)
+            || !valid_recorded_golem_name(&audit.golem)
             || audit.repository_id == 0
             || audit.check_run_id == 0
             || !matches!(

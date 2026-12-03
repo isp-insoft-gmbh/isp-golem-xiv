@@ -215,6 +215,13 @@ The once-per-repository claim `golem-onboarding/<repository id>` is reused; unre
 
 Log: 2026-11-18 "Starter PRs require an explicit UI request"; 2026-11-11 "Onboarding and dashboard on push"
 
+### Authoring guidance is not a golem definition
+
+New starter PRs include a minimal `.golems/AGENTS.md` linking the public handbook's plain-text authoring index.
+A small exact, case-sensitive set of Markdown filenames is reserved before definition discovery; existing lowercase names such as `security` remain valid except the explicitly reserved `copilot-instructions`.
+
+Log: 2026-12-03 "Separate authoring guidance from runtime definitions"
+
 ### The dashboard issue is kept current on push
 
 The **Golems** issue is found by App author, title and hidden marker, created and pinned once, and patched only when its rendered body changes.
@@ -690,6 +697,15 @@ Log: 2026-11-20 "One definition per scan bound; ignored outputs never publish"
 ## Log
 
 New dated entries go here, newest first.
+
+### 2026-12-03: Separate authoring guidance from runtime definitions
+
+Oliver approved the third starter file, `.golems/AGENTS.md`, for developers' coding agents; keep the two existing starter files and their runtime behavior unchanged.
+Update only `onboarding.files` in the acceptance contract; the judge still checks the exact file set for a newly created PR.
+Return verified historical starter PRs as-is, whether open or closed.
+Reserve only the exact filenames listed in SPEC; do not case-fold or use suffix patterns that would hide `security.md` or similar definitions.
+Former `copilot-instructions` golems require a manual rename and updated invocations; do not rewrite stored audit or scheduling records or target repositories.
+Validate the root `llms.txt` and its chapter links before the existing Pages workflow uploads the build.
 
 ### 2026-11-27: Group operator lists by resource and setup state
 

@@ -45,6 +45,7 @@ let headReference;
 let headStatus = 200;
 state.headReads = [];
 state.contentRefs = [];
+state.definitionReads = [];
 state.fullCommitReads = 0;
 const metadata = name => ({id:name === repository ? 99 : name === repository2 ? 100 : 101, full_name:name, default_branch:defaultBranch, topics:[]});
 let installed = true;
@@ -163,7 +164,9 @@ async function github(request) {
     const targetFiles = repositoryFiles.get(target) ?? new Map();
     if (path === `/repos/${target}/contents/.golems`) {state.contentRefs.push(url.searchParams.get('ref')); return answer(200, [...targetFiles].map(([name,content]) => ({name,type:'file',size:Buffer.byteLength(content)})));}
     if (path.startsWith(`/repos/${target}/contents/.golems/`)) {
-      const content = targetFiles.get(path.split('/').at(-1));
+      const name = path.split('/').at(-1);
+      state.definitionReads.push(name);
+      const content = targetFiles.get(name);
       return content === undefined ? answer(404,{}) : answer(200,{type:'file',encoding:'base64',content:Buffer.from(content).toString('base64')});
     }
   }
@@ -278,6 +281,7 @@ async function tick(timestamp) {
   assert.ok(state.calls-before <= 50, `scheduled batch used ${state.calls-before} calls`);
 }
 const cursorPath = `/repos/${ops}/contents/scheduler-v2.json`;
+const authoringFiles = ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md', 'README.md', 'CONTRIBUTING.md', 'CHANGELOG.md', 'CODE_OF_CONDUCT.md', 'SECURITY.md', 'LICENSE.md', 'SUPPORT.md', 'copilot-instructions.md'];
 const cursor = () => JSON.parse(Buffer.from(state.documents.get(cursorPath).content, 'base64'));
 async function eventually(condition, description) {
   for (let attempt = 0; attempt < 200; attempt++) {if (condition()) return; await sleep(25);}
@@ -498,12 +502,41 @@ try {
   assert.match(validation.output.summary, /^- `broken`: .*schedule/m);
   assert.match(validation.output.summary, /^- `hello`: valid$/m);
   assert.match(validation.output.summary, /^- `stop`: /m);
-  state.pullFiles = [{filename:'.golems/hello.md'}];
+  state.pullFiles = ['security.md', ...authoringFiles].map(name => ({filename:`.golems/${name}`}));
+  const beforeAuthoringReads = state.definitionReads.length;
   const savedBroken = files.get('broken.md'), savedStop = files.get('stop.md');
   files.delete('broken.md'); files.delete('stop.md');
+  for (const filename of authoringFiles) files.set(filename, 'Repository guidance, not a golem.');
+  files.set('security.md', '---\ntimeout: 10m\n---\nReview dependency advisories and report affected versions without changing files.');
+  files.set('security-notes.md', '---\n---\nSummarize dependency update notes.');
   assert.equal((await deliver('v2-pr-valid', {...pullEvent, action:'synchronize'}, true, false, 'pull_request')).status, 200);
   await eventually(() => validations().length === 2, 'validation check on synchronize');
   assert.equal(validations()[1].conclusion, 'success');
+  assert.match(validations()[1].output.summary, /^- `security`: valid$/m);
+  assert.doesNotMatch(validations()[1].output.summary, /copilot-instructions|AGENTS|SECURITY/);
+  const compatibilityIndex = () => worker.dispatchFetch(`${base}/v1/repos/${repository}/golems`, auth);
+  files.set('Security.md', '---\n---\nMixed-case file is not an alias.');
+  assert.deepEqual((await (await compatibilityIndex()).json()).golems.map(g => [g.name, g.errors.length === 0]),
+    [['Security', false], ['hello', true], ['late', true], ['security', true], ['security-notes', true]]);
+  files.delete('Security.md');
+  // Valid-looking reserved content must still be refused, not merely fail YAML validation.
+  files.set('copilot-instructions.md', '---\n---\nThis reserved file must not run.');
+  const beforeReserved = state.queue.length;
+  const beforeReservedReply = state.comments.length;
+  assert.equal((await deliver('v2-reserved-name', payload('member', '@isp-golem-xiv copilot-instructions'))).status, 202);
+  await eventually(() => state.comments.length > beforeReservedReply, 'reserved name refused');
+  assert.match(state.comments.at(-1), /kind=refused reason=unknown-golem/);
+  assert.equal(state.queue.length, beforeReserved);
+  assert.equal((await deliver('v2-security-name', payload('member', '@isp-golem-xiv security'))).status, 202);
+  await eventually(() => state.queue.some(r => r.golem === 'security'), 'lowercase security golem admitted');
+  assert.equal(state.queue.at(-1).timeout_seconds, 600);
+  assert.deepEqual(state.definitionReads.slice(beforeAuthoringReads).filter(name => authoringFiles.includes(name)), []);
+  const padding = Array.from({length:100-files.size}, (_, i) => `note-${i}.txt`);
+  for (const name of padding) files.set(name, 'Not a definition.');
+  assert.equal((await compatibilityIndex()).status, 200, '100 directory entries are allowed');
+  files.set('overflow.txt', 'Not a definition.');
+  assert.equal((await compatibilityIndex()).status, 502, '101 directory entries fail even when most are not definitions');
+  for (const name of [...padding, 'overflow.txt', ...authoringFiles, 'security.md', 'security-notes.md']) files.delete(name);
   files.set('broken.md', savedBroken); files.set('stop.md', savedStop);
   // Onboarding is an explicit write action, never a push/install side effect.
   const o = state.onboard;
@@ -529,7 +562,7 @@ try {
     assert.equal(starterPreview.pull.base, 'trunk');
     assert.match(starterPreview.pull.body, /`mise\.toml`/);
     assert.match(starterPreview.pull.body, /`@isp-golem-xiv seat`/);
-    assert.equal(starterPreview.files.length, 2);
+    assert.equal(starterPreview.files.length, 3);
     assert.deepEqual(state.previewWrites, []);
   } finally { state.readOnlyPreview = false; }
   const requestOnboarding = (headers = {Authorization:'Bearer valid-fixture-token'}, body = {repository:onboardRepo}) => worker.dispatchFetch(`${base}/v1/admin/onboarding`,{method:'POST',headers:{'Content-Type':'application/json',...headers},body:JSON.stringify(body)});
@@ -539,6 +572,20 @@ try {
   assert.equal((await requestOnboarding(undefined,{repository:onboardRepo,extra:true})).status,400);
   for(const type of ['text/plain','application/jsonx']) assert.equal((await requestOnboarding({Authorization:'Bearer valid-fixture-token','Content-Type':type})).status,415);
   assert.equal((await requestOnboarding(undefined,{repository:'x'.repeat(600)})).status,413);
+  // A historical (possibly unsolicited) starter has two files and no durable claim.
+  o.pulls.push({title:'Enable golems', head:'golems/enable', base:'trunk'});
+  const historicUrl = `https://github.com/${onboardRepo}/pull/1`;
+  for (const state of ['open', 'closed']) {
+    o.pullState = state;
+    assert.deepEqual(await (await previewOnboarding()).json(), {existing:historicUrl});
+    assert.deepEqual(await (await requestOnboarding()).json(), {url:historicUrl,created:false});
+    assert.equal(o.pullState, state);
+  }
+  assert.equal(o.pulls.length, 1);
+  assert.deepEqual(o.writes, []);
+  assert.deepEqual(o.branches, []);
+  assert.equal(state.refs.has('refs/tags/golem-onboarding/150'), false);
+  o.pulls.pop(); o.pullState = null;
   o.permission='read';
   assert.equal((await requestOnboarding()).status,403,'read/triage access cannot request repository writes');
   o.permission='admin'; o.archived=true;
@@ -582,7 +629,8 @@ try {
   assert.match(o.pulls[0].body, /`mise\.toml`/);
   assert.match(o.pulls[0].body, /`@isp-golem-xiv seat`/);
   assert.deepEqual(o.branches, [{ref:'refs/heads/golems/enable', sha:head}]);
-  assert.deepEqual(o.writes.map(w => w.path).sort(), ['.golems/_golems.md', '.golems/hello.md']);
+  assert.deepEqual(o.writes.map(w => w.path).sort(), ['.golems/AGENTS.md', '.golems/_golems.md', '.golems/hello.md']);
+  assert.match(o.writes.find(w => w.path === '.golems/AGENTS.md').content, /https:\/\/isp-insoft-gmbh\.github\.io\/isp-golem-xiv\/llms\.txt/);
   assert.ok(o.writes.every(w => w.branch === 'golems/enable'), 'files only on the onboarding branch');
   assert.equal(o.writes.find(w => w.path === '.golems/_golems.md').content.trim(), 'You are a golem working unattended in this repository.');
   assert.ok(state.refs.has('refs/tags/golem-onboarding/150'), 'durable once-per-repository claim');
@@ -597,6 +645,9 @@ try {
   assert.equal(o.pins[0], board.node_id);
   for (const heading of ['Golems', 'Disabled', 'Talk to golems', 'Seats']) assert.match(board.body, new RegExp(`^## ${heading}$`, 'm'));
   assert.match(board.body, /^- `hello`: Look around this repository/m);
+  const enabledSection = board.body.split('## Golems\n')[1].split('\n## Disabled\n')[0];
+  assert.deepEqual([...enabledSection.matchAll(/^- `([^`]+)`:/gm)].map(match => match[1]), ['hello']);
+  assert.doesNotMatch(board.body, /AGENTS|_golems\.md/);
   assert.match(board.body, /^- @member: `anthropic`$/m);
   assert.match(board.body, /^- GONE_PERSON: `openai-codex`$/m, 'seats of people who left are reported');
   assert.ok(!board.body.includes('APP_PRIVATE_KEY'), 'non-seat secret names never shown');
@@ -660,8 +711,10 @@ try {
   assert.equal(state.queue.at(-1).actor_login,'dependabot[bot]');
   const fallback = {...event,sender:{id:43,login:'noseat',type:'User'}};
   assert.equal((await deliver('v2-fallback',fallback,true,false,'issues')).status,200);
-  await eventually(() => state.queue.length === 3,'member without seat falls back to owner');
-  assert.equal(state.queue.at(-1).seat_login,'member');
+  const ownerFallbackId = deliveryId(`event-v2/${deliveryId('v2-fallback')}/event`);
+  const ownerFallback = () => state.queue.find(req => req.delivery_id === ownerFallbackId);
+  await eventually(ownerFallback,'member without seat falls back to owner');
+  assert.equal(ownerFallback().seat_login,'member');
   // Twenty matching definitions exceed a single Worker batch. Persist, restart,
   // then prove every definition gets exactly one admission rather than disappearing.
   await sleep(100);
@@ -726,6 +779,9 @@ try {
   // Daily cursor survives Worker restart and installation page reordering.
   files.clear();
   for(const name of ['alpha','zeta']) files.set(`${name}.md`,'---\nschedule: daily\nowner: member\n---\nScheduled task.');
+  // Twenty definitions remain discoverable with a reserved file present.
+  files.set('AGENTS.md', 'Authoring notes.');
+  for (let i=0;i<18;i++) files.set(`zz-manual-${i}.md`, '---\n---\nManual task.');
   repositoryFiles.set(repository2,new Map([['beta.md','---\nschedule: daily\nowner: member\n---\nSecond repo task.']]));
   installation = [metadata(repository),metadata(repository2)];
   const day = Date.UTC(2026,10,6,12);
@@ -753,7 +809,7 @@ try {
   assert.equal(state.queue.filter(req => req.delivery_id === rejectedSchedule.delivery_id).length,1,'scheduled admission occurs exactly once');
   assert.equal(state.queue.at(-1).repository,repository);
   assert.equal(state.queue.at(-1).golem,'alpha','selected occurrence cannot move with installation page');
-  for(let i=3;i<23;i++) await tick(day+i*60_000);
+  for(let i=3;i<40 && !cursor().done;i++) await tick(day+i*60_000);
   const scheduled = state.queue.filter(req => req.trigger === 'schedule').slice(scheduledBefore);
   assert.equal(scheduled.length,3,'reordered installation does not skip remaining eligible definitions');
   assert.deepEqual(new Set(scheduled.map(req => `${req.repository}/${req.golem}`)),new Set([`${repository}/alpha`,`${repository}/zeta`,`${repository2}/beta`]));
@@ -762,7 +818,6 @@ try {
   assert.equal(state.dispatches.length,directDispatches,'all v2 dispatch ownership remains outside Rust');
   const oldScheduleIds = scheduled.map(req => req.delivery_id);
   const attemptsBeforeSweep = new Map(oldScheduleIds.map(id => [id,state.enqueueAttempts.filter(req => req.delivery_id === id).length]));
-  for(let i=23;i<40 && !cursor().done;i++) await tick(day+i*60_000);
   assert.equal(cursor().done,true,'daily scan converges before repository is added');
   const checksBeforeLate = state.checks.length;
   repositoryFiles.set(repository3,new Map([['late.md','---\nschedule: daily\nowner: member\n---\nLate repository task.']]));
@@ -780,6 +835,21 @@ try {
   assert.ok(oldScheduleIds.every(id => state.enqueueAttempts.filter(req => req.delivery_id === id).length === attemptsBeforeSweep.get(id)),'rescan never retries completed daily occurrences, including previously retried admissions');
   assert.ok(oldScheduleIds.every(id => state.queue.filter(req => req.delivery_id === id).length === 1),'completed occurrences are not readmitted');
   assert.equal(state.checks.length,checksBeforeLate+1,'completed occurrences are not prepared again');
+  // A scheduler selection persisted before the rename rule must advance without a file fetch.
+  const cursorBeforeRename = cursor();
+  const renameMinute = day/60_000+111;
+  cursorBeforeRename.selected = {
+    repository, repository_id:99, golem:'copilot-instructions', definition_sha:head, minute:renameMinute,
+  };
+  state.documents.get(cursorPath).content = Buffer.from(JSON.stringify(cursorBeforeRename)).toString('base64');
+  files.set('copilot-instructions.md', '---\nschedule: daily\nowner: member\n---\nPreviously eligible task.');
+  const beforeRenamedReads = state.definitionReads.length;
+  const beforeRenamedChecks = state.checks.length;
+  await tick(renameMinute*60_000);
+  assert.equal(cursor().selected, null);
+  assert.equal(cursor().after, 'copilot-instructions');
+  assert.ok(!state.definitionReads.slice(beforeRenamedReads).includes('copilot-instructions.md'));
+  assert.equal(state.checks.length, beforeRenamedChecks);
   // v2 mention admission rejection must not strand valid mention; restart retries exact check/request.
   state.rejectNextEnqueue = 1;
   const mentionDeliveryId = deliveryId('v2-mention-reject');
@@ -854,7 +924,7 @@ try {
   assert.equal(state.checks.filter(c=>c.name==='golem/echo').length,echoChecksBeforeOld,'unprepared invalid context never creates a check');
   assert.ok(!state.queue.some(r=>r.delivery_id===deliveryId(`event-v2/${oldEventId}/echo`)),'invalid old work never admits a native request');
   // At the golem limit in a private repository, upkeep must not exhaust the event golem's budget.
-  o.golems = new Map([['_golems.md', 'Rules.'], ...Array.from({length:19}, (_, i) => [`g${i}.md`, '---\n---\nTask.']), ['pusher.md', '---\ntriggers: [push]\nowner: member\n---\nOn push.']]);
+  o.golems = new Map([['_golems.md', 'Rules.'], ['AGENTS.md', 'Authoring notes.'], ...Array.from({length:19}, (_, i) => [`g${i}.md`, '---\n---\nTask.']), ['pusher.md', '---\ntriggers: [push]\nowner: member\n---\nOn push.']]);
   const callsBeforeFull = state.calls;
   assert.equal((await deliver('v2-onboard-full', push, true, false, 'push')).status, 200);
   const enqueued = () => state.queue.some(r => r.repository === onboardRepo && r.golem === 'pusher' && r.trigger === 'event');
