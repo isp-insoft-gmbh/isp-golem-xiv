@@ -36,6 +36,22 @@ Two `ci` runs of commit `2ff1fa3` on different Blacksmith machines (run 45377744
 
 New dated proofs go here, newest first.
 
+### 2026-12-03: Golem authoring index and reserved definitions
+
+The pre-fix Worker failed the validation regression for reserved Markdown, and the pre-fix native request parser admitted `copilot-instructions` when the test expected rejection.
+The pinned Rust 1.99.1 Worker build, script tests, and WSL Workerd suite passed.
+The fixture in [router/tests/worker.mjs](router/tests/worker.mjs) checked the three actual starter branch writes and the dashboard listing only `hello` after simulated merge.
+It returned an existing starter PR without edits in both open and closed states.
+It also checked ordinary and scheduled discovery with 20 golems plus `AGENTS.md`, the separate directory limit, reserved content not fetched, a persisted schedule selection safely skipped, and an admitted mention of lowercase `security` next to `SECURITY.md`.
+Pinned Rust 1.99.1 workspace tests passed (193 tests, two existing ignores), including runner request acceptance for `security` and rejection for `copilot-instructions`.
+Pinned host and Wasm Clippy passed with warnings denied.
+The contract parsed and the local exact-set comparison distinguished the historical two paths from the approved three; this was not a live run of `accept.nu`.
+
+`mise run book` built the Pages upload directory from real public release and CI inputs.
+A loopback GET at `/isp-golem-xiv/llms.txt` returned 200 as `text/plain` with the exact source bytes.
+Its four canonical absolute links resolved to the expected built chapters, and each public chapter URL returned 200.
+The deployed index URL still returned an HTML 404; no Pages publication, router deployment, runner release, target PR, or seat run was performed.
+
 ### 2026-11-27: Grouped Queue and Repositories refinement
 
 The rebuilt Worker passed `mise run test-worker`, including 119 SQLite coordinator scenarios; backend code and authorization are unchanged from the guarded Queue implementation.

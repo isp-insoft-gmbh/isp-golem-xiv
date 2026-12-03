@@ -74,6 +74,12 @@ No repository allowlist, rollout topic, or activation flag is required.
 House rules contain only what applies to golems and not to humans, because harnesses already load the repository's own instructions.
 
 Each `.golems/<name>.md` has frontmatter followed by the task in plain prose.
+Names are 1 to 64 lowercase ASCII letters, digits, hyphens, or underscores, with the literal lowercase `.md` extension.
+Discovery ignores the following exact, case-sensitive filenames before counting definitions or reading their content: `_golems.md`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `README.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `LICENSE.md`, `SUPPORT.md`, and `copilot-instructions.md`.
+Those files cannot be invoked as golems or fail definition validation.
+Lowercase `security.md`, `readme.md`, `agents.md`, and similar valid names remain definitions; mixed-case variants such as `Security.md` remain invalid, not aliases.
+Rename a former `copilot-instructions` golem and update its invocations to keep using it.
+The [authoring guide](https://isp-insoft-gmbh.github.io/isp-golem-xiv/write.html) explains how to write and validate a definition.
 
 | Field | Meaning |
 |---|---|
@@ -183,10 +189,11 @@ Every surface answers three questions: what can I do here, whose seat pays, what
    A signed-in organization member with repository write access may optionally choose **Create starter PR** for a repository without `.golems/` on the admin page.
    Only that explicit request opens **Enable golems**; no subscription seat or agent run is used.
 3. It adds `.golems/_golems.md` with a single line, `You are a golem working unattended in this repository.`, and `.golems/hello.md`, a golem that changes nothing and reports what it sees.
+   It also adds `.golems/AGENTS.md` with a [link for coding agents editing definitions](https://isp-insoft-gmbh.github.io/isp-golem-xiv/llms.txt).
 4. The description explains how house rules work, shows whether the repository has a toolchain description, and tells readers to check their seat with `@isp-golem-xiv seat`.
 5. Repeated requests return the existing starter pull request, including a closed one, without duplicating or reopening it.
    Merging enables golems; closing leaves the repository alone until someone adds `.golems/`.
-   Existing unsolicited starter pull requests are not changed automatically.
+   Existing starter pull requests, including historical unsolicited ones with only two files, are not amended.
 
 ### Dashboard issue
 

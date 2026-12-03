@@ -1,0 +1,18 @@
+# isp-golem-xiv
+
+> Author golem definitions for GitHub repositories with the isp-golem-xiv App installed.
+
+This index is for coding agents editing definitions, not instructions for unattended runs.
+Put one task in each `.golems/<name>.md` with YAML frontmatter between `---` lines.
+Use a lowercase name, for example `security.md`; consult the authoring guide for the exact reserved filenames.
+Keep runtime house rules in `.golems/_golems.md`, not in `.golems/AGENTS.md`.
+Start with a manual golem unless unattended triggers and a paying `owner` are intended.
+For a golem that proposes changes, choose a `verify` command that proves the result without modifying the workspace.
+Review `golems/validate` on the pull request before merging.
+
+## Author and review
+
+- [Write a golem](https://isp-insoft-gmbh.github.io/isp-golem-xiv/write.html): Filename rules, a working example, frontmatter, triggers, and verification.
+- [Enable a repository](https://isp-insoft-gmbh.github.io/isp-golem-xiv/enable.html): App installation, starter files, and validation.
+- [Run and troubleshoot](https://isp-insoft-gmbh.github.io/isp-golem-xiv/run.html): Manual invocation, results, and refusals.
+- [Seats and cost](https://isp-insoft-gmbh.github.io/isp-golem-xiv/seats.html): Who pays, harness selection, and fallback.

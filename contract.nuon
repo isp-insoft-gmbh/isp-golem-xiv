@@ -114,7 +114,7 @@
   onboarding: {
     title: "Enable golems"
     house_rules: "You are a golem working unattended in this repository."
-    files: [".golems/_golems.md" ".golems/hello.md"]
+    files: [".golems/_golems.md" ".golems/hello.md" ".golems/AGENTS.md"]
   }
 
   dashboard: {

@@ -8,8 +8,8 @@ No repository allowlist, activation flag, local runner, or repository workflow i
 Pushes and App installation never open starter pull requests.
 For optional starter files, sign in at `/admin`, find the repository, and choose **Create starter PR**.
 Organization membership and repository write access are required; no subscription seat is needed.
-Repeated requests link the existing PR, even when closed; they never reopen or duplicate it.
-Review and merge that pull request to add the house rules and `hello` golem.
+Repeated requests link the existing PR, even when closed or created before the authoring link was added; they never amend, reopen, or duplicate it.
+Review and merge a new starter PR to add runtime house rules, the `hello` golem, and a `.golems/AGENTS.md` link to the [authoring index](https://isp-insoft-gmbh.github.io/isp-golem-xiv/llms.txt).
 The App creates and pins **Golems**, the repository dashboard.
 Keep repository tool requirements in its own mise configuration; harnesses load repository context, skills, hooks and other project configuration natively.
 Repository hooks and MCP servers run inside the agent sandbox and can access its provider sign-in, so review them before enabling a repository.

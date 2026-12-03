@@ -1,10 +1,11 @@
 import { execFileSync } from "node:child_process";
-import { appendFileSync, cpSync, existsSync, mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 const repository = "isp-insoft-gmbh/isp-golem-xiv";
 const github = `https://github.com/${repository}`;
+const pages = "https://isp-insoft-gmbh.github.io/isp-golem-xiv/";
 
 function gh(...args) {
   try {
@@ -100,6 +101,22 @@ function successfulCiJob(run) {
   return String(job.id);
 }
 
+// mdBook copies non-chapter assets; verify the exact output the Pages job uploads.
+function verifyAuthoringIndex(source, destination) {
+  const index = readFileSync(join(destination, "llms.txt"));
+  if (!index.equals(readFileSync(join(source, "src", "llms.txt"))) || !index.toString().startsWith("# isp-golem-xiv\n")) {
+    throw new Error("Missing plain-text authoring index at the book root");
+  }
+  const links = [...index.toString().matchAll(/^- \[[^\]\n]+\]\(([^)\n]+)\)/gm)].map(([, url]) => url);
+  if (!links.includes(`${pages}write.html`)) throw new Error("Authoring index must link to the authoring guide");
+  for (const url of links) {
+    const page = url.slice(pages.length);
+    if (!url.startsWith(pages) || !/^[a-z-]+\.html$/.test(page) || !statSync(join(destination, page), { throwIfNoEntry: false })?.isFile()) {
+      throw new Error(`Authoring index link does not resolve in the public book: ${url}`);
+    }
+  }
+}
+
 const [argument, ...rest] = process.argv.slice(2);
 if (!argument || rest.length) throw new Error("Usage: mise run book -- <new-output-directory>");
 const destination = resolve(argument);
@@ -115,6 +132,7 @@ try {
   appendFileSync(join(book, "src", "release.md"), releasePage());
   appendFileSync(join(book, "src", "reports.md"), reportsPage());
   execFileSync("mdbook", ["build", book, "--dest-dir", destination], { stdio: "inherit" });
+  verifyAuthoringIndex(book, destination);
 } finally {
   rmSync(book, { recursive: true, force: true });
 }

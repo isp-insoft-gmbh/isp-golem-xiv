@@ -54,7 +54,7 @@ The GitHub App is installed on every repository of the organization, so nothing 
 2. Add `.golems/<name>.md` to a repository; [SPEC.md](SPEC.md#the-golems-interface) lists every frontmatter field.
 3. Comment `@isp-golem-xiv <name>` on an issue or pull request, followed by your instruction.
 
-If you would rather start from a template, sign in at [/admin](https://isp-golem-xiv.isp-insoft-gmbh.workers.dev/admin) and choose **Create starter PR** for a repository you can write to: it adds house rules and a `hello` golem for review.
+If you would rather start from a template, sign in at [/admin](https://isp-golem-xiv.isp-insoft-gmbh.workers.dev/admin) and choose **Create starter PR** for a repository you can write to: it adds house rules, a `hello` golem, and a link for coding agents to the [authoring index](https://isp-insoft-gmbh.github.io/isp-golem-xiv/llms.txt).
 
 ## Talking to golems
 

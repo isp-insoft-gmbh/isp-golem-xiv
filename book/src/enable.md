@@ -8,8 +8,9 @@ You do not need a repository workflow, a local runner, or an activation flag.
 
 Sign in to the [organization dashboard](https://isp-golem-xiv.isp-insoft-gmbh.workers.dev/admin) and choose **Create starter PR** for a repository you can write to.
 You must be an organization member, but creating the pull request does not use a seat.
-Review and merge the pull request to add house rules and a `hello` golem that reports what it sees without changing files.
-Asking again returns the existing pull request, even if it was closed.
+Review and merge the pull request to add `.golems/_golems.md` for runtime house rules, `.golems/hello.md` for a golem that reports what it sees without changing files, and `.golems/AGENTS.md` for a link to the [authoring index](llms.txt).
+Asking again returns the existing pull request, even if it was closed or predates the authoring link.
+The App does not amend or reopen it.
 
 The App opens and pins a **Golems** issue with the definitions and their latest results.
 A pull request that changes `.golems/` receives the `golems/validate` check.

@@ -114,6 +114,15 @@ impl Drop for AbortOnDrop {
     }
 }
 
+// Only definition candidates count against GOLEMS_MAX, not every directory entry.
+fn candidate_name(entry: &Value) -> Option<&str> {
+    entry
+        .get("name")?
+        .as_str()?
+        .strip_suffix(".md")
+        .filter(|name| !crate::reserved_golem_stem(name))
+}
+
 struct Github {
     token: String,
     requests: Cell<u32>,
@@ -240,28 +249,17 @@ impl Github {
         if entries.len() > 100 {
             return Err(failure("golem directory entry limit exceeded"));
         }
-        // The repository interface names lowercase `.md` files, not OS extensions.
-        #[allow(clippy::case_sensitive_file_extension_comparisons)]
         let candidates: Vec<_> = entries
             .iter()
-            .filter(|entry| {
-                entry
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .is_some_and(|name| name.ends_with(".md") && name != "_golems.md")
-            })
+            .filter_map(|entry| candidate_name(entry).map(|name| (entry, name)))
             .collect();
         if candidates.len() > GOLEMS_MAX {
             return Err(failure("golem count limit exceeded"));
         }
         let mut golems = Vec::with_capacity(candidates.len());
-        for entry in candidates {
-            let filename = string(entry, "name")?;
-            let name = filename
-                .strip_suffix(".md")
-                .ok_or_else(|| failure("invalid golem filename"))?;
+        for (entry, name) in candidates {
             // Unsafe names are reported without interpolating them into URLs.
-            if !filename
+            if !name
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
                 || entry.get("type").and_then(Value::as_str) != Some("file")
@@ -288,6 +286,9 @@ impl Github {
     }
 
     async fn golem(&self, repository: &str, sha: &str, name: &str) -> Result<Option<Golem>> {
+        if crate::reserved_golem_stem(name) {
+            return Ok(None);
+        }
         let (status, file) = self
             .call(
                 Method::Get,
@@ -349,16 +350,7 @@ impl Github {
             .as_array()
             .filter(|entries| entries.len() <= 100)
             .ok_or_else(|| failure("golem directory limit exceeded"))?;
-        let mut names: Vec<_> = entries
-            .iter()
-            .filter_map(|entry| {
-                entry
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .and_then(|name| name.strip_suffix(".md"))
-            })
-            .filter(|name| *name != "_golems")
-            .collect();
+        let mut names: Vec<_> = entries.iter().filter_map(candidate_name).collect();
         if names.len() > GOLEMS_MAX {
             return Err(failure("golem count limit exceeded"));
         }
@@ -1474,7 +1466,7 @@ async fn resume_dashboard(github: &Github, work: &mut EventWork) -> Result<()> {
     let name = work
         .golems
         .get(work.next)
-        .filter(|name| crate::valid_golem_name(name))
+        .filter(|name| crate::valid_recorded_golem_name(name))
         .ok_or_else(|| failure("invalid dashboard position"))?
         .clone();
     let delivery = &work.delivery;
@@ -1846,7 +1838,7 @@ async fn resume_event(env: &Env, github: &Github, work: &mut EventWork) -> Resul
     let name = work
         .golems
         .get(work.next)
-        .filter(|name| crate::valid_golem_name(name))
+        .filter(|name| crate::valid_recorded_golem_name(name))
         .ok_or_else(|| failure("invalid event position"))?;
     let delivery = &work.delivery;
     let repository = &delivery.repository.full_name;
@@ -2181,12 +2173,12 @@ async fn schedule_cursor(github: &Github, day: u64) -> Result<(ScheduleCursor, O
         || cursor
             .after
             .as_deref()
-            .is_some_and(|name| !crate::valid_golem_name(name))
+            .is_some_and(|name| !crate::valid_recorded_golem_name(name))
         || cursor.selected.as_ref().is_some_and(|selected| {
             selected.minute / 1440 != cursor.day
                 || !valid_repository(&selected.repository)
                 || selected.repository_id == 0
-                || !crate::valid_golem_name(&selected.golem)
+                || !crate::valid_recorded_golem_name(&selected.golem)
                 || !valid_sha(&selected.definition_sha)
         })
     {
