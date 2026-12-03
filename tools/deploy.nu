@@ -1,6 +1,7 @@
 #!/usr/bin/env nu
 # Deliberately uses the Workers API: cf deploy consumes a different build format.
 # Upload is atomic with secrets, so first deployment has no unbound-secret window.
+const SESSION_DATABASE_ID = "84eefdd7-fcf5-4945-afe7-c5403d5d958e"
 export def deployment-metadata [version: string, private_key: string, webhook_secret: string, client_secret: string, migration_tag: string = ""] {
   if $version !~ '^[a-f0-9]{40}$' { error make {msg: "VERSION must be a commit SHA"} }
   if ($private_key | is-empty) or ($webhook_secret | is-empty) or ($client_secret | is-empty) {
@@ -27,6 +28,7 @@ export def deployment-metadata [version: string, private_key: string, webhook_se
       {name: APP_CLIENT_SECRET, type: secret_text, text: $client_secret}
       {name: VERSION, type: plain_text, text: $version}
       {name: COORDINATOR, type: durable_object_namespace, class_name: Coordinator}
+      {name: SESSION_CACHE, type: d1, database_id: $SESSION_DATABASE_ID}
     ]
   } | merge $migrations
 }
@@ -82,6 +84,28 @@ export def current-migration [url: string, authorization: string] {
   $tag
 }
 
+# Only metadata queries, never session rows or remote migrations.
+export def validate-session-database [account_api: string, authorization: string] {
+  let url = $"($account_api)/d1/database/($SESSION_DATABASE_ID)"
+  let headers = {Authorization: $authorization}
+  let response = try {
+    http get --max-time 30sec --redirect-mode error --allow-errors --full --headers $headers $url
+  } catch { error make {msg: "Session database lookup transport failed"} }
+  let database = (accepted $response session-database).result?
+  if $database.uuid? != $SESSION_DATABASE_ID or $database.name? != "isp-golem-xiv-session-cache" {
+    error make {msg: "Session database identity mismatch"}
+  }
+  let schema = try {
+    http post --max-time 30sec --redirect-mode error --allow-errors --full --headers $headers --content-type application/json $"($url)/query" {
+      sql: "SELECT name FROM sqlite_schema WHERE name IN ('session_attempts','session_chunks','session_expiry','session_oldest','session_slots') ORDER BY name"
+    }
+  } catch { error make {msg: "Session schema check transport failed"} }
+  let statement = (accepted $schema session-schema).result?.0?
+  if not ($statement.success? | default false) or (($statement.results? | default [] | get -o name) != [session_attempts session_chunks session_expiry session_oldest session_slots]) {
+    error make {msg: "Session schema missing; apply 0001_session_cache.sql before Worker upload"}
+  }
+}
+
 export def configure-schedules [url: string, authorization: string] {
   let response = try {
     http put --max-time 30sec --redirect-mode error --allow-errors --full --headers {Authorization: $authorization} --content-type application/json $url [{cron: "* * * * *"}]
@@ -108,7 +132,9 @@ def main [] {
   if $account !~ '^[a-f0-9]{32}$' { error make {msg: "Invalid Cloudflare account ID"} }
   let version = $env.GITHUB_SHA
   let authorization = $"Bearer ($env.CLOUDFLARE_API_TOKEN)"
-  let migration_tag = current-migration $"https://api.cloudflare.com/client/v4/accounts/($account)/workers/services/isp-golem-xiv" $authorization
+  let account_api = $"https://api.cloudflare.com/client/v4/accounts/($account)"
+  validate-session-database $account_api $authorization
+  let migration_tag = current-migration $"($account_api)/workers/services/isp-golem-xiv" $authorization
   let metadata = deployment-metadata $version $env.APP_PRIVATE_KEY $env.WEBHOOK_SECRET $env.APP_CLIENT_SECRET $migration_tag
   let javascript = open --raw ($root | path join router build index.js) | into binary
   let wasm = open --raw ($root | path join router build index_bg.wasm)

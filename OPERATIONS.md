@@ -96,6 +96,42 @@ Candidate requests still need normal dispatch preflight; the view and evidence r
 An expired or changed preview must be checked again; do not repeat an unconfirmed request without reviewing fresh queue state.
 Actor, action and request association are in the authoritative `queue.json` commit history even after ordinary retirement.
 
+### Read private session activity
+
+Open Operations → Run history → an audited run → **Load session**.
+This requires a current organization owner and a browser sign-in that carries the stable GitHub identity; use **Sign in again** if needed.
+Role and identity are rechecked with GitHub on every load.
+Organization membership or a bearer token alone cannot read sessions.
+The session reader is under the existing owner identity cookie path, but it does not read or change queue actions.
+
+Activity is ordered by observed harness record, not a complete or authoritative record of what the agent did.
+Expect assistant-message markers, known tool categories, tool completion where observed, and fixed exit reasons.
+Raw prompt and system records, intermediate prose, hidden reasoning, environment values, tool arguments, arbitrary output, and unknown tool names are not copied from the harness stream.
+A session can include up to 1,024 UTF-8 bytes from the typed final report or blocked explanation, only after the same text was successfully posted in an eligible target reply and the completed check was confirmed.
+The host checks the entire typed text with `OutputGuard` after credential refresh and publication-token minting, then rejects control characters other than line feed and tab, rejects bidirectional controls, and clips on a UTF-8 boundary.
+This is not arbitrary secret redaction, and the system cannot independently certify the contents of prose already approved for the target.
+Untyped partial prose, unattended and check-only results, failed replies or checks, and rejected excerpts leave only activity markers.
+Editing or deleting a target reply does not invalidate its already-stored excerpt; normal expiry and eviction still apply.
+A finished capture means its upload and observed process exit completed, not that verification or publication succeeded.
+A partial or truncated capture is labeled; a missing session means not recorded, expired, evicted, or no usable upload.
+Use **Open private run log** for existing ops evidence and access requirements.
+
+Capture starts with new protocol v2 runs for Claude Code, Codex and Pi, including both Pi seat types.
+Legacy read-only Claude v1 has no exact coordinator bind and is deliberately excluded.
+Historical runs are not backfilled, and the dashboard has no session entry point for runs without a verified audit.
+Capture is buffered in runner memory and uploaded only after the agent and any verifier are confirmed destroyed.
+A cancelled or crashed host before that point leaves no capture; a failure mid-upload leaves the accepted prefix when there is one.
+A lost, stopped or retired coordinator binding rejects further chunks.
+Recording can add at most five seconds of upload wait and does not change run disposition or release ownership.
+
+Chunks expire seven days after the first accepted upload, with no expiry extension.
+The live reader hides expired rows immediately; hourly maintenance deletes at most 128 expired attempts per tick.
+The cache keeps at most 1,024 attempts and evicts the oldest whole attempt when full.
+The hard cap is 16 gzip chunks of at most 16 KiB compressed per attempt, or at most 256 MiB of compressed payload overall, excluding database overhead.
+A chunk holds at most 32 events and 4 KiB decoded; only the terminal chunk can contain the single approved excerpt.
+Eviction and expiry are not promises of physical erasure from Cloudflare snapshots, Time Travel, backups, or already-open clients.
+Cloudflare account users with direct D1 access can bypass application authorization; restrict D1 access separately.
+
 ## Diagnose a refusal or blocked run
 
 Read the refusal's remedy or the check summary first; a `blocked` or `incomplete` check names its reason on a `reason:` line.
@@ -143,6 +179,27 @@ Read-only runs print the snapshot, Mise selection and agent phases and end with 
 - `golem target preparation` and `golem verification` print the last lines (at most 200 or 16 KiB) of each output stream on every run, or that the stream was empty; a tail containing a registered credential is withheld entirely, and agent output is never printed.
 - `golem seat:` for OpenAI Codex seats, also under Pi: unchanged, refreshed, or write-back failed; a failed write-back also appears in the check summary, and the next run may need a fresh sign-in; Anthropic seats print no seat line.
 - `golem runner failed:` the run's final error.
+
+## Roll out the session cache
+
+1. Before merging the first change that binds `SESSION_CACHE`, apply [the additive migration](router/migrations/0001_session_cache.sql) to `isp-golem-xiv-session-cache` (`84eefdd7-fcf5-4945-afe7-c5403d5d958e`) in the router Cloudflare account using the approved D1 migration path.
+   Do not use the code repository or an external tool to upload a dump.
+   This migration can be applied before the Worker change and replayed; it does not migrate or read existing queue state.
+   If the current migration is already applied, no schema change is needed for approved reply excerpts.
+2. With the production deploy token, verify D1 database metadata access and the schema-only query.
+   Keep the existing Workers permissions; add account-scoped D1 Read if needed for these checks, not D1 Write for deploy.
+   `tools/deploy.nu` validates the name, UUID and required schema objects before uploading a Worker with the `SESSION_CACHE` binding.
+   It does not apply the migration, fetch session rows, or print API response bodies.
+3. Deploy through the existing trunk CI path and check exact Worker SHA, binding and `/health`.
+   Inspect only binding metadata; do not dump secrets.
+   The router deployment alone cannot record a session from an older runner.
+4. Release and pin the new runner in the usual order below; no new runner env variable or target permission is needed.
+   Only after approval for a seat run, check that a future test run has a session as an owner and that a current ordinary member is denied.
+   Do not copy the resulting private activity into public CI, checks, audits, or this repository.
+5. For rollback, revert through CI and pin an approved previous release if needed.
+   Stop new writes before removing the binding or schema.
+   A Worker without this feature also lacks its cleanup tick, so arrange authorized retention for existing rows if rollback persists.
+   Do not assume rollback or deleting a row erases provider-managed copies.
 
 ## Release and verify
 

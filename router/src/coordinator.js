@@ -736,10 +736,20 @@ export class Coordinator {
     if (body.action === 'tick') { await this.reconcile(); await this.advance(); return {state: 'ok'}; }
     throw new Failure(400);
   }
+  // Read only the persisted projection: no GitHub traffic, alarms, or queue transitions.
+  // A missing projection (e.g. after rebuilding) loses recording, never grants access.
+  sessionBound(body) {
+    if (typeof body.request_id !== 'string' || !uuid.test(body.request_id) || !positive(body.run_id) || body.attempt !== 1) return false;
+    const [cached] = this.ctx.storage.sql.exec('SELECT record FROM queue_projection WHERE id = ?', body.request_id).toArray();
+    const row = cached ? JSON.parse(cached.record) : null;
+    return row?.state === 'bound' && row.dispatched && row.generation === body.generation
+      && row.run_id === body.run_id && row.attempt === body.attempt;
+  }
   async fetch(request) {
     if (request.method !== 'POST') return Response.json({error: 'method'}, {status: 405});
     try {
       const body = JSON.parse(await bounded(request, bodyLimit));
+      if (body?.action === 'session_bound') return new Response(null, {status: this.sessionBound(body) ? 204 : 409});
       return Response.json(await this.serial(() => this.operate(body)));
     } catch (error) {
       // Static fields only: never request bodies, tokens or GitHub responses.

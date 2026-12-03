@@ -193,7 +193,7 @@ async fn linux_provider_writable_disposition_with_mock_publication() {
             let before = golem_runner::changes::scan(&workspace)?;
             sandbox::prepare_target(&workspace, &names[0], &guard).await.map_err(|_| "preparation destruction unconfirmed")?
                 .map_err(|_| "target preparation failed")?;
-            let execution = sandbox::run_writable(&workspace, &name, sandbox::Credential::Token(&token), "claude", None, &prompt, 180)
+            let execution = sandbox::run_writable(&workspace, &name, sandbox::Credential::Token(&token), ("claude", None), &prompt, 180, None)
                 .await.map_err(|_| "agent destruction unconfirmed")?.map_err(|_| "agent execution failed")?;
             if execution.timed_out { return Err("agent exceeded case budget"); }
             let output = golem_runner::writable_agent_result(&execution.stdout, &execution.stderr, &guard)
@@ -237,7 +237,7 @@ async fn linux_provider_writable_disposition_with_mock_publication() {
             let model = output.model.clone();
             let published = context.publish_writable("mock-publication-token", Ok(WritableResult {
                 base_sha: request.head_sha.clone(), changes: Ok(changes), output, timed_out: false,
-            }), &guard).await;
+            }), &guard, &mut None).await;
             let observed = observed.join().map_err(|_| "mock server panicked")?.map_err(|_| "mock request sequence failed")?;
             if blocked {
                 if published != Ok(Err("agent reported task blocked")) || observed.len() != 3
@@ -391,7 +391,7 @@ async fn writable_no_changes_answer_humans_but_unattended_runs_only_record_reaso
                     ).unwrap(),
                     timed_out,
                 }),
-                &OutputGuard::default(),
+                &OutputGuard::default(), &mut None
             )
             .await
             .unwrap()
@@ -438,7 +438,7 @@ async fn dashboard_runs_answer_the_ticker_in_the_dashboard_without_a_comment() {
                 ).unwrap(),
                 timed_out: false,
             }),
-            &OutputGuard::default(),
+            &OutputGuard::default(), &mut None
         )
         .await
         .unwrap()
@@ -512,7 +512,8 @@ async fn post_agent_validation_failures_keep_observed_model_without_publication(
                         output,
                         timed_out: false,
                     }),
-                    &guard
+                    &guard,
+                    &mut None
                 )
                 .await,
             Ok(Err(error))
@@ -565,7 +566,7 @@ async fn malformed_writable_results_only_report_blocked_without_publication() {
         });
         assert!(
             context
-                .publish_writable("token", result, &guard)
+                .publish_writable("token", result, &guard, &mut None)
                 .await
                 .unwrap()
                 .is_err()
@@ -635,6 +636,7 @@ async fn blocked_check_discloses_only_a_safe_first_line_when_feedback_is_authori
             golem_runner::writable_agent_result(bytes.as_bytes(), b"stderr-fixture", &guard)
                 .unwrap();
         guard.add(secret); // Publication credentials are added after the harness parser ran.
+        let mut approved_reply = None;
         let result = context
             .publish_writable(
                 "token",
@@ -645,9 +647,21 @@ async fn blocked_check_discloses_only_a_safe_first_line_when_feedback_is_authori
                     timed_out: false,
                 }),
                 &guard,
+                &mut approved_reply,
             )
             .await;
         assert_eq!(result, expected_error);
+        if matches!(message, "\nNot a first line" | "Unsafe `code` span") {
+            assert_eq!(
+                json!(approved_reply),
+                json!({"kind":"blocked","text":message,"truncated":false})
+            );
+        } else {
+            assert!(
+                approved_reply.is_none(),
+                "late credentials, denied feedback and controls cannot reach the cache"
+            );
+        }
         let observed = observed.join().unwrap().unwrap();
         let (path, check) = observed.last().unwrap();
         assert!(path.starts_with(&format!(
@@ -716,6 +730,7 @@ async fn typed_blocked_results_never_publish_even_allowed_changes_or_after_timeo
                         timed_out,
                     }),
                     &guard,
+                    &mut None,
                 )
                 .await;
             assert_eq!(result, Ok(Err("agent reported task blocked")));
@@ -780,6 +795,7 @@ async fn timed_out_partial_changes_publish_incomplete_with_observed_model_only()
                 timed_out: true,
             }),
             &guard,
+            &mut None,
         )
         .await
         .unwrap()
@@ -840,6 +856,7 @@ async fn publication_failure_retains_queue_claim_even_when_blocked_feedback_succ
                 timed_out: true,
             }),
             &OutputGuard::default(),
+            &mut None,
         )
         .await;
     // The supervisor's outcome? must fail before its complete(true, true) call.
@@ -882,6 +899,7 @@ async fn safe_writable_errors_attempt_feedback_and_check_and_require_both_for_co
                 "test-write-token",
                 Err("verification mutated workspace; publication blocked"),
                 &OutputGuard::default(),
+                &mut None,
             )
             .await;
         if reply_status == 201 {
@@ -934,7 +952,8 @@ async fn blocked_label_failure_does_not_suppress_human_reply_or_check() {
                     "verification failed",
                     None,
                     "model",
-                    &OutputGuard::default()
+                    &OutputGuard::default(),
+                    &mut None
                 )
                 .await,
             Err("GitHub rejected request")
@@ -943,6 +962,59 @@ async fn blocked_label_failure_does_not_suppress_human_reply_or_check() {
         assert!(observed[1].0.contains("/labels/blocked "));
         assert!(observed[2].0.contains("/issues/7/comments "));
         assert_eq!(observed[3].1["conclusion"], "failure");
+    }
+}
+
+#[tokio::test]
+async fn typed_report_requires_confirmed_target_reply_and_check_for_session_excerpt() {
+    for (reply_status, check_status) in [(201, 200), (503, 200), (201, 503)] {
+        let mut responses = vec![(reply_status, json!({})), (check_status, json!({}))];
+        if check_status == 503 {
+            responses.extend([(503, json!({})), (503, json!({}))]);
+        }
+        let (github, observed) = server(responses);
+        let mut request = request();
+        request.version = 2;
+        request.trigger = Some("mention".into());
+        let context = RunContext {
+            github: &github,
+            request: &request,
+            private_key: "unused",
+            run_id: "99",
+            attempt: "1",
+        };
+        let report = "The fixture passed its verification.";
+        let mut approved_reply = None;
+        let result = context
+            .publish_writable(
+                "publication-token",
+                Ok(WritableResult {
+                    base_sha: request.head_sha.clone(),
+                    changes: Ok(vec![]),
+                    output: AgentOutput {
+                        text: report.into(),
+                        model: "fixture-model".into(),
+                        disposition: Some(golem_runner::AgentDisposition::Completed),
+                    },
+                    timed_out: false,
+                }),
+                &OutputGuard::default(),
+                &mut approved_reply,
+            )
+            .await;
+        let observed = observed.join().unwrap().unwrap();
+        assert!(observed[0].0.contains("/issues/7/comments "));
+        assert!(observed[0].1["body"].as_str().unwrap().contains(report));
+        if reply_status == 201 && check_status == 200 {
+            assert_eq!(result, Ok(Ok(())));
+            assert_eq!(
+                json!(approved_reply),
+                json!({"kind":"report","text":report,"truncated":false})
+            );
+        } else {
+            assert!(result.is_err());
+            assert!(approved_reply.is_none());
+        }
     }
 }
 
@@ -964,6 +1036,33 @@ async fn non_issue_event_comment_has_no_issue_feedback_destination() {
 fn event_comment() -> Value {
     json!({"id":9, "user":{"id":10,"login":"member","type":"User"},
         "issue_url":"https://api.github.com/repos/isp-insoft-gmbh/isp-golem-xiv-test-example/issues/7"})
+}
+
+fn event_feedback_result(request: &DispatchV1, blocked: bool) -> WritableResult {
+    WritableResult {
+        base_sha: request.head_sha.clone(),
+        changes: Ok(vec![]),
+        output: AgentOutput {
+            text: "No changes needed.".into(),
+            model: "observed-model".into(),
+            disposition: Some(if blocked {
+                golem_runner::AgentDisposition::Blocked
+            } else {
+                golem_runner::AgentDisposition::Completed
+            }),
+        },
+        timed_out: false,
+    }
+}
+
+fn assert_feedback_excerpt(reply: Option<&session::ApprovedReply>, feedback: bool, blocked: bool) {
+    let kind = if blocked { "blocked" } else { "report" };
+    let expected = if feedback {
+        json!({"kind": kind, "text": "No changes needed.", "truncated": false})
+    } else {
+        Value::Null
+    };
+    assert_eq!(json!(reply), expected);
 }
 
 #[tokio::test]
@@ -1007,6 +1106,7 @@ async fn event_comment_feedback_respects_actor_type_context_and_payer_without_ex
         responses.push((200, json!({})));
         let count = responses.len();
         let (github, observed) = server(responses);
+        let mut approved_reply = None;
         let context = RunContext {
             github: &github,
             request: &request,
@@ -1017,23 +1117,12 @@ async fn event_comment_feedback_respects_actor_type_context_and_payer_without_ex
         let result = context
             .publish_writable(
                 "token",
-                Ok(WritableResult {
-                    base_sha: request.head_sha.clone(),
-                    changes: Ok(vec![]),
-                    output: AgentOutput {
-                        text: "No changes needed.".into(),
-                        model: "observed-model".into(),
-                        disposition: Some(if blocked {
-                            golem_runner::AgentDisposition::Blocked
-                        } else {
-                            golem_runner::AgentDisposition::Completed
-                        }),
-                    },
-                    timed_out: false,
-                }),
+                Ok(event_feedback_result(&request, blocked)),
                 &OutputGuard::default(),
+                &mut approved_reply,
             )
             .await;
+        assert_feedback_excerpt(approved_reply.as_ref(), feedback, blocked);
         assert_eq!(
             result,
             if blocked {
@@ -1102,7 +1191,12 @@ async fn uncertain_or_mismatched_event_feedback_fails_closed_but_blocked_checks_
             };
             let result = if blocked {
                 context
-                    .publish_writable("token", Err("execution failed"), &OutputGuard::default())
+                    .publish_writable(
+                        "token",
+                        Err("execution failed"),
+                        &OutputGuard::default(),
+                        &mut None,
+                    )
                     .await
             } else {
                 context
@@ -1119,6 +1213,7 @@ async fn uncertain_or_mismatched_event_feedback_fails_closed_but_blocked_checks_
                             timed_out: false,
                         }),
                         &OutputGuard::default(),
+                        &mut None,
                     )
                     .await
             };
@@ -1194,7 +1289,12 @@ async fn event_comment_fetch_failure_after_initial_validation_reports_without_qu
         })),
         async |result| {
             let _terminal = context
-                .publish_writable("publication-token", Ok(result), &OutputGuard::default())
+                .publish_writable(
+                    "publication-token",
+                    Ok(result),
+                    &OutputGuard::default(),
+                    &mut None,
+                )
                 .await?;
             completion_reached = true;
             Ok(())
@@ -1278,6 +1378,7 @@ async fn deleted_and_other_author_edited_comments_preserve_event_execution_witho
                         timed_out: false,
                     }),
                     &OutputGuard::default(),
+                    &mut None,
                 )
                 .await;
             assert_eq!(published, Ok(Ok(())));

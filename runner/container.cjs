@@ -97,9 +97,10 @@ function piRecord(line) {
   return undefined;
 }
 // Codex's JSONL repeats command output and file changes. Keep only what the runner judges:
-// thread and turn lifecycle, failures, agent messages and non-fatal notices. Records of other
-// types (project hooks, MCP, newer versions) cannot carry the result and are dropped;
-// malformed lines pass unchanged so the runner fails closed.
+// thread and turn lifecycle, failures, agent messages and non-fatal notices.
+// A separate bounded hint vocabulary records tool categories without command IO or arguments.
+// Malformed lines pass unchanged so the runner fails closed.
+let codexSessionTools = 0;
 function codexRecord(line) {
   let record;
   try { record = JSON.parse(line); } catch { return line; }
@@ -110,6 +111,14 @@ function codexRecord(line) {
   if (type === 'error') return JSON.stringify({ type, message: record.message });
   if (type === 'item.completed' && item?.type === 'agent_message') return JSON.stringify({ type, item: { id: item.id, type: item.type, text: item.text } });
   if (type === 'item.completed' && item?.type === 'error') return JSON.stringify({ type, item: { id: item.id, type: item.type, message: item.message } });
+  if ((type === 'item.started' || type === 'item.completed') &&
+      ['command_execution', 'file_change', 'mcp_tool_call', 'web_search'].includes(item?.type)) {
+    if (codexSessionTools === 257) return undefined;
+    if (++codexSessionTools === 257) return '{"type":"golem_session_omitted"}';
+    const finished = type === 'item.completed';
+    const failed = item.status === 'failed' || (Number.isInteger(item.exit_code) && item.exit_code !== 0);
+    return JSON.stringify({type: 'golem_session_tool', category: item.type, finished, failed});
+  }
   if (typeof type !== 'string') return line;
   return undefined;
 }

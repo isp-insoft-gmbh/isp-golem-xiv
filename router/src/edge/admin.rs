@@ -33,6 +33,32 @@ fn denied(status: u16) -> Result<Response> {
     )
 }
 
+fn owner_identity(request: &Request, env: &Env) -> Result<Option<(String, u64)>> {
+    if request.headers().get("Authorization")?.is_some() {
+        return Ok(None);
+    }
+    registration::queue_identity(request, env)
+}
+
+async fn current_owner(env: &Env, login: &str, id: u64) -> Result<bool> {
+    let github = Github::installation(env).await?;
+    let (status, membership) = github
+        .call(
+            Method::Get,
+            &format!("/orgs/{ORGANIZATION}/memberships/{login}"),
+            None,
+        )
+        .await?;
+    Ok(status == 200
+        && membership.get("state").and_then(Value::as_str) == Some("active")
+        && membership.get("role").and_then(Value::as_str) == Some("admin")
+        && membership.pointer("/user/id").and_then(Value::as_u64) == Some(id)
+        && membership
+            .pointer("/user/login")
+            .and_then(Value::as_str)
+            .is_some_and(|current| current.eq_ignore_ascii_case(login)))
+}
+
 pub(super) async fn queue(request: &mut Request, env: &Env, action: &str) -> Result<Response> {
     let forbidden = || {
         registration::secured(
@@ -43,33 +69,14 @@ pub(super) async fn queue(request: &mut Request, env: &Env, action: &str) -> Res
             "text/plain; charset=utf-8",
         )
     };
-    if request.headers().get("Authorization")?.is_some() {
-        return forbidden();
-    }
-    let Some((login, id)) = registration::queue_identity(request, env)? else {
+    let Some((login, id)) = owner_identity(request, env)? else {
         return forbidden();
     };
     if action != "queue_view" && registration::write_login(request, env)?.as_deref() != Some(&login)
     {
         return forbidden();
     }
-    let github = Github::installation(env).await?;
-    let (status, membership) = github
-        .call(
-            Method::Get,
-            &format!("/orgs/{ORGANIZATION}/memberships/{login}"),
-            None,
-        )
-        .await?;
-    if status != 200
-        || membership.get("state").and_then(Value::as_str) != Some("active")
-        || membership.get("role").and_then(Value::as_str) != Some("admin")
-        || membership.pointer("/user/id").and_then(Value::as_u64) != Some(id)
-        || !membership
-            .pointer("/user/login")
-            .and_then(Value::as_str)
-            .is_some_and(|current| current.eq_ignore_ascii_case(&login))
-    {
+    if !current_owner(env, &login, id).await? {
         return forbidden();
     }
     let input = if action == "queue_view" {
@@ -101,6 +108,46 @@ pub(super) async fn queue(request: &mut Request, env: &Env, action: &str) -> Res
     let data = super::response_bytes(&mut response, 524_288).await?;
     let response = Response::from_bytes(data)?.with_status(status);
     registration::secured(response, "application/json; charset=utf-8")
+}
+
+pub(super) async fn session(request: &Request, env: &Env) -> Result<Response> {
+    let forbidden = || {
+        registration::secured(
+            Response::error("Session requires an active organization owner", 403)?,
+            "text/plain; charset=utf-8",
+        )
+    };
+    let Some((login, id)) = owner_identity(request, env)? else {
+        return forbidden();
+    };
+    if !current_owner(env, &login, id).await? {
+        return forbidden();
+    }
+    let url = request.url()?;
+    let mut pairs = url.query_pairs();
+    if let Some((run_key, run)) = pairs.next()
+        && let Some((attempt_key, attempt)) = pairs.next()
+        && pairs.next().is_none()
+        && run_key == "run_id"
+        && attempt_key == "attempt"
+        && attempt == "1"
+        && run.len() <= 16
+        && run.bytes().all(|byte| byte.is_ascii_digit())
+        && run
+            .parse::<u64>()
+            .is_ok_and(|id| (1..=9_007_199_254_740_991).contains(&id))
+    {
+        let body = worker::wasm_bindgen_futures::JsFuture::from(super::read_session(env, &run))
+            .await
+            .map_err(|_| failure("session read unavailable"))?
+            .as_string()
+            .ok_or_else(|| failure("invalid session response"))?;
+        return registration::secured(Response::ok(body)?, "application/json; charset=utf-8");
+    }
+    registration::secured(
+        Response::error("Invalid session identity", 400)?,
+        "text/plain; charset=utf-8",
+    )
 }
 
 async fn authenticated(request: &Request, env: &Env) -> Result<Option<(Github, String)>> {
@@ -579,7 +626,7 @@ async fn runs(github: &Github, page: u64, as_of: u64) -> Result<Value> {
             malformed += 1;
             continue;
         };
-        records.push(json!({"repo":audit.repository,"golem":audit.golem,"trigger":audit.trigger,"seat":audit.seat,"model":audit.model,"outcome":audit.outcome,"duration_s":audit.duration_s,"log":audit.log,"run_id":audit.run_id,"completed_at":audit.completed_at}));
+        records.push(json!({"repo":audit.repository,"golem":audit.golem,"trigger":audit.trigger,"seat":audit.seat,"model":audit.model,"outcome":audit.outcome,"duration_s":audit.duration_s,"log":audit.log,"run_id":audit.run_id,"attempt":audit.attempt,"completed_at":audit.completed_at}));
     }
     let traversed = page * policy::PAGE_SIZE;
     let next = (traversed < total && page < policy::PAGE_MAX).then_some(page + 1);

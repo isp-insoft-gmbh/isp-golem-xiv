@@ -131,6 +131,9 @@ pub(super) async fn route(
         (Method::Get, "/admin.css") => Response::ok(include_str!("../admin.css"))
             .and_then(|style| secured(style, "text/css; charset=utf-8")),
         (Method::Get, "/v1/admin/queue/sign-in") => sign_in(true),
+        (Method::Get, "/v1/admin/queue/session") => {
+            bounded(super::admin::session(request, env), 25_000).await
+        }
         (Method::Get, "/v1/admin/queue") => {
             bounded(super::admin::queue(request, env, "queue_view"), 25_000).await
         }

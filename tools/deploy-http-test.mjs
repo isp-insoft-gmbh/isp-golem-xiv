@@ -20,6 +20,8 @@ let received = 0;
 let migrationLookups = 0;
 let schedules = 0;
 let redeployments = 0;
+const sessionDatabaseId = "84eefdd7-fcf5-4945-afe7-c5403d5d958e";
+const schema = ["session_attempts", "session_chunks", "session_expiry", "session_oldest", "session_slots"];
 const responses = [200, 403, 200];
 const server = createServer(async (request, response) => {
   try {
@@ -43,6 +45,20 @@ const server = createServer(async (request, response) => {
       if (state === "unknown") script.migration_tag = "unrecognized";
       if (state === "invalid-tag") script.migration_tag = 42;
       response.end(JSON.stringify({ success: state !== "denied", result: state === "malformed" ? {} : { default_environment: { script } }, errors: [{message: "dummy-secret-must-not-leak"}] }));
+      return;
+    }
+    const d1 = request.url.match(new RegExp(`^/d1-fixture/(ready|wrong|missing|denied)/d1/database/${sessionDatabaseId}(/query)?$`));
+    if (d1) {
+      const [, state, query] = d1;
+      assert.equal(request.method, query ? "POST" : "GET");
+      if (query) {
+        assert.match(JSON.parse(body).sql, /^SELECT name FROM sqlite_schema /);
+        response.end(JSON.stringify({success:true, result:[{success:true, results:state === "missing" ? [] : schema.map(name => ({name}))}]}));
+      } else {
+        const denied = state === "denied";
+        response.statusCode = denied ? 403 : 200;
+        response.end(JSON.stringify({success:!denied, result:{uuid: sessionDatabaseId, name:state === "wrong" ? "wrong-db" : "isp-golem-xiv-session-cache"}}));
+      }
       return;
     }
     if (request.url.startsWith("/schedules/")) {
@@ -74,6 +90,7 @@ const server = createServer(async (request, response) => {
     if (request.url === "/redeploy" && redeployments > 0) assert.ok(!("migrations" in metadata), "redeployment must not recreate SQLite namespace");
     else assert.deepEqual(metadata.migrations, {new_tag: "coordinator-sqlite-v1", steps: [{new_sqlite_classes: ["Coordinator"]}]});
     assert.deepEqual(metadata.bindings.find(binding => binding.name === "COORDINATOR"), {name: "COORDINATOR", type: "durable_object_namespace", class_name: "Coordinator"});
+    assert.deepEqual(metadata.bindings.find(binding => binding.name === "SESSION_CACHE"), {name: "SESSION_CACHE", type: "d1", database_id: sessionDatabaseId});
     assert.deepEqual(metadata.bindings.find(binding => binding.name === "APP_CLIENT_SECRET"), {name: "APP_CLIENT_SECRET", type: "secret_text", text: "dummy-client"});
     const index = request.url === "/redeploy" ? (redeployments++, 0) : received++;
     response.statusCode = responses[index];
@@ -92,7 +109,7 @@ try {
   const address = server.address();
   assert.ok(address && typeof address !== "string");
   const base = `http://127.0.0.1:${address.port}`;
-  const prelude = `use ${JSON.stringify(modulePath)} [deployment-metadata multipart-body upload-worker current-migration configure-schedules];\n`;
+  const prelude = `use ${JSON.stringify(modulePath)} [deployment-metadata multipart-body upload-worker current-migration configure-schedules validate-session-database];\n`;
   async function execute(source, success, diagnostic) {
     const result = await new Promise((resolve, reject) => {
       const child = spawn("nu", ["--no-config-file", "-c", prelude + source], {
@@ -125,10 +142,13 @@ upload-worker "${base}/upload" "Bearer dummy-token" $body "${boundary}"`;
   await execute(redeploy.replace("/migration/stateful", "/migration/unknown"), false);
   assert.equal(redeployments, 2, "unknown migration must fail before uploading");
   for (const state of ["ok", "denied"]) await execute(`configure-schedules "${base}/schedules/${state}" "Bearer dummy-token"`, state === "ok", state === "ok" ? undefined : "Cloudflare schedules failed");
+  for (const [state, diagnostic] of [["ready", undefined], ["wrong", "identity mismatch"], ["missing", "schema missing"], ["denied", "session-database failed"]]) {
+    await execute(`validate-session-database "${base}/d1-fixture/${state}" "Bearer dummy-token"`, state === "ready", diagnostic);
+  }
   assert.equal(received, 3);
   assert.equal(migrationLookups, 9);
   assert.equal(schedules, 2);
-  console.log("deploy: four binary-exact modules; first/redeploy/unknown migrations; minute cron; HTTP/API failures and redaction passed");
+  console.log("deploy: four binary-exact modules; first/redeploy/unknown migrations; D1 identity and schema preflight; minute cron; HTTP/API failures and redaction passed");
 } finally {
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));

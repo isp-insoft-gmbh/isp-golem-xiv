@@ -415,9 +415,98 @@
     finally { button.disabled = false; }
   }
 
+  const sessionLabels = new Map(Object.entries({
+    started: 'Agent capture started',
+    assistant: 'Assistant message (text omitted)',
+    turn_started: 'Turn started',
+    turn_finished: 'Turn finished',
+    harness_error: 'Harness reported an error (details omitted)',
+    turn_limit: 'Harness reached its turn limit',
+    budget_limit: 'Harness reached its budget limit',
+    result_reported: 'Harness reported a result',
+    reported_blocked: 'Harness reported a blocked result',
+    harness_settled: 'Harness settled',
+    agent_exited: 'Agent process exited successfully',
+    agent_timeout: 'Agent reached its time limit',
+    agent_memory_limit: 'Agent failed after a memory-limit kill',
+    agent_killed: 'Agent was killed before its time limit',
+    agent_failed: 'Agent execution failed',
+    input_omitted: 'An input record was omitted',
+    tool_finished: 'Tool completion observed',
+    tool_failed: 'Tool failure observed',
+    'tool:read': 'Read tool',
+    'tool:search': 'Search tool',
+    'tool:shell': 'Shell tool',
+    'tool:edit': 'Edit tool',
+    'tool:write': 'Write tool',
+    'tool:task': 'Task tool',
+    'tool:report': 'Report tool',
+    'tool:mcp': 'MCP tool',
+    'tool:other': 'Other tool (name omitted)',
+  }));
+
+  let sessionExpiry;
+  function sessionDetail(parent, row) {
+    if (!Number.isSafeInteger(row.run_id) || row.run_id < 1 || row.attempt !== 1) return;
+    const section = el('section', undefined, 'action-block');
+    const heading = el('h3', 'Private session');
+    heading.id = 'run-session-title';
+    section.setAttribute('aria-labelledby', heading.id);
+    const description = el('p', 'Organization owners only. Shows ordered activity and, when available, an excerpt of a typed reply already posted to the target. Not a transcript. Intermediate prose, reasoning, tool inputs and outputs are omitted.', 'muted');
+    const result = el('div');
+    result.id = 'run-session-events';
+    const message = el('p');
+    message.id = 'run-session-status';
+    message.setAttribute('role', 'status');
+    const control = button('Load session', async () => {
+      clearTimeout(sessionExpiry);
+      result.replaceChildren();
+      control.disabled = true;
+      message.textContent = 'Checking access and loading session…';
+      try {
+        const session = await get(`/v1/admin/queue/session?run_id=${row.run_id}&attempt=${row.attempt}`);
+        if (!section.isConnected) return;
+        if (!session || session.expires_at <= Date.now()) {
+          message.textContent = 'No session available. It may not have been recorded, may have expired, or may have been evicted.';
+          return;
+        }
+        const coverage = {
+          open: 'Partial: upload did not finish.',
+          partial: 'Partial: agent execution ended early.',
+          truncated: 'Truncated: capture reached a limit or ended mid-record.',
+          finished: 'Capture finished. This is not a publication result.',
+        }[session.state];
+        message.textContent = `${session.harness} · Attempt ${row.attempt} · ${coverage} Expires ${time(new Date(session.expires_at).toISOString())}.`;
+        const events = el('ol', undefined, 'definitions');
+        for (const event of session.events) events.append(el('li', sessionLabels.get(event) ?? 'Unknown event'));
+        result.append(events);
+        if (session.reply) {
+          const label = session.reply.kind === 'blocked' ? 'Published blocked explanation' : 'Published final report';
+          result.append(el('h4', label), el('pre', session.reply.text));
+          if (session.reply.truncated) result.append(el('p', 'Excerpt shortened at the storage limit.', 'muted'));
+        }
+        sessionExpiry = setTimeout(() => {
+          const loaded = byId('run-session-events');
+          if (loaded?.childElementCount) {
+            loaded.replaceChildren();
+            byId('run-session-status').textContent = 'Session expired.';
+          }
+        }, Math.max(0, session.expires_at - Date.now()));
+      } catch (error) {
+        message.textContent = error.message === 'membership'
+          ? 'Session access requires an active organization owner. Sign in again if your session is old.'
+          : 'Session unavailable. Try loading it again.';
+        if (error.message === 'membership') result.append(link('Sign in again', '/v1/admin/queue/sign-in'));
+      } finally { control.disabled = false; }
+    });
+    section.append(heading, description, control, message, result);
+    parent.append(section);
+  }
+
   const historyList = searchable('runs', 'run history', row => ({key: row.run_id ?? row.request_id, title: operationLabel(row.repo, row.golem), state: row.outcome ?? 'unknown', note: `${row.seat} · ${time(row.completed_at)}`}), (parent, row) => {
     parent.append(facts([['Trigger', row.trigger], ['Paying seat', row.seat], ['Outcome', readable(row.outcome)], ['Execution', row.run_id === null ? 'Not dispatched' : 'GitHub Actions'], ['Observed model', row.model], ['Duration (s)', row.duration_s], ['Completed', time(row.completed_at)]]));
     if (row.log && /^https:\/\/github\.com\/isp-insoft-gmbh\/isp-golem-xiv-ops\/actions\/runs\/[1-9][0-9]*$/.test(row.log)) parent.append(link('Open private run log', row.log));
+    sessionDetail(parent, row);
   });
   const loadedRepositories = new Map();
   const repoGroups = ['Configured', 'Not configured', 'Unknown'];

@@ -475,6 +475,19 @@ Log: 2026-11-23 "Failed retirements no longer refuse admission; failures are log
 
 ## Admin dashboard and audits
 
+### Private session activity is a bounded projection
+
+Oliver authorized enabling the session cache in the router's dedicated D1 database.
+The trusted native runner captures only fixed activity labels from the harness stream on protocol v2; it never sends raw event bodies.
+A terminal chunk may include a clipped typed final report or blocked explanation already posted to the target through the established feedback authorization and guarded after publication credential minting.
+This does not authorize caching intermediate prose, failed or ineligible replies, or arbitrary check text.
+Publication is allowed only after the complete container lifecycle confirms destruction, including any verifier.
+The signed upload is checked against the exact persisted request, generation, run and attempt without a queue mutation or new target permission.
+The cache is disposable; a missing or failed recording never blocks completion.
+Read access is independent of member dashboard access and requires the existing identity-bound browser session and a current organization-owner role on every request.
+Expiration is enforced on reads, and storage pressure evicts the oldest whole attempt.
+Log: 2026-12-03 "Enable bounded owner-only session activity"
+
 ### Each run gets an immutable sanitized audit
 
 Before retirement the coordinator publishes an immutable v3 annotated `golem-admin/<request-id>` tag targeting the request tag, plus a `golem-run/<run-id>` alias for dispatched work.
@@ -697,6 +710,12 @@ Log: 2026-11-20 "One definition per scan bound; ignored outputs never publish"
 ## Log
 
 New dated entries go here, newest first.
+
+### 2026-12-03: Enable bounded owner-only session activity
+
+Use the existing dedicated D1 database with additive schema first, Worker binding second, then a verified release and ops runner pin.
+Use small fixed-vocabulary gzip chunks, seven-day expiry, and oldest-first eviction at 1,024 attempts.
+Do not backfill, relax the legacy v1 bind boundary, or copy private activity into the audit.
 
 ### 2026-12-03: Separate authoring guidance from runtime definitions
 

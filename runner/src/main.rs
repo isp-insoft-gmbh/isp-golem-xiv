@@ -2,6 +2,7 @@
 
 mod github;
 mod sandbox;
+mod session;
 mod snapshot;
 mod target_mise;
 #[cfg(test)]
@@ -272,6 +273,15 @@ fn refusal(output: &AgentOutput, timed_out: bool) -> Option<(&'static str, Optio
     }
 }
 
+fn writable_outcome(timed_out: bool, no_changes: bool, feedback: bool) -> &'static str {
+    match (timed_out, no_changes, feedback) {
+        (true, _, _) => "incomplete",
+        (_, false, _) => "changed",
+        (_, _, true) => "replied",
+        _ => "no_change",
+    }
+}
+
 /// The workspace the agent left, after checking every change and its publication candidate.
 fn agent_workspace(
     workspace: &Path,
@@ -399,19 +409,17 @@ impl RunContext<'_> {
                 guard,
             )
             .await;
-        let execution = async {
-            let result = match started.and(seat.as_ref().map_err(|error| *error)) {
-                Err(error) => Ok((Err(error), None)),
-                Ok(seat) if env::var("GOLEM_PREPARATION").as_deref() == Ok("success") => {
-                    self.execute_writable(&token, seat, &name, guard).await
-                }
-                Ok(_) => Ok((Err("trusted harness preparation failed"), None)),
-            };
-            drop(token);
-            result
+        let mut recorder =
+            session::Recorder::new(self.request, self.private_key, self.run_id, self.attempt).ok();
+        let result = match started.and(seat.as_ref().map_err(|error| *error)) {
+            Err(error) => Ok((Err(error), None)),
+            Ok(seat) if env::var("GOLEM_PREPARATION").as_deref() == Ok("success") => {
+                self.execute_writable(&token, seat, &name, guard, recorder.as_mut())
+                    .await
+            }
+            Ok(_) => Ok((Err("trusted harness preparation failed"), None)),
         };
-        // Release the immutable guard borrow before minting adds new credentials.
-        let result = execution.await;
+        drop(token);
         after_destruction(std::future::ready(result), async |(result, readback)| {
             println!("golem lifecycle: containers_destroyed");
             // Before any target publication credential: a refreshed sign-in must survive
@@ -422,9 +430,24 @@ impl RunContext<'_> {
             let token = self
                 .github
                 .token(self.private_key, self.request, true, guard)
-                .await?;
-            println!("golem lifecycle: publication_credentials_minted");
-            let outcome = self.publish_writable(&token, result, guard).await;
+                .await;
+            let mut approved_reply = None;
+            let outcome = match &token {
+                Ok(token) => {
+                    println!("golem lifecycle: publication_credentials_minted");
+                    self.publish_writable(token, result, guard, &mut approved_reply)
+                        .await
+                }
+                Err(error) => Err(*error),
+            };
+            // Only confirmed destruction reaches here. Wait for authorization, publication and
+            // checks with the refreshed seat and late-minted credentials registered in the guard.
+            if let Some(recorder) = &mut recorder {
+                recorder
+                    .publish_after(Ok(()), approved_reply.as_ref())
+                    .await?;
+            }
+            let token = token?;
             // Only after a final check; never alters the outcome or queue completion.
             if let Some((final_outcome, model)) = self.request.published.take() {
                 let status = self
@@ -557,6 +580,7 @@ impl RunContext<'_> {
         seat: &Seat,
         name: &str,
         guard: &OutputGuard,
+        recorder: Option<&mut session::Recorder<'_>>,
     ) -> Result<(Result<WritableResult>, SeatReadback)> {
         // A Codex seat reaches Pi as a converted copy in Pi's own format.
         let pi = self.request.harness == "pi";
@@ -600,10 +624,10 @@ impl RunContext<'_> {
                 &workspace,
                 name,
                 credential,
-                &self.request.harness,
-                self.request.model.as_deref(),
+                (&self.request.harness, self.request.model.as_deref()),
                 &prompt,
                 seconds,
+                recorder.map(|recorder| (recorder, guard)),
             )
             .await?
             {
@@ -688,6 +712,7 @@ impl RunContext<'_> {
         token: &str,
         result: Result<WritableResult>,
         guard: &OutputGuard,
+        approved_reply: &mut Option<session::ApprovedReply>,
     ) -> Result<Result<()>> {
         let mut result = match result.and_then(|result| {
             guard.check(&result.output.text)?;
@@ -698,18 +723,22 @@ impl RunContext<'_> {
             Ok(result) => result,
             Err(error) => {
                 return self
-                    .report_blocked(token, error, None, "unobserved", guard)
+                    .report_blocked(token, error, None, "unobserved", guard, approved_reply)
                     .await;
             }
         };
         let model = result.output.model.as_str();
         let changes = match result.changes {
             Ok(changes) => changes,
-            Err(error) => return self.report_blocked(token, error, None, model, guard).await,
+            Err(error) => {
+                return self
+                    .report_blocked(token, error, None, model, guard, approved_reply)
+                    .await;
+            }
         };
         if let Some((reason, explanation)) = refusal(&result.output, result.timed_out) {
             return self
-                .report_blocked(token, reason, explanation, model, guard)
+                .report_blocked(token, reason, explanation, model, guard, approved_reply)
                 .await;
         }
         if result.timed_out {
@@ -720,18 +749,14 @@ impl RunContext<'_> {
         }
         let feedback = match self.github.feedback_eligible(self.request, token).await {
             Ok(feedback) => feedback,
-            Err(error) => return self.report_blocked(token, error, None, model, guard).await,
+            Err(error) => {
+                return self
+                    .report_blocked(token, error, None, model, guard, approved_reply)
+                    .await;
+            }
         };
         let mut text = result.output.text.clone();
-        let outcome = if result.timed_out {
-            "incomplete"
-        } else if !changes.is_empty() {
-            "changed"
-        } else if feedback {
-            "replied"
-        } else {
-            "no_change"
-        };
+        let outcome = writable_outcome(result.timed_out, changes.is_empty(), feedback);
         if !changes.is_empty() {
             println!("golem phase: publication");
             match self
@@ -752,7 +777,7 @@ impl RunContext<'_> {
                 }
                 Err(error) => {
                     let _reported = self
-                        .report_blocked(token, error, None, model, guard)
+                        .report_blocked(token, error, None, model, guard, approved_reply)
                         .await?;
                     // Publication may have partially succeeded; retain ownership for repair.
                     return Err(error);
@@ -778,6 +803,10 @@ impl RunContext<'_> {
             .await;
         reply?;
         check?;
+        if feedback && !result.timed_out {
+            *approved_reply =
+                session::ApprovedReply::from_published(&result.output.text, false, guard);
+        }
         Ok(Ok(()))
     }
 
@@ -789,6 +818,7 @@ impl RunContext<'_> {
         explanation: Option<&str>,
         model: &str,
         guard: &OutputGuard,
+        approved_reply: &mut Option<session::ApprovedReply>,
     ) -> Result<Result<()>> {
         let feedback = self.github.feedback_eligible(self.request, token).await;
         let label = self.github.mark_blocked(self.request, token).await;
@@ -837,6 +867,10 @@ impl RunContext<'_> {
         label?;
         reply?;
         check?;
+        if feedback == Ok(true) {
+            *approved_reply = explanation
+                .and_then(|text| session::ApprovedReply::from_published(text, true, guard));
+        }
         Ok(Err(error))
     }
 }

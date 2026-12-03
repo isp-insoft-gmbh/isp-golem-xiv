@@ -1552,21 +1552,8 @@ pub fn occurrence_id(namespace: &str) -> String {
 
 #[must_use]
 pub fn verify_queue_signature(pem: &str, signature: &str, body: &[u8], now_ms: u64) -> bool {
-    if body.len() > 16_384 {
-        return false;
-    }
-    let normalized = pem.replace("\r\n", "\n");
-    if !verify_signature(normalized.trim().as_bytes(), signature, body) {
-        return false;
-    }
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return false;
-    };
-    value
-        .get("timestamp_ms")
-        .and_then(serde_json::Value::as_u64)
-        .is_some_and(|timestamp| now_ms.abs_diff(timestamp) <= 60_000)
-        && match value.get("action").and_then(serde_json::Value::as_str) {
+    signed_runner_body(pem, signature, body, now_ms, 16_384).is_some_and(|value| {
+        match value.get("action").and_then(serde_json::Value::as_str) {
             Some("bind") => true,
             Some("complete") => {
                 value
@@ -1580,4 +1567,26 @@ pub fn verify_queue_signature(pem: &str, signature: &str, body: &[u8], now_ms: u
             }
             _ => false,
         }
+    })
+}
+
+/// Validates the exact body and freshness before parsing a trusted runner callback.
+#[must_use]
+pub(crate) fn signed_runner_body(
+    pem: &str,
+    signature: &str,
+    body: &[u8],
+    now_ms: u64,
+    limit: usize,
+) -> Option<serde_json::Value> {
+    if body.len() > limit {
+        return None;
+    }
+    let normalized = pem.replace("\r\n", "\n");
+    if !verify_signature(normalized.trim().as_bytes(), signature, body) {
+        return None;
+    }
+    let value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    let timestamp = value.get("timestamp_ms")?.as_u64()?;
+    (now_ms.abs_diff(timestamp) <= 60_000).then_some(value)
 }
