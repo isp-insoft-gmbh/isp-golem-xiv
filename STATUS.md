@@ -2,10 +2,10 @@
 
 Current state for whoever continues; decisions are in [DECISIONS.md](DECISIONS.md), proofs in [EVIDENCE.md](EVIDENCE.md), history in git and [history/](history/).
 
-## Where things stand (2026-11-26)
+## Where things stand (2026-12-03)
 
 - **All four slices accepted**; the last full run passed 47 of 47 gates on 2026-11-23 ([EVIDENCE.md](EVIDENCE.md#acceptance)).
-- **Live:** router deployed from `trunk` (check `/health`); runner v27 (SHA-256 `049e1159a1c3b483ea360f0a685720e6835dca02bdec07b7b75baf8712027b07`, Mise 2026.11.14) pinned in ops `trunk` `e9d668b`; all CI and golem jobs run on Blacksmith runners.
+- **Live:** router deployed from `trunk` (check `/health`); runner v28 (SHA-256 `6a16321af457cba5c8dfe3fedc91fd9b2be987be38ae2e5498618f6afb833a7a`, Mise 2026.11.14) pinned in ops `trunk` `f85bd8e`; all CI and golem jobs run on Blacksmith runners.
 - **Toktrak** runs Markdown-only golems on its OpenAI Codex and Anthropic seats; its bug, performance and security golems opened pull requests #164, #165 and #175, all merged.
   On v24 a Claude Code canary on the Anthropic seat passed its full lifecycle; the documentation and refactor golems have not yet run on a current runner.
 - **Docs:** README, developer onboarding in [CONTRIBUTING.md](CONTRIBUTING.md), the introductory Confluence page [isp-golem-xiv: Golems für unsere GitHub-Repositories](https://isp-insoft.atlassian.net/wiki/spaces/RD/pages/2279178242) and its child [isp-golem-xiv: Einstieg für Entwickler](https://isp-insoft.atlassian.net/wiki/spaces/RD/pages/2277376047) are current; the current line coverage ratchet holds router 98.4%, runner 88.9%, xtask 46.6%.
@@ -23,16 +23,16 @@ Oliver decided that 1.0 is the next `v<n>` release after these land, each as its
 v26 is the 1.0 milestone release; Codex/OpenAI and Pi/OpenAI passed live fixture canaries in approved writable disposable workspaces.
 Claude Code/Anthropic remains inconclusive: its check was queued with no matching run or reply observed before verified test-repository cleanup ([EVIDENCE.md](EVIDENCE.md#2026-11-26-v26-live-harness-canaries)).
 
-## Local authoring fix (2026-12-03)
+## Golem authoring (2026-12-03)
 
-Branch `fix/golem-authoring-index` adds the Pages authoring index, a third starter file for developers' coding agents, and exact reserved filenames at discovery and runner validation.
+New starter PRs include `.golems/AGENTS.md` pointing to the [published authoring index](https://isp-insoft-gmbh.github.io/isp-golem-xiv/llms.txt); discovery and runner validation exclude reserved documentation filenames.
 Existing starter PRs are not changed; `security.md` remains a valid golem filename.
-[Local verification](EVIDENCE.md#2026-12-03-golem-authoring-index-and-reserved-definitions) passed; the changes are not published or deployed.
+[Fixture verification](EVIDENCE.md#2026-12-03-golem-authoring-index-and-reserved-definitions) passed; Pages serves the plain-text index.
 Live acceptance for the new starter set is pending approval.
 
 ## Open gaps
 
-- Blocked check diagnostics are implemented and tested locally only; not released or deployed.
+- Runner v28 includes eligible blocked explanations in target checks; live behavior is not yet verified by a run.
 - The admin UI separates Operations and Repositories, with an owner-only Queue, exact pending cancellation, and Verify and release for already bound runs with terminal proof and a verified check or audit.
   Queue is grouped by paying seat with exact cross-seat blocker references; Repositories separates configuration from definition health.
   The historical unbound reservation is unchanged and is not eligible for this action.

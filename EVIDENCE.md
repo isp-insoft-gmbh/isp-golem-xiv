@@ -36,6 +36,12 @@ Two `ci` runs of commit `2ff1fa3` on different Blacksmith machines (run 45377744
 
 New dated proofs go here, newest first.
 
+### 2026-12-03: v28 rollout
+
+[Public Pages deployment](https://github.com/isp-insoft-gmbh/isp-golem-xiv/actions/runs/47108430088) served the authoring index as plain text with HTTP 200 and content matching the committed source.
+[Release verification](evidence/native-v28-integrity-20261203.json) matched the v28 binary to all three checksum records for `f84d16b`; [ops PR #46](https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/pull/46) pinned it after the router deployment.
+No live acceptance suite or provider canary was run for this rollout.
+
 ### 2026-12-03: Golem authoring index and reserved definitions
 
 The pre-fix Worker failed the validation regression for reserved Markdown, and the pre-fix native request parser admitted `copilot-instructions` when the test expected rejection.
