@@ -579,11 +579,99 @@ async fn malformed_writable_results_only_report_blocked_without_publication() {
         assert!(body.contains("Run blocked:"));
         // Untyped prose is never presented as the golem's explanation.
         assert!(!body.contains("ordinary answer"));
-        assert!(
-            observed[2].1["output"]["summary"]
-                .as_str()
-                .unwrap()
-                .contains("outcome: blocked")
+        let summary = observed[2].1["output"]["summary"].as_str().unwrap();
+        assert!(summary.contains("outcome: blocked"));
+        assert!(!summary.contains("ordinary answer"));
+    }
+}
+
+#[tokio::test]
+async fn blocked_check_discloses_only_a_safe_first_line_when_feedback_is_authorized() {
+    let diagnostic = "Cannot update <config>: maintainer approval required.";
+    let message = format!("{diagnostic}\r\nmodel: must-not-inject");
+    let secret = "synthetic-new-publication-token";
+    let guarded = format!("{message}\n{secret}");
+    let generic = "agent reported task blocked";
+    let detailed = format!("{generic}: `{diagnostic}`");
+    let blocked = Ok(Err(generic));
+    let credential = "credential detected; publication blocked";
+    let lookup = Err("GitHub rejected request");
+    let message = message.as_str();
+    let guarded = guarded.as_str();
+    for (status, actor, message, expected_error, expected_reason) in [
+        (200, "User", message, blocked, detailed.as_str()),
+        (200, "Bot", message, blocked, generic),
+        (503, "User", message, lookup, generic),
+        (200, "User", guarded, Ok(Err(credential)), credential),
+        (200, "User", "\nNot a first line", blocked, generic),
+        (200, "User", "Unsafe `code` span", blocked, generic),
+        (200, "User", "Unsafe\u{202e}direction", blocked, generic),
+    ] {
+        let mut request = request();
+        request.version = 2;
+        request.trigger = Some("event".into());
+        let mut comment = event_comment();
+        comment["user"]["type"] = json!(actor);
+        let feedback = status == 200 && actor == "User";
+        let mut responses = vec![(status, comment), (200, json!([]))];
+        if feedback {
+            responses.push((201, json!({})));
+        }
+        responses.push((200, json!({})));
+        let (github, observed) = server(responses);
+        let context = RunContext {
+            github: &github,
+            request: &request,
+            private_key: "unused",
+            run_id: "99",
+            attempt: "1",
+        };
+        let bytes = json!({"type":"assistant", "message":{"content":[{"type":"thinking", "thinking":"hidden-thinking-fixture"},{"type":"text", "text":"interim-prose-fixture"}]}}).to_string()
+            + "\n" + &json!({"type":"result", "subtype":"success", "is_error":false,
+                "result":"unstructured-result-fixture", "modelUsage":{"observed-model":{}},
+                "structured_output":{"disposition":"blocked", "message":message}}).to_string();
+        let mut guard = OutputGuard::default();
+        let output =
+            golem_runner::writable_agent_result(bytes.as_bytes(), b"stderr-fixture", &guard)
+                .unwrap();
+        guard.add(secret); // Publication credentials are added after the harness parser ran.
+        let result = context
+            .publish_writable(
+                "token",
+                Ok(WritableResult {
+                    base_sha: request.head_sha.clone(),
+                    changes: Ok(vec![]),
+                    output,
+                    timed_out: false,
+                }),
+                &guard,
+            )
+            .await;
+        assert_eq!(result, expected_error);
+        let observed = observed.join().unwrap().unwrap();
+        let (path, check) = observed.last().unwrap();
+        assert!(path.starts_with(&format!(
+            "PATCH /repos/{}/check-runs/55 ",
+            request.repository
+        )));
+        assert_eq!(check["conclusion"], "failure");
+        let summary = check["output"]["summary"].as_str().unwrap();
+        assert_eq!(
+            summary
+                .lines()
+                .filter_map(|line| line.strip_prefix("reason: "))
+                .collect::<Vec<_>>(),
+            [expected_reason]
+        );
+        for forbidden in ["must-not-inject", "-fixture", secret] {
+            assert!(!summary.contains(forbidden));
+        }
+        assert_eq!(
+            observed
+                .iter()
+                .filter(|(path, _)| path.contains("/comments ") && path.starts_with("POST "))
+                .count(),
+            usize::from(feedback)
         );
     }
 }
