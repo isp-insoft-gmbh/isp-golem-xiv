@@ -707,6 +707,11 @@ Reserve only the exact filenames listed in SPEC; do not case-fold or use suffix 
 Former `copilot-instructions` golems require a manual rename and updated invocations; do not rewrite stored audit or scheduling records or target repositories.
 Validate the root `llms.txt` and its chapter links before the existing Pages workflow uploads the build.
 
+### 2026-12-03: Keep authorized blocked diagnostics in the target check
+
+Use only the first safe line of the typed blocked reply, under the existing feedback authorization and writable message budget.
+Keep generic failure reporting when no safe diagnostic is available; keep diagnostic text out of runner errors and ops records.
+
 ### 2026-11-27: Group operator lists by resource and setup state
 
 Use seat groups with reservations first and preserve pending journal order within each group.

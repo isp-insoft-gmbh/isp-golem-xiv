@@ -52,6 +52,12 @@ A loopback GET at `/isp-golem-xiv/llms.txt` returned 200 as `text/plain` with th
 Its four canonical absolute links resolved to the expected built chapters, and each public chapter URL returned 200.
 The deployed index URL still returned an HTML 404; no Pages publication, router deployment, runner release, target PR, or seat run was performed.
 
+### 2026-12-03: Blocked check diagnostic, local only
+
+`runner/src/tests.rs` inspects outgoing check PATCH bodies for the same synthetic typed report under allowed, denied and failed feedback lookups, plus unsafe first lines and late credential redaction.
+The authorized case failed before the fix; `cargo +1.99.1 test --locked --offline -p golem-runner` passed afterward (136 passed, 2 ignored).
+No live, Docker agent, or seat validation was run.
+
 ### 2026-11-27: Grouped Queue and Repositories refinement
 
 The rebuilt Worker passed `mise run test-worker`, including 119 SQLite coordinator scenarios; backend code and authorization are unchanged from the guarded Queue implementation.

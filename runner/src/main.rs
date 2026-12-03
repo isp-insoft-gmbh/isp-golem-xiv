@@ -805,6 +805,23 @@ impl RunContext<'_> {
             Ok(false) => Ok(()),
             Err(error) => Err(error),
         };
+        // The check is attempted even without feedback authorization. Only the same
+        // authorized, typed reply may contribute a diagnostic to it.
+        let reason = explanation
+            .filter(|_| feedback == Ok(true))
+            // All writable harnesses already bound the complete message to 48,000 bytes.
+            .and_then(|text| text.split(['\r', '\n', '\u{85}', '\u{2028}', '\u{2029}']).next())
+            .map(str::trim)
+            .filter(|line| {
+                !line.is_empty()
+                    && !line.chars().any(|c| {
+                        c.is_control()
+                            || matches!(c, '`' | '\u{61c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                    })
+            })
+            // Render as literal text, not a Markdown link, mention or HTML.
+            .map(|line| format!("{error}: `{line}`"))
+            .filter(|reason| guard.check(reason).is_ok());
         let check = self
             .github
             .check_reason(
@@ -813,7 +830,7 @@ impl RunContext<'_> {
                 "blocked",
                 model,
                 self.run_id,
-                Some(error),
+                Some(reason.as_deref().unwrap_or(error)),
                 guard,
             )
             .await;
