@@ -33,7 +33,6 @@ Live acceptance for the new starter set is pending approval.
 ## Open gaps
 
 - Blocked check diagnostics are implemented and tested locally only; not released or deployed.
-
 - The admin UI separates Operations and Repositories, with an owner-only Queue, exact pending cancellation, and Verify and release for already bound runs with terminal proof and a verified check or audit.
   Queue is grouped by paying seat with exact cross-seat blocker references; Repositories separates configuration from definition health.
   The historical unbound reservation is unchanged and is not eligible for this action.
