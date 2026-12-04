@@ -256,6 +256,9 @@ An authorized sandbox can disclose any value it can read, including via its perm
    Any ops trunk movement requires a reviewed pin update; a well-formed pin alone is not readiness.
    Verify real dispatch returns a run ID and the derived GitHub OIDC claims match the expected environment, workflow, SHA, event, repository ID, request audience, run and first attempt.
    A lost dispatch response never grants credentials to a run discovered by title.
+   Reruns cannot receive credentials.
+   Reconciliation uses read-only evidence for exact attempt one, requires the latest attempt to be terminal, and rechecks the latest attempt after writing the target check before releasing the reservation.
+   Missing, ambiguous, or conflicting evidence keeps the seat held.
    Any test spending a seat requires separate approval.
 5. Before rolling back, remove `CREDENTIAL_WORKFLOW_SHA`, deploy that configuration, and let credential reservations reach terminal state under a compatible coordinator.
    Verify previous versions refuse the versioned dispatch without falling back and never roll back queue code while credential records are active.

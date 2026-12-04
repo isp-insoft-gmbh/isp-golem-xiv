@@ -36,6 +36,19 @@ Two `ci` runs of commit `2ff1fa3` on different Blacksmith machines (run 45377744
 
 New dated proofs go here, newest first.
 
+### 2026-12-04: Credential rerun reconciliation review fix
+
+The new [built-Worker regression](router/tests/worker.mjs) failed on `ea91f20`: the ready successor stayed queued after the latest credential attempt had completed.
+`mise run test-worker` rebuilt the fixed Worker and passed the full workerd suite with both real Durable Objects and mocked GitHub responses.
+Attempt two received no envelope, and reconciliation read exact attempt one through the read-only `/actions/runs/{id}/attempts/1` endpoint.
+Missing, mismatched, nonterminal, ambiguous and failed API responses retained the reservation and left the check queued.
+An earlier race fixture held the seat when a rerun became in-progress during the check write.
+The strengthened fixture replaces terminal attempt two with terminal attempt three during the check write, with the same conclusion.
+The row stayed bound and the successor did not dispatch until the next tick observed attempt three unchanged.
+A temp copy of the built artifact with a terminal-only recheck failed at the expected assertion: the row became terminal when the test required it to stay bound.
+The completed check reflected attempt one's success rather than the later attempt's failure.
+No live Actions calls or seat runs were made.
+
 ### 2026-12-04: Credential delivery local verification
 
 A fresh build plus `node tools/router-runtime-tests.mjs --credential-sandbox` under WSL used the built Worker, both real Durable Objects, signed synthetic GitHub Actions claims, and HTTP doubles.

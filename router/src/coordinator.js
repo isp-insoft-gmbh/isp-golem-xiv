@@ -428,12 +428,14 @@ export class Coordinator {
     const result = JSON.parse(await bounded(reply, 131072));
     return release ? {key, profiles:result.profiles} : result.revision === request.credential_revision ? result : null;
   }
-  async finishCredentialCheck(row, request, outcome) {
+  async finishCredentialCheck(row, request, outcome, latest = null) {
     // Never derive check text, an audit or an artifact from the agent container.
     const check = await this.checkIdentity(request);
     const log = row.run_id === null ? `https://github.com/${opsName}/actions` : `https://github.com/${opsName}/actions/runs/${row.run_id}`;
     if (check) await this.api(`/repos/${request.repository}/check-runs/${request.check_run_id}`, 'PATCH', {status:'completed', conclusion:outcomes[outcome], output:{title:outcome, summary:`outcome: ${outcome}\nseat: ${request.seat_login}/${request.provider}\nharness: ${request.harness}\nmodel: unobserved\nbudget: ${request.timeout_seconds}s\nlog: ${log}\nreason: credential run records only workflow status`}});
     else if (await this.api(`/repos/${request.repository}`, 'GET', undefined, true)) throw new Failure(503);
+    // As with operator release, a rerun during the check write must keep the seat held.
+    if (latest && JSON.stringify(terminalRun(await this.run(row, row.run_id))) !== JSON.stringify(latest)) return;
     row.state = 'terminal';
     row.outcome = outcome;
     await this.save();
@@ -504,14 +506,16 @@ export class Coordinator {
       }
     }
   }
-  async run(row, runId) {
-    const run = await this.api(`${ops}/actions/runs/${runId}`, 'GET', undefined, true);
+  async run(row, runId, attempt = null) {
+    const attemptPath = attempt === null ? '' : `/attempts/${attempt}`;
+    const run = await this.api(`${ops}/actions/runs/${runId}${attemptPath}`, 'GET', undefined, true, false, row.credential ? 200 : null);
     if (!run) return null;
     const request = await this.request(row);
     if (run.id !== runId || run.event !== 'workflow_dispatch' || run.head_branch !== 'trunk'
       || run.path !== (row.credential ? credentialWorkflow : '.github/workflows/runner.yml')
       || run.display_title !== (row.credential ? `credential ${request.delivery_id}` : `${request.repository} ${request.golem}`)
-      || (row.credential && run.head_sha !== request.workflow_sha) || !positive(run.run_attempt)) throw new Failure(409, 'mismatch');
+      || (row.credential && run.head_sha !== request.workflow_sha) || !positive(run.run_attempt)
+      || (attempt !== null && run.run_attempt !== attempt)) throw new Failure(409, 'mismatch');
     return run;
   }
   async callback(body) {
@@ -762,12 +766,14 @@ export class Coordinator {
           } else if (row.dispatched && row.run_id === null) {
             // No dispatch ID means no credentials could have been issued even if Actions accepted it.
             await this.finishCredentialCheck(row, request, 'blocked');
-          } else if (row.dispatched) {
-            const run = await this.run(row, row.run_id);
-            if (run?.status === 'completed' && run.run_attempt === 1 && terminalConclusions.has(run.conclusion)) {
-              await this.finishCredentialCheck(row, request, run.conclusion === 'success' && row.state === 'bound' ? 'no_change' : 'blocked');
-            }
-          } else if (row.state === 'stop_requested') {
+          } else if (row.dispatched && row.attempt === 1) {
+            const latest = terminalRun(await this.run(row, row.run_id));
+            if (!latest) continue;
+            const first = terminalRun(await this.run(row, row.run_id, 1));
+            if (!first || (latest.attempt === 1 && JSON.stringify(first) !== JSON.stringify(latest))) continue;
+            const outcome = first.conclusion === 'success' && row.state === 'bound' ? 'no_change' : 'blocked';
+            await this.finishCredentialCheck(row, request, outcome, latest);
+          } else if (row.state === 'stop_requested' && !row.dispatched) {
             await this.finishCredentialCheck(row, request, 'stopped');
           }
           continue;

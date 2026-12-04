@@ -123,10 +123,22 @@ async function github(request) {
       assert.ok(!('profiles' in wire) && !('credential_revision' in wire) && !('sealed' in wire));
       const id = 10000 + credential.runs.size;
       credential.runs.set(id, {id, wire, event:'workflow_dispatch',path:'.github/workflows/credential-runner.yml',head_branch:'trunk',head_sha:credential.tip,
-        display_title:`credential ${wire.delivery_id}`,run_attempt:1,status:'in_progress'});
+        display_title:`credential ${wire.delivery_id}`,run_attempt:1,status:'in_progress',updated_at:'2026-12-04T12:00:00Z'});
       return answer(200, {workflow_run_id:id});
     }
+    const attempt = path.match(/^\/repos\/isp-insoft-gmbh\/isp-golem-xiv-ops\/actions\/runs\/(\d+)\/attempts\/1$/);
+    if (attempt) {
+      assert.equal(method,'GET');
+      const id = Number(attempt[1]);
+      credential.attemptReads.push(id);
+      if (credential.firstAttempt.has(id)) return answer(...credential.firstAttempt.get(id));
+      const run = credential.runs.get(id);
+      if (run?.run_attempt !== 1) return answer(404, {});
+      const {wire, ...first} = run;
+      return answer(200, first);
+    }
     if (path.startsWith(`/repos/${ops}/actions/runs/`) && credential.runs.has(Number(path.split('/').at(-1)))) {
+      if (credential.latestStatus) return answer(credential.latestStatus, {});
       const {wire, ...run} = credential.runs.get(Number(path.split('/').at(-1)));
       return answer(200, run);
     }
@@ -134,7 +146,10 @@ async function github(request) {
       const id = Number(path.split('/').at(-1));
       const saved = state.checks[id-1];
       if (!saved) return answer(404, {});
-      if (method === 'PATCH') Object.assign(saved, await request.json());
+      if (method === 'PATCH') {
+        Object.assign(saved, await request.json());
+        credential.afterCheckPatch?.(id);
+      }
       return answer(200, {...saved,id,app:{id:4605060}});
     }
   }
@@ -1117,7 +1132,7 @@ async function credentialExecution({operatorCookie, csrf, router, base64, seal, 
   const pin = '3'.repeat(40), stalePin = '4'.repeat(40);
   const signer = generateKeyPairSync('rsa', {modulusLength:2048});
   const jwk = {...signer.publicKey.export({format:'jwk'}),kid:'fixture-job-issuer',alg:'RS256',use:'sig'};
-  const pipeline = state.credentialWorkflow = {tip:stalePin,tips:[],jwk,runs:new Map(),journal:{sha:'5'.repeat(40),content:Buffer.from(JSON.stringify({version:2,records:[]})).toString('base64')}};
+  const pipeline = state.credentialWorkflow = {tip:stalePin,tips:[],jwk,runs:new Map(),firstAttempt:new Map(),attemptReads:[],journal:{sha:'5'.repeat(40),content:Buffer.from(JSON.stringify({version:2,records:[]})).toString('base64')}};
   const prior = {permission:state.onboard.permission,golems:state.onboard.golems,installation,protocol2,documents:state.documents};
   state.onboard.permission = 'admin';
   state.onboard.golems = new Map([['credential-task.md', credentialDefinition]]);
@@ -1177,7 +1192,14 @@ async function credentialExecution({operatorCookie, csrf, router, base64, seal, 
     assert.equal(first.wire.instructions,'');
     assert.equal(first.wire.issue_number,null);
     assert.equal((await release(first,{run_id:'40'})).status,403);
-    assert.equal((await release(first,{run_attempt:'2'})).status,403);
+    first.run_attempt = 2;
+    for (const [claims, body, status] of [[{run_attempt:'2'},{},403], [{run_attempt:'2'},{attempt:2},400], [{},{},409]]) {
+      const rerunRelease = await release(first,claims,body);
+      assert.equal(rerunRelease.status,status,'attempt two cannot receive credentials');
+      const refusal = await rerunRelease.json();
+      assert.ok(!('profiles' in refusal) && !('key' in refusal));
+    }
+    first.run_attempt = 1;
     assert.equal((await release(first,{workflow_sha:stalePin})).status,403);
     assert.equal((await release(first,{repo:'irrelevant',repository_id:'501'})).status,403);
     assert.equal((await release(first,{exp:Math.floor(Date.now()/1000)-1})).status,403);
@@ -1192,9 +1214,52 @@ async function credentialExecution({operatorCookie, csrf, router, base64, seal, 
     await tickApp(when);
     await tickApp(when+60_000);
     assert.equal(pipeline.runs.size,1,'schedule waits on the seat and golem held by the manual run');
-    Object.assign(first,{status:'completed',conclusion:'success'});
+    const {wire, ...firstExecution} = first;
+    const terminalFirst = {...firstExecution,status:'completed',conclusion:'success',updated_at:'2026-12-04T12:01:00Z'};
+    const terminalRerun = {status:'completed',conclusion:'failure',run_attempt:2,updated_at:'2026-12-04T12:02:00Z'};
+    const holdsSeat = () => {
+      const rows = JSON.parse(Buffer.from(pipeline.journal.content,'base64')).records;
+      assert.equal(rows.find(row => row.id === wire.delivery_id)?.state,'bound');
+      assert.equal(pipeline.runs.size,1,'held seat cannot dispatch its waiting schedule');
+    };
+    pipeline.firstAttempt.set(first.id,[200,terminalFirst]);
+    for (const latest of [{status:'in_progress'}, {path:'.github/workflows/runner.yml'}, {conclusion:null}]) {
+      Object.assign(first,terminalRerun,latest);
+      await tickApp(when+120_000);
+      holdsSeat();
+      Object.assign(first,firstExecution);
+    }
+    Object.assign(first,terminalRerun);
+    pipeline.latestStatus = 503;
     await tickApp(when+120_000);
-    assert.equal(pipeline.runs.size,2,'trusted scheduler dispatched approved pinned golem after the manual run ended');
+    holdsSeat();
+    delete pipeline.latestStatus;
+    for (const proof of [[404,{}], [503,{}], [200,{...terminalFirst,id:first.id+77}], [200,{...terminalFirst,run_attempt:2}], [200,{...terminalFirst,head_sha:stalePin}], [200,{...terminalFirst,updated_at:null}], [200,{...terminalFirst,status:'queued'}]]) {
+      pipeline.firstAttempt.set(first.id,proof);
+      await tickApp(when+120_000);
+      holdsSeat();
+    }
+    assert.equal(state.checks[first.wire.check_run_id-1].status,'queued','inconclusive evidence cannot complete the check');
+    pipeline.firstAttempt.set(first.id,[200,terminalFirst]);
+    let raced = false;
+    pipeline.afterCheckPatch = id => {
+      if (id === first.wire.check_run_id) {
+        raced = true;
+        Object.assign(first,{...terminalRerun,run_attempt:3,updated_at:'2026-12-04T12:03:00Z'});
+      }
+    };
+    await tickApp(when+120_000);
+    assert.equal(raced,true,'the latest attempt actually changed during the check write');
+    assert.equal(first.run_attempt,3);
+    assert.equal(first.status,'completed');
+    assert.equal(first.conclusion,terminalRerun.conclusion);
+    holdsSeat();
+    delete pipeline.afterCheckPatch;
+    await tickApp(when+120_000);
+    assert.equal(pipeline.runs.size,2,'trusted scheduler dispatched after terminal attempt one and terminal latest rerun');
+    assert.ok(pipeline.attemptReads.length > 0 && pipeline.attemptReads.every(id => id === first.id));
+    assert.equal(state.checks[first.wire.check_run_id-1].conclusion,'success','credential check reflects attempt one, not the failed rerun');
+    console.log('Credential reconciliation: attempt two denied; terminal attempt one and stable terminal latest rerun required before freeing the seat.');
     const scheduled = [...pipeline.runs.values()][1];
     assert.equal(scheduled.wire.trigger,'schedule');
     assert.equal(scheduled.wire.actor_id,null);

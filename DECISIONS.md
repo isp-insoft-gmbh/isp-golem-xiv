@@ -718,6 +718,7 @@ The shared coordinator reserves the same seat and golem resources; it stores imm
 The scheduler cursor retains nonsecret admission metadata for a prepared scheduled occurrence.
 The queue journal contains the nonsecret request digest and dispatch run ID; loss of the immutable request record fails closed.
 Use GitHub's exact dispatch result before verifying OIDC; never bind a credential job by a title or a generic HMAC callback.
+Credential reconciliation after a rerun still uses exact attempt one for the check outcome; it frees the reservation only after terminal proof for the latest attempt remains unchanged across the check write.
 Pin the exact ops trunk commit, recheck current repo identity and default head, and release at most once against the unchanged profile-store revision.
 A lost or ambiguous response does not trigger a retry with a different run identity.
 

@@ -15,6 +15,7 @@ Current state for whoever continues; decisions are in [DECISIONS.md](DECISIONS.m
 Management is deployed via #109 from `31bd5ac`.
 `feat/credential-delivery` stages manual and scheduled credential runs, exact-workflow OIDC release and isolated environment delivery; execution is not deployed or enabled.
 The staging workflow is separate from the live ops mirror.
+The local #110 review fix keeps credential reservations held until reconciliation proves exact attempt one and the latest attempt terminal.
 See [trust boundary](DECISIONS.md#2026-12-04-repository-credential-profile-trust-boundary), [execution rollout](OPERATIONS.md#credential-execution-rollout) and [local evidence](EVIDENCE.md#2026-12-04-credential-delivery-local-verification).
 
 ## Before 1.0
