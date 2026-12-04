@@ -7,9 +7,11 @@ import { fileURLToPath } from "node:url";
 const modulePath = fileURLToPath(new URL("./deploy.nu", import.meta.url)).replaceAll("\\", "/");
 const boundary = "golem-http-test-123456";
 const wasm = Buffer.from([0, 97, 115, 109, 1, 0, 0, 0, 255, 254, 0, 13, 10]);
-const javascript = 'export default {}; export { Coordinator } from "./coordinator.js";';
+const javascript = 'export default {}; export { Coordinator } from "./coordinator.js"; export { CredentialProfiles } from "./runtime.js";';
 const coordinator = 'import { appJwt } from "./runtime.js"; export class Coordinator {}';
-const runtime = 'export function appJwt() {}';
+const runtime = 'export function appJwt() {} export class CredentialProfiles {}';
+const profilePublic = Buffer.from([9, ...new Uint8Array(31)]).toString('base64');
+const profileTag = 'credential-profiles-sqlite-v1';
 const modules = [
   ["index.js", "application/javascript+module", Buffer.from(javascript)],
   ["index_bg.wasm", "application/wasm", wasm],
@@ -41,7 +43,7 @@ const server = createServer(async (request, response) => {
       const state = request.url.split("/").at(-1);
       if (state === "denied") response.statusCode = 403;
       const script = { id: "isp-golem-xiv" };
-      if (state === "applied" || (state === "stateful" && redeployments > 0)) script.migration_tag = "coordinator-sqlite-v1";
+      if (state === "stateful") script.migration_tag = redeployments === 0 ? "coordinator-sqlite-v1" : profileTag;
       if (state === "unknown") script.migration_tag = "unrecognized";
       if (state === "invalid-tag") script.migration_tag = 42;
       response.end(JSON.stringify({ success: state !== "denied", result: state === "malformed" ? {} : { default_environment: { script } }, errors: [{message: "dummy-secret-must-not-leak"}] }));
@@ -87,8 +89,17 @@ const server = createServer(async (request, response) => {
     assert.equal(header, '\r\nContent-Disposition: form-data; name="metadata"; filename="metadata"\r\nContent-Type: application/json');
     const metadata = JSON.parse(encoded);
     assert.equal(metadata.main_module, "index.js");
-    if (request.url === "/redeploy" && redeployments > 0) assert.ok(!("migrations" in metadata), "redeployment must not recreate SQLite namespace");
-    else assert.deepEqual(metadata.migrations, {new_tag: "coordinator-sqlite-v1", steps: [{new_sqlite_classes: ["Coordinator"]}]});
+    const newStore = {new_sqlite_classes: ['CredentialProfiles']};
+    const publicBinding = metadata.bindings.find(binding => binding.name === 'CREDENTIAL_PROFILE_PUBLIC_KEY');
+    if (request.url === '/redeploy') {
+      if (redeployments === 0) assert.deepEqual(metadata.migrations, {old_tag:'coordinator-sqlite-v1', new_tag:profileTag, steps:[newStore]});
+      else assert.ok(!('migrations' in metadata), 'redeployment must not recreate either SQLite namespace');
+      assert.deepEqual(publicBinding, {name:'CREDENTIAL_PROFILE_PUBLIC_KEY', type:'plain_text', text:profilePublic});
+    } else {
+      assert.deepEqual(metadata.migrations, {new_tag:profileTag, steps:[{new_sqlite_classes:['Coordinator']}, newStore]});
+      assert.equal(publicBinding, undefined, 'empty configuration does not enable management');
+    }
+    assert.deepEqual(metadata.bindings.find(binding => binding.name === 'CREDENTIAL_PROFILES'), {name:'CREDENTIAL_PROFILES',type:'durable_object_namespace',class_name:'CredentialProfiles'});
     assert.deepEqual(metadata.bindings.find(binding => binding.name === "COORDINATOR"), {name: "COORDINATOR", type: "durable_object_namespace", class_name: "Coordinator"});
     assert.deepEqual(metadata.bindings.find(binding => binding.name === "SESSION_CACHE"), {name: "SESSION_CACHE", type: "d1", database_id: sessionDatabaseId});
     assert.deepEqual(metadata.bindings.find(binding => binding.name === "APP_CLIENT_SECRET"), {name: "APP_CLIENT_SECRET", type: "secret_text", text: "dummy-client"});
@@ -132,10 +143,10 @@ try {
 let body = multipart-body $metadata (${JSON.stringify(javascript)} | into binary) 0x[0061736d01000000fffe000d0a] (${JSON.stringify(coordinator)} | into binary) (${JSON.stringify(runtime)} | into binary) "${boundary}";
 upload-worker "${base}/upload" "Bearer dummy-token" $body "${boundary}"`;
   for (let index = 0; index < responses.length; index++) await execute(upload, index === 0, index === 0 ? undefined : "Cloudflare upload failed");
-  for (const state of ["fresh", "applied", "unknown", "malformed", "denied", "invalid-tag"]) {
-    await execute(`let tag = current-migration "${base}/migration/${state}" "Bearer dummy-token"; let metadata = ${metadata} $tag; if $tag == "coordinator-sqlite-v1" and ("migrations" in $metadata) { error make {msg: "migration replay"} }`, state === "fresh" || state === "applied");
+  for (const state of ["fresh", "unknown", "malformed", "denied", "invalid-tag"]) {
+    await execute(`let tag = current-migration "${base}/migration/${state}" "Bearer dummy-token"; let metadata = ${metadata} $tag`, state === 'fresh');
   }
-  const redeploy = upload.replace(`let metadata = ${metadata};`, `let tag = current-migration "${base}/migration/stateful" "Bearer dummy-token"; let metadata = ${metadata} $tag;`).replace(`${base}/upload`, `${base}/redeploy`);
+  const redeploy = upload.replace(`let metadata = ${metadata};`, `let tag = current-migration "${base}/migration/stateful" "Bearer dummy-token"; let metadata = ${metadata} $tag "${profilePublic}";`).replace(`${base}/upload`, `${base}/redeploy`);
   await execute(redeploy, true);
   await execute(redeploy, true);
   assert.equal(redeployments, 2);
@@ -146,7 +157,7 @@ upload-worker "${base}/upload" "Bearer dummy-token" $body "${boundary}"`;
     await execute(`validate-session-database "${base}/d1-fixture/${state}" "Bearer dummy-token"`, state === "ready", diagnostic);
   }
   assert.equal(received, 3);
-  assert.equal(migrationLookups, 9);
+  assert.equal(migrationLookups, 8);
   assert.equal(schedules, 2);
   console.log("deploy: four binary-exact modules; first/redeploy/unknown migrations; D1 identity and schema preflight; minute cron; HTTP/API failures and redaction passed");
 } finally {

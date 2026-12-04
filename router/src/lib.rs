@@ -207,6 +207,29 @@ pub struct Frontmatter {
     pub timeout: Option<String>,
     pub verify: Option<String>,
     pub runner: Option<String>,
+    #[serde(rename = "credentials", deserialize_with = "credential_profiles")]
+    credential_profiles: Option<Vec<String>>,
+}
+
+fn credential_profiles<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    // An explicit null must never be treated as an absent opt-in.
+    Vec::deserialize(deserializer).map(Some)
+}
+
+pub const CREDENTIAL_PROFILES_UNAVAILABLE: &str = "repository credential execution is unavailable";
+
+#[must_use]
+pub fn valid_credential_profile(name: &str) -> bool {
+    name.len() <= 64
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name.split('-').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
 }
 
 #[derive(Debug, Deserialize)]
@@ -266,8 +289,27 @@ fn valid_branch(branch: &str) -> bool {
         })
 }
 
+fn validate_credential_profiles(front: &Frontmatter, errors: &mut Vec<String>) {
+    if let Some(profiles) = &front.credential_profiles {
+        // Until release authority exists, do not prepare even an otherwise valid definition.
+        errors.push(CREDENTIAL_PROFILES_UNAVAILABLE.into());
+        let mut names = std::collections::BTreeSet::new();
+        if profiles.is_empty()
+            || profiles
+                .iter()
+                .any(|name| !valid_credential_profile(name) || !names.insert(name))
+        {
+            errors.push("credentials must list distinct profile names".into());
+        }
+        if !front.triggers.is_empty() {
+            errors.push("credentials cannot be combined with event triggers".into());
+        }
+    }
+}
+
 fn validate_frontmatter(front: &Frontmatter) -> Vec<String> {
     let mut errors = Vec::new();
+    validate_credential_profiles(front, &mut errors);
     if (!front.triggers.is_empty() || front.schedule.is_some()) && front.owner.is_none() {
         errors.push("owner required with triggers or schedule".into());
     }
@@ -1320,6 +1362,19 @@ pub fn seat_reply(login: &str, seats: &[&str], preferred: Option<&str>) -> Strin
 }
 
 impl Golem {
+    #[must_use]
+    pub fn requests_credentials(&self) -> bool {
+        self.frontmatter.credential_profiles.is_some()
+    }
+
+    #[must_use]
+    pub fn credential_profiles(&self) -> &[String] {
+        self.frontmatter
+            .credential_profiles
+            .as_deref()
+            .unwrap_or_default()
+    }
+
     #[must_use]
     pub fn timeout_seconds(&self) -> Option<u32> {
         timeout_seconds(self.frontmatter.timeout.as_deref())

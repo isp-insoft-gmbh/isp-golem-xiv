@@ -711,6 +711,34 @@ Log: 2026-11-20 "One definition per scan bound; ignored outputs never publish"
 
 New dated entries go here, newest first.
 
+### 2026-12-04: Prepare production management without credential execution
+
+Oliver approved wiring management into the existing production deploy workflow, without deploying it from this branch.
+Create only the dedicated SQLite namespace on upgrade; preserve the Coordinator and transcript cache.
+Bind the profile public key from a nonsecret production Actions variable, and leave the private key offline for this rollout.
+If the variable is missing, ordinary golems continue while profile management fails closed.
+Keep the existing App permissions, runner pin and credential execution refusals.
+
+### 2026-12-04: Repository credential profile trust boundary
+
+Oliver approved `credentials: [staging-read]` declarations, per-repository management and explicit per-golem grants in `/admin`, and only manual and scheduled runs.
+Manual authorization requires a fresh target-repository admin role tied to a stable GitHub identity, same-origin session and CSRF, with no freeform instructions.
+Scheduled authorization requires the trusted scheduler and its fixed definition, not an incoming event or an asserted trigger string.
+Both must pin a default-branch commit and use only that checkout, never an old golem branch, issue, pull request, comment or continuation context.
+Recheck repository ID, grant and pinned revision before seats and again for the exact bound run at release.
+Oliver also approved a dedicated encrypted store, separate key custody, and just-in-time release authenticated with Actions OIDC bound to the exact trusted workflow, request, first attempt and run.
+Use fixed profile-specific sandbox env keys, not a connector or arbitrary environment injection.
+An authorized sandbox that can read a value can disclose it; no literal redactor can stop arbitrary transformations or permitted network sends.
+Do not rely on masking or on the current writable host mount to contain credential-bearing code.
+
+Local management uses a dedicated Durable Object partitioned by numeric repository ID.
+Reuse browser sealed boxes with a profile public key, not the GitHub Actions seat key or the queue HMAC key.
+The store contains authoritative non-rebuildable state; replacing or deleting a profile clears its grants, and immutable expected revisions reject stale or concurrent updates.
+Never restore grants automatically.
+No profile state goes in transcript D1 or Git tags.
+Management is implemented locally, while the shared parser still refuses every credential golem at execution boundaries.
+`contract.nuon` is unchanged.
+
 ### 2026-12-03: Enable bounded owner-only session activity
 
 Use the existing dedicated D1 database with additive schema first, Worker binding second, then a verified release and ops runner pin.

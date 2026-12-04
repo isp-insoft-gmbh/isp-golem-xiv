@@ -8,6 +8,47 @@ use sha2::Sha256;
 use std::fmt::Write;
 
 #[test]
+fn credential_frontmatter_never_degrades_to_an_ordinary_definition() {
+    for (yaml, recognized) in [
+        ("credentials: [staging-read]", true),
+        (
+            "credentials: [staging-read]\nschedule: daily\nowner: member",
+            true,
+        ),
+        (
+            "credentials: [staging-read]\ntriggers: [issues.opened]\nowner: member",
+            true,
+        ),
+        ("credentials: []", true),
+        ("credentials: [staging-read, staging-read]", true),
+        ("credentials: [LD_PRELOAD]", true),
+        ("credentials: staging-read", false),
+        ("credentials: null", false),
+        ("credentials: [staging-read]\ncredentials: [other]", false),
+    ] {
+        let definition = parse_golem("hello", &format!("---\n{yaml}\n---\nTask"));
+        assert_eq!(definition.requests_credentials(), recognized, "{yaml}");
+        assert!(!definition.errors.is_empty(), "{yaml}");
+        let public = serde_json::to_string(&definition).unwrap();
+        assert!(!public.contains("staging-read"), "{public}");
+        assert!(!public.contains("LD_PRELOAD"), "{public}");
+    }
+    let declared = parse_golem(
+        "hello",
+        "---\ncredentials: [staging-read, second-profile]\n---\nTask",
+    );
+    assert_eq!(
+        declared.credential_profiles(),
+        ["staging-read", "second-profile"]
+    );
+    assert_eq!(declared.errors, [router::CREDENTIAL_PROFILES_UNAVAILABLE]);
+    let ordinary = parse_golem("hello", "---\n---\nTask about credentials: [staging-read]");
+    assert_eq!(ordinary.errors, Vec::<String>::new());
+    assert_eq!(ordinary.credential_profiles(), [] as [String; 0]);
+    assert!(!ordinary.requests_credentials());
+}
+
+#[test]
 fn seat_choice_prefers_golem_provider_then_preferred_then_order_and_names_fallback() {
     use router::{SeatChoice, choose_seat, harness_works};
     let plain = parse_golem("hello", "---\n---\nTask");
@@ -852,8 +893,16 @@ mod registration {
         let empty = seats_page("member", &[], None, "ab12");
         assert!(empty.contains("You have no seats yet.") && !empty.contains("id=\"preferred\""));
         let admin = admin_page("member", "fixture-csrf");
-        assert!(admin.contains("<script src=\"/admin.js\" defer></script>"));
-        assert_eq!(admin.matches("<script").count(), 1);
+        assert_eq!(
+            admin
+                .lines()
+                .filter(|line| line.starts_with("<script"))
+                .collect::<Vec<_>>(),
+            [
+                "<script src=\"/seats.js\" defer></script>",
+                "<script src=\"/admin.js\" defer></script>"
+            ]
+        );
         assert!(!admin.contains("onclick") && !admin.contains("onsubmit"));
         // Refreshing sign-ins rotate: people must create a fresh, golem-only sign-in on any OS.
         assert!(empty.contains("fresh sign-in used only by golems"));

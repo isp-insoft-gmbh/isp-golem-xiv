@@ -14,12 +14,18 @@
     const context = blake2b.blake2bInit(nacl.box.nonceLength);
     blake2b.blake2bUpdate(context, input);
     const nonce = blake2b.blake2bFinal(context);
-    const boxed = nacl.box(message, nonce, recipient, ephemeral.secretKey);
-    ephemeral.secretKey.fill(0);
-    const sealed = new Uint8Array(32 + boxed.length);
-    sealed.set(ephemeral.publicKey);
-    sealed.set(boxed, 32);
-    return sealed;
+    try {
+      // TweetNaCl accepts low-order public keys. A zero X25519 result would make the box public.
+      const shared = nacl.scalarMult(ephemeral.secretKey, recipient);
+      const contributory = shared.some(byte => byte !== 0);
+      shared.fill(0);
+      if (!contributory) throw new Error('invalid public key');
+      const boxed = nacl.box(message, nonce, recipient, ephemeral.secretKey);
+      const sealed = new Uint8Array(32 + boxed.length);
+      sealed.set(ephemeral.publicKey);
+      sealed.set(boxed, 32);
+      return sealed;
+    } finally { ephemeral.secretKey.fill(0); }
   }
   function toBase64(bytes) {
     let text = '';
@@ -31,7 +37,8 @@
   self.golemBase64 = {toBase64, fromBase64};
   if (typeof document === 'undefined') return;
 
-  const csrf = document.querySelector('meta[name="golem-csrf"]').content;
+  const csrf = document.querySelector('meta[name="golem-csrf"]')?.content;
+  if (!csrf) return; // Repositories uses the sealed-box helper but not the seat forms.
   const status = document.getElementById('status');
   async function post(path, body) {
     const response = await fetch(path, {method: 'POST', credentials: 'same-origin', cache: 'no-store', headers: {'Content-Type': 'application/json', 'X-Golem-Csrf': csrf}, body: JSON.stringify(body)});

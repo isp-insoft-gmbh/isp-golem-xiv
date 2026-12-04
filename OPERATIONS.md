@@ -201,6 +201,60 @@ Read-only runs print the snapshot, Mise selection and agent phases and end with 
    A Worker without this feature also lacks its cleanup tick, so arrange authorized retention for existing rows if rollback persists.
    Do not assume rollback or deleting a row erases provider-managed copies.
 
+## Repository credential profiles: management-only rollout
+
+Do not add `credentials: [staging-read]` to production golem definitions yet.
+The router deliberately disables declarations, including scheduled definitions and stale dashboard run boxes.
+The ordinary Repositories listing shows only the disabled reason.
+Once management is deployed and configured, a current target-repository admin with a fresh identity-bearing browser session can open **Load credential profiles** on a configured repository.
+The browser seals each value for the profile public key before upload; the Worker stores ciphertext in a dedicated per-repository Durable Object and never returns it to the admin UI.
+Grants require a declaration naming that profile at the displayed default-branch commit.
+Replacing or deleting a value removes all its grants; recreating a profile does not restore them.
+The profile store is not the transcript cache and writes no Git refs, Actions inputs, or GitHub secrets.
+There is no release route, credential-bearing runner mode, or manual or scheduled credential dispatch.
+
+### Enable management
+
+1. In GitHub's `production` environment, set the Actions **variable** `CREDENTIAL_PROFILE_PUBLIC_KEY` to standard padded Base64 of the raw 32-byte public key from a dedicated libsodium `crypto_box_keypair` (X25519).
+   This is exactly 44 characters with one trailing `=`, no whitespace, PEM, SSH prefix, or Base64URL alphabet.
+   Keep the matching raw 32-byte `crypto_box_keypair` secret key separately in approved offline custody; if encoded as text, use standard padded Base64 of those bytes, not a seed or PKCS#8.
+   No private key variable or runtime binding exists for this rollout; do not put it in GitHub or Cloudflare.
+   Verify the public key matches the retained pair before accepting uploads.
+   An unset or empty variable leaves management unavailable without disabling ordinary golems; malformed configuration fails deploy metadata validation.
+2. Deploy through existing trunk CI.
+   The Worker exports `CredentialProfiles` and binds it as `CREDENTIAL_PROFILES`.
+   The additive `credential-profiles-sqlite-v1` migration creates that SQLite namespace without touching the Coordinator or transcript D1; subsequent deployments do not replay it.
+   No new GitHub App permissions, runner release, ops pin, or seat run are needed for management.
+3. Verify the exact deployed Worker SHA and `/health`, the migration tag and binding metadata, then confirm management is visible to an active target-repository admin and denied to a non-admin.
+   Re-sign in if the identity cookie predates this rollout.
+   Do not log or fetch credential contents for verification.
+4. To disable management, remove the public variable and redeploy the compatible Worker without removing the class, namespace, or current migration tag.
+   Do not roll back via a deploy script that predates `credential-profiles-sqlite-v1`.
+   Key rotation is a public-key update followed by new sealed values and explicit new grants, not a restore of prior grants.
+
+### Future credential execution
+
+Release sequence for the complete feature, not authorization to provision or deploy:
+
+1. Finish non-tag credential admission serialized with the existing seat coordinator and implement exact-run OIDC release and runner isolation.
+   GitHub Actions seat secrets are write-only through the API; repository-level values are evaluated when a run is queued, not just before use.
+   Keep credential requests off the legacy fallback; reject mismatches rather than stripping the marker.
+   Recheck repository ID, approved default-branch commit, grant and grant revision before seat selection and again immediately before release to the exact bound first attempt.
+2. Prove expiry, cross-run and cross-repository replay, stale grants and commits, revocation, and failure to emit a planted synthetic value outside the sandbox with a hermetic workflow and container harness.
+   An authorized sandbox can disclose any value it can read; literal masking cannot prevent arbitrary encoding or allowed egress.
+   Never pass profile values to the toolchain preparer, verifier, session cache, publication or artifacts.
+3. Deploy the reviewed execution Worker with admission and release still disabled; preserve the dedicated storage binding introduced by management.
+   Release and integrity-check the runner, pin it in trusted ops, then sync the local ops template in the usual order.
+   Independently verify the rollback versions and reconcile or fence older pending and in-flight requests before enabling authoring.
+   A local stale-checkbox test is not a deployed downgrade test.
+4. Separately provision the public key for the store and the matching private key only for the trusted ops runner.
+   Verify the exact deployed Worker and ops pin, then prove the boundary with approved synthetic values before enabling any repository.
+   Any test spending a seat needs separate approval.
+5. For rollback, disable release and admission first and reconcile or fence pending runs before reverting code or removing bindings.
+   Never restore grants automatically from older snapshots.
+   Delete, replace and revoke govern future releases, not values already issued; revoke or rotate at the issuer if an issued value must stop working.
+   Deleting an envelope is not a claim of physical erasure from provider-managed backups.
+
 ## Release and verify
 
 Changes reach `trunk` only through a pull request with required `ci` green on the exact head.

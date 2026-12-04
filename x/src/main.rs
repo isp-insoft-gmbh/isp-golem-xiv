@@ -350,17 +350,17 @@ fn worker() -> Result<()> {
         &["--release", "--out-dir", output, "--", "--locked"],
         Path::new("router"),
     )?;
-    // Keep worker-build's compiled Rust default and add the named DO export.
-    let directory = Path::new(output);
+    package_worker_modules(Path::new("router/src"), Path::new(output))
+}
+
+fn package_worker_modules(source: &Path, directory: &Path) -> Result<()> {
+    // Keep worker-build's compiled Rust default and add both named DO exports.
     for filename in ["coordinator.js", "runtime.js"] {
-        fs::copy(
-            Path::new("router/src").join(filename),
-            directory.join(filename),
-        )?;
+        fs::copy(source.join(filename), directory.join(filename))?;
     }
     let entry = directory.join("index.js");
     let mut javascript = fs::read_to_string(&entry)?;
-    javascript.push_str("\nexport { Coordinator } from \"./coordinator.js\";\n");
+    javascript.push_str("\nexport { Coordinator } from \"./coordinator.js\";\nexport { CredentialProfiles } from \"./runtime.js\";\n");
     fs::write(entry, javascript)?;
     validate_worker(directory)
 }
@@ -515,10 +515,10 @@ fn verify_archive(archive: &Path, expected: &[&str]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        coverage_baseline, coverage_ignore, host_from_version, line_coverage_tenths, percent,
-        run_at, validate_worker, verify_archive,
+        Result, coverage_baseline, coverage_ignore, host_from_version, line_coverage_tenths,
+        package_worker_modules, percent, run_at, validate_worker, verify_archive,
     };
-    use std::fs;
+    use std::{fs, path::Path};
 
     #[test]
     fn coverage_baseline_requires_every_crate_in_order_with_one_decimal() {
@@ -619,6 +619,39 @@ mod tests {
                 &directory,
             )?;
             assert!(verify_archive(&archive, &["golem-runner", "LICENSE"]).is_err());
+            Ok(())
+        })();
+        fs::remove_dir_all(directory)?;
+        result
+    }
+
+    #[test]
+    fn packaged_worker_keeps_entrypoint_and_carries_both_durable_object_classes() -> Result<()> {
+        let directory =
+            std::env::temp_dir().join(format!("golem-x-worker-exports-{}", std::process::id()));
+        fs::create_dir(&directory)?;
+        let result = (|| {
+            let entry = directory.join("index.js");
+            let worker = "export default { fetch: handler };";
+            fs::write(&entry, worker)?;
+            fs::write(
+                directory.join("index_bg.wasm"),
+                [0, 97, 115, 109, 1, 0, 0, 0],
+            )?;
+            let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../router/src");
+            package_worker_modules(&source, &directory)?;
+            let packaged = fs::read_to_string(entry)?;
+            assert!(packaged.starts_with(worker));
+            for (class, file) in [
+                ("Coordinator", "coordinator.js"),
+                ("CredentialProfiles", "runtime.js"),
+            ] {
+                assert!(packaged.contains(&format!("export {{ {class} }} from \"./{file}\";")));
+                assert!(
+                    fs::read_to_string(directory.join(file))?
+                        .contains(&format!("export class {class} "))
+                );
+            }
             Ok(())
         })();
         fs::remove_dir_all(directory)?;
