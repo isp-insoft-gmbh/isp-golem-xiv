@@ -227,3 +227,10 @@ With Rust 1.99.1 on Linux, Clippy passed with `-D warnings`, the runner suite pa
 The kernel counter recorded all 160; Docker inspection and events missed 30.
 [Real-Docker CI](https://github.com/isp-insoft-gmbh/isp-golem-xiv/actions/runs/45616492400) reported ten of ten child kills with the patched image, including one Docker missed.
 [Release integrity](evidence/native-v25-integrity-20261125.json) ties v25 to `b817366`; [ops PR #43](https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/pull/43) pinned its verified digest.
+
+### 2026-12-04 Session cache rollout
+
+[Worker deploy](https://github.com/isp-insoft-gmbh/isp-golem-xiv/actions/runs/47295518617) passed after granting the CI token D1 Read; `/health` matched `e1ab298`.
+[Verified v29](evidence/native-v29-integrity-20261204.json) is pinned by [ops PR #47](https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/pull/47).
+[Image warmup](https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/47314275162) logged `golem image: built, cached`.
+No seat run was started to verify recording.
