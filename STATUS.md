@@ -2,10 +2,10 @@
 
 Current state for whoever continues; decisions are in [DECISIONS.md](DECISIONS.md), proofs in [EVIDENCE.md](EVIDENCE.md), history in git and [history/](history/).
 
-## Where things stand (2026-12-03)
+## Where things stand (2026-12-04)
 
 - **All four slices accepted**; the last full run passed 47 of 47 gates on 2026-11-23 ([EVIDENCE.md](EVIDENCE.md#acceptance)).
-- **Live:** router deployed from `trunk` (check `/health`); runner v28 (SHA-256 `6a16321af457cba5c8dfe3fedc91fd9b2be987be38ae2e5498618f6afb833a7a`, Mise 2026.11.14) pinned in ops `trunk` `f85bd8e`; all CI and golem jobs run on Blacksmith runners.
+- **Live:** router deployed from `trunk` (check `/health`); runner v29 (SHA-256 `30c49aac60d599fd52e03c9739e33ea4b5d17ef2c5ce06a75f1a157d71d26b4e`, Mise 2026.11.14) pinned in ops `trunk` `1906aff`; all CI and golem jobs run on Blacksmith runners.
 - **Toktrak** runs Markdown-only golems on its OpenAI Codex and Anthropic seats; its bug, performance and security golems opened pull requests #164, #165 and #175, all merged.
   On v24 a Claude Code canary on the Anthropic seat passed its full lifecycle; the documentation and refactor golems have not yet run on a current runner.
 - **Docs:** README, developer onboarding in [CONTRIBUTING.md](CONTRIBUTING.md), the introductory Confluence page [isp-golem-xiv: Golems für unsere GitHub-Repositories](https://isp-insoft.atlassian.net/wiki/spaces/RD/pages/2279178242) and its child [isp-golem-xiv: Einstieg für Entwickler](https://isp-insoft.atlassian.net/wiki/spaces/RD/pages/2277376047) are current; the current line coverage ratchet holds router 98.4%, runner 88.9%, xtask 46.6%.
@@ -32,7 +32,8 @@ Live acceptance for the new starter set is pending approval.
 
 ## Session cache (2026-12-03)
 
-Local implementation on `feat/session-cache`; review, schema application, Worker deployment and runner release/pin are pending.
+D1 schema applied, Worker deployed, runner v29 pinned and image cached for new eligible runs.
+No production session readback was exercised during rollout.
 It covers bound protocol v2 Claude Code, Codex and Pi runs only; legacy read-only Claude v1 is excluded.
 Run detail can include an already-published typed reply excerpt alongside activity; no additional migration is needed for the excerpt.
 See [rollout order](OPERATIONS.md#roll-out-the-session-cache) and [local evidence](EVIDENCE.md#2026-12-03-private-session-cache-local-verification).
