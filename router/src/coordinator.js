@@ -3,6 +3,9 @@ import {appJwt} from './runtime.js';
 const ops = '/repos/isp-insoft-gmbh/isp-golem-xiv-ops';
 const indexPath = `${ops}/contents/queue.json`;
 const capacity = 32;
+const credentialWorkflow = '.github/workflows/credential-runner.yml';
+const opsName = ops.slice('/repos/'.length);
+const issuer = 'https://token.actions.githubusercontent.com';
 const bodyLimit = 65536;
 const journalLimit = 131072;
 // Three PUT attempts and their readbacks per save. Check again after reservation:
@@ -70,6 +73,39 @@ async function bounded(response, limit) {
   } finally { await reader.cancel(); }
 }
 
+async function verifyCredentialOidc(jwt, request, run, repositoryId) {
+  if (typeof jwt !== 'string' || jwt.length > 10000 || !/^[\w-]+\.[\w-]+\.[\w-]+$/.test(jwt)) return false;
+  const b64 = value => Uint8Array.from(atob(value.replaceAll('-', '+').replaceAll('_', '/')), byte => byte.charCodeAt(0));
+  const [header, payload, signature] = jwt.split('.');
+  const decodeJson = value => JSON.parse(new TextDecoder('utf-8', {fatal:true}).decode(b64(value)));
+  const {alg, kid} = decodeJson(header);
+  if (alg !== 'RS256' || typeof kid !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(kid)) return false;
+  const claims = decodeJson(payload);
+  const now = Math.floor(Date.now() / 1000);
+  const workflow = `${opsName}/${credentialWorkflow}@refs/heads/trunk`;
+  if (claims.iss !== issuer || claims.aud !== `isp-golem-credential:${request.delivery_id}:${request.queue_generation}`
+    || claims.repository !== opsName || claims.repository_id !== String(repositoryId)
+    || claims.sub !== `repo:${opsName}:environment:credential-execution` || claims.environment !== 'credential-execution'
+    || claims.event_name !== 'workflow_dispatch' || claims.ref !== 'refs/heads/trunk' || claims.workflow_ref !== workflow
+    || (claims.job_workflow_ref !== undefined && claims.job_workflow_ref !== workflow)
+    || claims.workflow_sha !== request.workflow_sha || claims.sha !== request.workflow_sha
+    || claims.run_id !== String(run) || claims.run_attempt !== '1'
+    || ![claims.iat, claims.nbf, claims.exp].every(Number.isSafeInteger) || claims.iat > now + 30
+    || claims.nbf > now + 30 || claims.exp <= now || claims.exp - claims.iat > 600 || claims.exp <= claims.iat) return false;
+  let response;
+  try { response = await fetch(`${issuer}/.well-known/jwks`, {redirect:'manual', signal:AbortSignal.timeout(5000)}); }
+  catch { throw new Failure(503, 'oidc_jwks_fetch'); }
+  if (!response.ok) return false;
+  const {keys} = JSON.parse(await bounded(response, 32768));
+  if (!Array.isArray(keys) || keys.length > 32) return false;
+  const matches = keys.filter(key => key.kid === kid && key.kty === 'RSA' && (key.alg === undefined || key.alg === 'RS256') && (key.use === undefined || key.use === 'sig'));
+  if (matches.length !== 1) return false;
+  try {
+    const key = await crypto.subtle.importKey('jwk', matches[0], {name:'RSASSA-PKCS1-v1_5', hash:'SHA-256'}, false, ['verify']);
+    return await crypto.subtle.verify('RSASSA-PKCS1-v1_5', key, b64(signature), new TextEncoder().encode(`${header}.${payload}`));
+  } catch { throw new Failure(503, 'oidc_jwks_key'); }
+}
+
 // GitHub is authoritative. The local SQL projection is replaced after every read/write.
 // Serialize external I/O explicitly: DO input gates alone do not serialize fetch awaits.
 export class Coordinator {
@@ -79,6 +115,7 @@ export class Coordinator {
     this.tail = Promise.resolve();
     this.waiters = 0;
     ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS queue_projection (id TEXT PRIMARY KEY, record TEXT NOT NULL)');
+    ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS credential_requests (id TEXT PRIMARY KEY, digest TEXT NOT NULL, request TEXT NOT NULL, created_ms INTEGER NOT NULL, retired INTEGER NOT NULL DEFAULT 0)');
   }
   async serial(fn) {
     if (this.waiters >= 16) throw new Failure(503);
@@ -92,13 +129,14 @@ export class Coordinator {
   }
   async api(path, method = 'GET', body, missing = false, jwt = false, expectedStatus = null) {
     if (++this.calls > 45 || Date.now() >= this.deadline) throw new Failure(503, 'upstream');
+    const credentialDispatch = path === `${ops}/actions/workflows/credential-runner.yml/dispatches`;
     const response = await fetch(`https://api.github.com${path}`, {
       method, redirect: 'manual', signal: AbortSignal.timeout(Math.max(1, Math.min(10000, this.deadline - Date.now()))),
-      headers: {Authorization: `Bearer ${jwt ? this.jwt : this.token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'isp-golem-xiv', 'Content-Type': 'application/json'},
+      headers: {Authorization: `Bearer ${jwt ? this.jwt : this.token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': credentialDispatch ? '2026-03-10' : '2022-11-28', 'User-Agent': 'isp-golem-xiv', 'Content-Type': 'application/json'},
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     if (response.status === 404 && missing) { await response.body?.cancel(); return null; }
-    if (!response.ok || (expectedStatus !== null && response.status !== expectedStatus) || (path.endsWith('/dispatches') && response.status !== 204)) { await response.body?.cancel(); throw new Failure(response.status === 409 || response.status === 422 ? 409 : 503, 'upstream', response.status); }
+    if (!response.ok || (expectedStatus !== null && response.status !== expectedStatus) || (path.endsWith('/dispatches') && response.status !== (credentialDispatch ? 200 : 204))) { await response.body?.cancel(); throw new Failure(response.status === 409 || response.status === 422 ? 409 : 503, 'upstream', response.status); }
     if (response.status === 204) return null;
     return JSON.parse(await bounded(response, 524288));
   }
@@ -183,9 +221,17 @@ export class Coordinator {
     if (atob(encode(this.queue)) !== this.journalBytes) await this.save();
   }
   validate(request) {
-    if (!request || request.version !== 2 || !uuid.test(request.delivery_id) || !/^isp-insoft-gmbh\/[A-Za-z0-9_.-]{1,100}$/.test(request.repository) || !/^[A-Za-z0-9_-]{1,64}$/.test(request.golem) || !/^[A-Za-z0-9-]{1,39}$/.test(request.seat_login) || !['anthropic', 'openai-codex'].includes(request.provider) || !/^[0-9a-f]{40}$/.test(request.head_sha) || !positive(request.check_run_id) || (request.issue_number !== null && !positive(request.issue_number)) || (request.comment_id !== null && !positive(request.comment_id))) throw new Failure(400);
+    if (!request || ![2, 3].includes(request.version) || !uuid.test(request.delivery_id) || !/^isp-insoft-gmbh\/[A-Za-z0-9_.-]{1,100}$/.test(request.repository) || !/^[A-Za-z0-9_-]{1,64}$/.test(request.golem) || !/^[A-Za-z0-9-]{1,39}$/.test(request.seat_login) || !['anthropic', 'openai-codex'].includes(request.provider) || !/^[0-9a-f]{40}$/.test(request.head_sha) || !positive(request.check_run_id) || (request.issue_number !== null && !positive(request.issue_number)) || (request.comment_id !== null && !positive(request.comment_id))) throw new Failure(400);
   }
   async request(row, operator = false) {
+    if (row.credential === true) {
+      const [saved] = this.ctx.storage.sql.exec('SELECT request, digest FROM credential_requests WHERE id = ?', row.id).toArray();
+      if (!saved || saved.digest !== row.tag || await blobSha(saved.request) !== row.tag) throw new Failure(503);
+      const request = JSON.parse(saved.request);
+      this.validateCredential(request);
+      if (request.delivery_id !== row.id || request.queue_generation !== row.generation || `${request.repository.toLowerCase()}/${request.golem}` !== row.resource || `${request.seat_login.toLowerCase()}/${request.provider}` !== row.seat) throw new Failure(503);
+      return operator ? {request, requestDate: new Date(request.created_ms).toISOString()} : request;
+    }
     let request = this.requestCache.get(row.tag);
     let requestDate = null;
     if (!request || operator) {
@@ -194,6 +240,7 @@ export class Coordinator {
       if (operator && (tag.sha !== row.tag || tag.tag !== `golem-request/${row.id}`)) throw new Failure(409, 'mismatch');
       request = JSON.parse(tag.message);
       this.validate(request);
+      if (request.version !== 2) throw new Failure(503);
       if (operator && utc(tag.tagger?.date)) requestDate = tag.tagger.date;
     }
     // Cache hits still validate this row, not just the tag's shape.
@@ -201,8 +248,49 @@ export class Coordinator {
     this.requestCache.set(row.tag, Object.freeze(request));
     return operator ? {request, requestDate} : request;
   }
+  validateCredential(request) {
+    this.validate(request);
+    const manual = request.trigger === 'manual';
+    if (request.version !== 3 || (!manual && request.trigger !== 'schedule') || !positive(request.repository_id)
+      || !sha.test(request.workflow_sha) || !uuid.test(request.credential_revision) || !positive(request.created_ms) || request.created_ms > Date.now() + 60000
+      || request.instructions !== '' || request.verify !== null || request.issue_number !== null || request.comment_id !== null
+      || request.provider !== 'anthropic' || !['claude', 'pi'].includes(request.harness)
+      || (manual ? !positive(request.actor_id) || request.actor_login !== request.seat_login : request.actor_id !== null || request.actor_login !== null || request.owner !== request.seat_login)
+      || !Array.isArray(request.profiles) || request.profiles.length < 1 || request.profiles.length > 16
+      || !request.profiles.every(name => typeof name === 'string' && /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(name) && name.length <= 64)) throw new Failure(400);
+  }
+  async enqueueCredential(request) {
+    this.validateCredential(request);
+    const existing = this.queue.records.find(row => row.id === request.delivery_id);
+    if (existing) {
+      if (!existing.credential) throw new Failure(409);
+      return existing;
+    }
+    const [saved] = this.ctx.storage.sql.exec('SELECT request, digest, retired FROM credential_requests WHERE id = ?', request.delivery_id).toArray();
+    if (saved?.retired) return {id: request.delivery_id, state:'terminal'};
+    if (request.created_ms < Date.now() - 86400000) throw new Failure(409);
+    this.ctx.storage.sql.exec('DELETE FROM credential_requests WHERE (retired > 0 AND retired < ?) OR (retired = 0 AND created_ms < ? AND id NOT IN (SELECT id FROM queue_projection))', Date.now() - 172800000, Date.now() - 86400000);
+    const [usage] = this.ctx.storage.sql.exec('SELECT COUNT(*) AS used FROM credential_requests').toArray();
+    if (this.queue.records.length >= capacity || (!saved && usage.used >= 1024)) throw new Failure(429);
+    if (saved) {
+      // A coordinator restart after writing SQLite but before publishing queue.json may resume only exact bytes.
+      const {queue_generation, ...prior} = JSON.parse(saved.request);
+      if (JSON.stringify(prior) !== JSON.stringify(request) || !uuid.test(queue_generation) || await blobSha(saved.request) !== saved.digest) throw new Failure(409);
+      request = {...prior, queue_generation};
+    } else {
+      request = {...request, queue_generation: crypto.randomUUID()};
+    }
+    const text = JSON.stringify(request);
+    const tag = await blobSha(text);
+    if (!saved) this.ctx.storage.sql.exec('INSERT INTO credential_requests (id, digest, request, created_ms) VALUES (?, ?, ?, ?)', request.delivery_id, tag, text, request.created_ms);
+    const row = {id: request.delivery_id, generation:request.queue_generation, seat:`${request.seat_login.toLowerCase()}/${request.provider}`, resource:`${request.repository.toLowerCase()}/${request.golem}`, tag, credential:true, state:'pending', dispatched:false, run_id:null, attempt:null};
+    this.queue.records.push(row);
+    await this.save();
+    return row;
+  }
   async enqueue(request) {
     this.validate(request);
+    if (request.version === 3) return this.enqueueCredential(request);
     const existing = this.queue.records.find(r => r.id === request.delivery_id);
     if (existing) return existing;
     const receipt = await this.api(`${ops}/git/ref/tags/golem-terminal/${request.delivery_id}`, 'GET', undefined, true);
@@ -217,6 +305,7 @@ export class Coordinator {
       await this.save(); // Failed audit I/O must not pin the next admission to these candidates.
     }
     for (const row of candidates) {
+      if (row.credential) continue;
       try { if (await this.adminAudit(row)) retired.push(row); }
       catch (error) { deferred('audit', error); /* Audit publication or validation failure forbids retirement. */ }
     }
@@ -286,6 +375,69 @@ export class Coordinator {
     }
     return false;
   }
+  async releaseCredential(body) {
+    if (!uuid.test(body.request_id) || !uuid.test(body.generation) || !positive(body.run_id) || body.attempt !== 1) throw new Failure(400);
+    const row = this.queue.records.find(row => row.credential && row.id === body.request_id);
+    if (!row || row.state !== 'dispatching' || row.generation !== body.generation || row.run_id !== body.run_id || row.attempt !== 1) throw new Failure(409, 'state');
+    const request = await this.request(row);
+    const opsRepo = await this.api(ops);
+    if (!positive(opsRepo?.id) || opsRepo.full_name !== opsName) throw new Failure(403, 'identity');
+    let verified;
+    try { verified = await verifyCredentialOidc(body.jwt, request, row.run_id, opsRepo.id); }
+    catch (error) { throw error instanceof Failure ? error : new Failure(503, 'oidc_unavailable'); }
+    if (!verified) throw new Failure(403, 'identity');
+    const run = await this.run(row, row.run_id);
+    if (run?.status !== 'in_progress' || run.run_attempt !== 1) throw new Failure(409, 'state');
+    const checked = await this.checkIdentity(request);
+    if (checked?.status !== 'queued') throw new Failure(409, 'state');
+    // Record exact binding once. No replay if the response or subsequent policy lookup is lost.
+    row.state = 'bound';
+    await this.save();
+    const repository = await this.api(`/repos/${request.repository}`, 'GET', undefined, true);
+    let released;
+    try { released = await this.credentialPolicy(request, repository, true); }
+    catch (error) { throw error instanceof Failure ? error : new Failure(503, 'profile_unavailable'); }
+    if (!released) throw new Failure(403, 'policy');
+    return released;
+  }
+  async credentialPolicy(request, repository, release = false) {
+    const key = this.env.CREDENTIAL_PROFILE_PUBLIC_KEY;
+    if (!key || !this.env.CREDENTIAL_PROFILES || this.env.CREDENTIAL_WORKFLOW_SHA !== request.workflow_sha
+      || request.created_ms < Date.now() - 86400000
+      || repository?.id !== request.repository_id || repository.full_name !== request.repository || repository.archived || repository.disabled) return null;
+    if (typeof repository.default_branch !== 'string' || repository.default_branch.length > 255) return null;
+    if (request.trigger === 'manual') {
+      const permission = await this.api(`/repos/${request.repository}/collaborators/${request.actor_login}/permission`, 'GET', undefined, true);
+      if (permission?.permission !== 'admin' || permission.user?.id !== request.actor_id || permission.user?.login?.toLowerCase() !== request.actor_login.toLowerCase()) return null;
+    }
+    const membership = await this.api(`/orgs/isp-insoft-gmbh/memberships/${request.seat_login}`, 'GET', undefined, true);
+    if (membership?.state !== 'active' || membership.user?.login?.toLowerCase() !== request.seat_login.toLowerCase()
+      || (request.trigger === 'manual' && membership.user.id !== request.actor_id)) return null;
+    const opsHead = await this.api(`${ops}/git/ref/heads/trunk`);
+    if (opsHead?.object?.type !== 'commit' || opsHead.object.sha !== request.workflow_sha) return null;
+    const branch = repository.default_branch.split('/').map(encodeURIComponent).join('/');
+    const tip = await this.api(`/repos/${request.repository}/git/ref/heads/${branch}`, 'GET', undefined, true);
+    if (tip?.object?.type !== 'commit' || tip.object.sha !== request.head_sha) return null;
+    const store = this.env.CREDENTIAL_PROFILES.get(this.env.CREDENTIAL_PROFILES.idFromName(String(request.repository_id)));
+    const reply = await store.fetch('https://profiles.internal/', {method:'POST', body:JSON.stringify({
+      action: release ? 'release' : 'authorize', repoId:request.repository_id, key, golem:request.golem,
+      head:request.head_sha, names:request.profiles, revision:request.credential_revision,
+    })});
+    if (reply.status === 409) { await reply.body?.cancel(); return null; }
+    if (!reply.ok) throw new Failure(503);
+    const result = JSON.parse(await bounded(reply, 131072));
+    return release ? {key, profiles:result.profiles} : result.revision === request.credential_revision ? result : null;
+  }
+  async finishCredentialCheck(row, request, outcome) {
+    // Never derive check text, an audit or an artifact from the agent container.
+    const check = await this.checkIdentity(request);
+    const log = row.run_id === null ? `https://github.com/${opsName}/actions` : `https://github.com/${opsName}/actions/runs/${row.run_id}`;
+    if (check) await this.api(`/repos/${request.repository}/check-runs/${request.check_run_id}`, 'PATCH', {status:'completed', conclusion:outcomes[outcome], output:{title:outcome, summary:`outcome: ${outcome}\nseat: ${request.seat_login}/${request.provider}\nharness: ${request.harness}\nmodel: unobserved\nbudget: ${request.timeout_seconds}s\nlog: ${log}\nreason: credential run records only workflow status`}});
+    else if (await this.api(`/repos/${request.repository}`, 'GET', undefined, true)) throw new Failure(503);
+    row.state = 'terminal';
+    row.outcome = outcome;
+    await this.save();
+  }
   async advance() {
     if (!this.queue.records.some(r => r.state === 'pending' || r.state === 'reserved')) return;
     if (await this.legacyActive()) return;
@@ -305,6 +457,16 @@ export class Coordinator {
       let repository;
       try { repository = await this.api(`/repos/${request.repository}`, 'GET', undefined, true, false, 200); }
       catch { continue; }
+      if (row.credential) {
+        // Unlike ordinary dispatch, an unknown return ID never authorizes a credential consumer.
+        try {
+          if (!await this.credentialPolicy(request, repository)) {
+            await this.finishCredentialCheck(row, request, 'blocked');
+            continue;
+          }
+        } catch { continue; }
+        if (this.calls + preflightHeadroom > 45) break;
+      }
       if (repository === null) {
         row.state = 'terminal';
         row.outcome = 'blocked';
@@ -322,7 +484,16 @@ export class Coordinator {
       row.dispatched = true;
       await this.save(); // A crash after this point must never redispatch.
       try {
-        await this.api(`${ops}/actions/workflows/runner.yml/dispatches`, 'POST', {ref: 'trunk', inputs: {repo: request.repository, golem: request.golem, request: JSON.stringify(request)}});
+        if (row.credential) {
+          const {profiles, credential_revision, created_ms, workflow_sha, ...wire} = request;
+          const dispatchedRun = await this.api(`${ops}/actions/workflows/credential-runner.yml/dispatches`, 'POST', {ref:'trunk', return_run_details:true, inputs:{repo:request.repository, golem:request.golem, request:JSON.stringify(wire)}});
+          if (!positive(dispatchedRun?.workflow_run_id) || this.queue.records.some(other => other !== row && other.run_id === dispatchedRun.workflow_run_id)) throw new Failure(503);
+          row.run_id = dispatchedRun.workflow_run_id;
+          row.attempt = 1;
+          await this.save();
+        } else {
+          await this.api(`${ops}/actions/workflows/runner.yml/dispatches`, 'POST', {ref: 'trunk', inputs: {repo: request.repository, golem: request.golem, request: JSON.stringify(request)}});
+        }
       } catch {
         row.state = 'dispatch_uncertain';
         await this.save();
@@ -337,12 +508,15 @@ export class Coordinator {
     const run = await this.api(`${ops}/actions/runs/${runId}`, 'GET', undefined, true);
     if (!run) return null;
     const request = await this.request(row);
-    if (run.id !== runId || run.event !== 'workflow_dispatch' || run.head_branch !== 'trunk' || run.path !== '.github/workflows/runner.yml' || run.display_title !== `${request.repository} ${request.golem}` || !positive(run.run_attempt)) throw new Failure(409, 'mismatch');
+    if (run.id !== runId || run.event !== 'workflow_dispatch' || run.head_branch !== 'trunk'
+      || run.path !== (row.credential ? credentialWorkflow : '.github/workflows/runner.yml')
+      || run.display_title !== (row.credential ? `credential ${request.delivery_id}` : `${request.repository} ${request.golem}`)
+      || (row.credential && run.head_sha !== request.workflow_sha) || !positive(run.run_attempt)) throw new Failure(409, 'mismatch');
     return run;
   }
   async callback(body) {
     const row = this.queue.records.find(r => r.id === body.request_id);
-    if (!row) throw new Failure(409, 'row');
+    if (!row || row.credential) throw new Failure(409, 'row');
     if (row.generation !== body.generation) throw new Failure(409, 'generation');
     if (!positive(body.run_id) || !positive(body.attempt)) throw new Failure(409, 'attempt');
     if (body.action === 'bind') {
@@ -574,11 +748,30 @@ export class Coordinator {
       const position = (start + offset) % rows.length;
       const row = rows[position];
       this.queue.cursor = (position + 1) % rows.length;
-      if (!row.run_id && !['stop_requested', 'terminal'].includes(row.state)) continue;
+      if (!row.run_id && !['stop_requested', 'terminal'].includes(row.state) && !(row.credential && row.dispatched)) continue;
       checked++;
       // Commit scan progress before fallible I/O, so one irreparable check cannot starve others.
       await this.saveChanged();
       try {
+        if (row.credential) {
+          const request = await this.request(row);
+          if (row.state === 'terminal') {
+            this.ctx.storage.sql.exec('UPDATE credential_requests SET retired = ? WHERE id = ?', Date.now(), row.id);
+            this.queue.records = this.queue.records.filter(candidate => candidate !== row);
+            await this.save();
+          } else if (row.dispatched && row.run_id === null) {
+            // No dispatch ID means no credentials could have been issued even if Actions accepted it.
+            await this.finishCredentialCheck(row, request, 'blocked');
+          } else if (row.dispatched) {
+            const run = await this.run(row, row.run_id);
+            if (run?.status === 'completed' && run.run_attempt === 1 && terminalConclusions.has(run.conclusion)) {
+              await this.finishCredentialCheck(row, request, run.conclusion === 'success' && row.state === 'bound' ? 'no_change' : 'blocked');
+            }
+          } else if (row.state === 'stop_requested') {
+            await this.finishCredentialCheck(row, request, 'stopped');
+          }
+          continue;
+        }
         if (row.state === 'terminal') {
           await this.adminAudit(row);
           continue;
@@ -640,6 +833,7 @@ export class Coordinator {
     return check?.id === request.check_run_id && check.name === `golem/${request.golem}` && check.app?.id === 4605060 && check.head_sha === request.head_sha ? check : null;
   }
   async queueProof(row, operation) {
+    if (row.credential && operation === 'release') return {reason:'identity'};
     if (row.state === 'terminal') return {reason: 'terminal'};
     if (operation === 'cancel' && (row.state !== 'pending' || !waiting(row))) return {reason: 'not_pending'};
     if (operation === 'release' && (row.run_id === null || !row.dispatched || !['bound', 'stop_requested'].includes(row.state))) return {reason: waiting(row) ? 'not_running' : 'unbound'};
@@ -722,10 +916,11 @@ export class Coordinator {
   }
   async operate(body) {
     if (['queue_view', 'queue_preview', 'queue_confirm'].includes(body?.action)) return this.operator(body);
-    if (!body || !['enqueue', 'bind', 'complete', 'stop', 'tick'].includes(body.action)) throw new Failure(400);
+    if (!body || !['enqueue', 'bind', 'complete', 'stop', 'tick', 'credential_release'].includes(body.action)) throw new Failure(400);
     await this.ctx.storage.setAlarm(Date.now() + 60000);
     await this.connect();
     await this.load();
+    if (body.action === 'credential_release') return this.releaseCredential(body);
     if (body.action === 'enqueue') {
       const row = await this.enqueue(body.request);
       await this.advance();
@@ -742,7 +937,7 @@ export class Coordinator {
     if (typeof body.request_id !== 'string' || !uuid.test(body.request_id) || !positive(body.run_id) || body.attempt !== 1) return false;
     const [cached] = this.ctx.storage.sql.exec('SELECT record FROM queue_projection WHERE id = ?', body.request_id).toArray();
     const row = cached ? JSON.parse(cached.record) : null;
-    return row?.state === 'bound' && row.dispatched && row.generation === body.generation
+    return row?.state === 'bound' && !row.credential && row.dispatched && row.generation === body.generation
       && row.run_id === body.run_id && row.attempt === body.attempt;
   }
   async fetch(request) {
@@ -750,6 +945,13 @@ export class Coordinator {
     try {
       const body = JSON.parse(await bounded(request, bodyLimit));
       if (body?.action === 'session_bound') return new Response(null, {status: this.sessionBound(body) ? 204 : 409});
+      if (body?.action === 'credential_release') {
+        if (typeof body.request_id !== 'string' || !uuid.test(body.request_id) || !positive(body.run_id) || body.attempt !== 1) throw new Failure(400);
+        // Reject anonymous noise without a GitHub read; a hit still requires signed identity and the authoritative journal.
+        const [cached] = this.ctx.storage.sql.exec('SELECT record FROM queue_projection WHERE id = ?', body.request_id).toArray();
+        const row = cached ? JSON.parse(cached.record) : null;
+        if (!row?.credential || row.state !== 'dispatching' || row.generation !== body.generation || row.run_id !== body.run_id) throw new Failure(409, 'state');
+      }
       return Response.json(await this.serial(() => this.operate(body)));
     } catch (error) {
       // Static fields only: never request bodies, tokens or GitHub responses.

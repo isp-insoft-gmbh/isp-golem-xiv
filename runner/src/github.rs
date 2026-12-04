@@ -294,7 +294,7 @@ impl Github {
         {
             return Err("check identity mismatch");
         }
-        if request.version == 2 {
+        if request.version >= 2 {
             let configuration = self
                 .json(
                     Method::GET,
@@ -1188,7 +1188,7 @@ fn validate_queue_response(action: &str, value: &Value) -> Result<()> {
     Ok(())
 }
 
-async fn bounded_body(mut response: Response, maximum: usize) -> Result<Vec<u8>> {
+pub(crate) async fn bounded_body(mut response: Response, maximum: usize) -> Result<Vec<u8>> {
     if response
         .content_length()
         .is_some_and(|length| length > maximum as u64)

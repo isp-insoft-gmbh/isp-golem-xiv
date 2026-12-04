@@ -36,6 +36,25 @@ Two `ci` runs of commit `2ff1fa3` on different Blacksmith machines (run 45377744
 
 New dated proofs go here, newest first.
 
+### 2026-12-04: Credential delivery local verification
+
+A fresh build plus `node tools/router-runtime-tests.mjs --credential-sandbox` under WSL used the built Worker, both real Durable Objects, signed synthetic GitHub Actions claims, and HTTP doubles.
+Manual and authenticated scheduled cases shared the seat and golem reservation, used the dispatch response run ID, passed one sealed release each, and did not add Git tags or expose profile data in Actions inputs or the Git queue journal.
+The stale-pin case showed configured but not ordinary-enabled, then refused before seat lookup or at coordinator dispatch after a pin change.
+Wrong workflow, run, repository identity, attempt, audience and expiry were refused, as were stale target head, revoked grant, replacement of an approved value and replay.
+A separate fresh build moved mocked ops `trunk` after dispatch with the signed workflow SHA and target head unchanged; release returned `403` with neither a profile envelope nor key.
+Both synthetic releases then exercised the production container entrypoint under networkless Linux namespaces with a fake harness, a read-only workspace and disposable home.
+The harness received the intended env and fixed prompt but no host key or OIDC variables; attempts to emit raw and transformed output produced no host bytes, and writing to the host workspace failed.
+The namespace fixture is not a real GitHub Actions workflow or full agent Docker image test.
+
+Native tests independently checked sealed-box authentication and repo/profile/revision binding, issuer URL fencing, the exact HTTP credential exchange with separate tokens, protocol discrimination, and read-only sandbox command assembly.
+Seat-free destruction injections at both preparation and agent stages retained the private parent on unknown destruction and removed it on failures after confirmed destruction.
+Pinned Rust 1.99.1 strict host and Wasm Clippy passed.
+Fresh Linux coverage passed unchanged thresholds: router 98.6%, runner 89.1%, xtask 50.8%.
+Deployment metadata and loopback HTTP tests passed; the metadata fixture uses distinct Worker and ops SHAs.
+Actionlint passed on the staged workflow; zizmor reported `overprovisioned-secrets` for the dynamic seat lookup and no exception was added.
+No live runner, credential, provisioning, release, queue action or seat run was used.
+
 ### 2026-12-04: Management rollout wiring
 
 The loopback [deployment transport suite](tools/deploy-http-test.mjs) checked the four multipart modules and the fresh, Coordinator-only upgrade, already migrated and unknown-tag cases without contacting Cloudflare.

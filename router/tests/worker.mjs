@@ -3,7 +3,8 @@
 // GitHub is a stateful HTTP double; this proves runtime wiring, not live GitHub behavior.
 import assert from 'node:assert/strict';
 import {verifyAdminPage} from './admin-page.mjs';
-import {createHash, createHmac, generateKeyPairSync} from 'node:crypto';
+import {proveCredentialSandbox} from './credential-sandbox.mjs';
+import {createHash, createHmac, generateKeyPairSync, sign} from 'node:crypto';
 import {readdir, readFile} from 'node:fs/promises';
 import {join, relative, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -90,6 +91,10 @@ async function github(request) {
     const token = {'member-code':'oauth-member-token', 'outsider-code':'oauth-outsider-token'}[form.get('code')];
     return answer(200, token && form.get('client_secret') === 'fixture-client-secret' ? {access_token:token, token_type:'bearer', scope:''} : {error:'bad_verification_code'});
   }
+  const credential = state.credentialWorkflow;
+  if (url.origin === 'https://token.actions.githubusercontent.com' && url.pathname === '/.well-known/jwks' && credential) {
+    return answer(200, {keys:[credential.jwk]});
+  }
   assert.equal(url.origin, 'https://api.github.com');
   const path = url.pathname;
   const method = request.method;
@@ -99,6 +104,40 @@ async function github(request) {
   }
   const body = (['POST','PUT'].includes(method) || (method === 'DELETE' && path.includes('/contents/'))) ? await request.json() : null;
   if (path.startsWith(`/repos/${ops}/contents/`) && ['PUT','DELETE'].includes(method) && body?.branch === 'golem-state' && !state.refs.has('refs/heads/golem-state')) return answer(404, {message:'Branch not found'});
+  if (credential) {
+    if (path === `/repos/${ops}`) return answer(200, {id:500, full_name:ops});
+    if (path === `/repos/${ops}/git/ref/heads/trunk`) return answer(200, {object:{sha:credential.tips.shift() ?? credential.tip, type:'commit'}});
+    if (path === `/repos/${ops}/contents/queue.json`) {
+      if (method === 'GET') return answer(200, {...credential.journal, encoding:'base64'});
+      if (body.sha !== credential.journal.sha) return answer(409, {});
+      const sha = String(state.tagId++).padStart(40, '0');
+      credential.journal = {sha,content:body.content};
+      return answer(200, {content:{sha}});
+    }
+    if (path === `/repos/${ops}/actions/workflows/runner.yml/runs` && url.searchParams.has('status')) return answer(200, {total_count:0,workflow_runs:[]});
+    if (path === `/repos/${ops}/actions/workflows/credential-runner.yml/dispatches`) {
+      assert.equal(request.headers.get('X-GitHub-Api-Version'), '2026-03-10');
+      assert.equal(body.return_run_details, true);
+      const wire = JSON.parse(body.inputs.request);
+      assert.equal(wire.version, 3);
+      assert.ok(!('profiles' in wire) && !('credential_revision' in wire) && !('sealed' in wire));
+      const id = 10000 + credential.runs.size;
+      credential.runs.set(id, {id, wire, event:'workflow_dispatch',path:'.github/workflows/credential-runner.yml',head_branch:'trunk',head_sha:credential.tip,
+        display_title:`credential ${wire.delivery_id}`,run_attempt:1,status:'in_progress'});
+      return answer(200, {workflow_run_id:id});
+    }
+    if (path.startsWith(`/repos/${ops}/actions/runs/`) && credential.runs.has(Number(path.split('/').at(-1)))) {
+      const {wire, ...run} = credential.runs.get(Number(path.split('/').at(-1)));
+      return answer(200, run);
+    }
+    if (/\/check-runs\/\d+$/.test(path)) {
+      const id = Number(path.split('/').at(-1));
+      const saved = state.checks[id-1];
+      if (!saved) return answer(404, {});
+      if (method === 'PATCH') Object.assign(saved, await request.json());
+      return answer(200, {...saved,id,app:{id:4605060}});
+    }
+  }
   if (path === `/repos/${ops}/actions/variables/GOLEM_PROTOCOL_VERSION`) return answer(protocol2 ? 200 : 404, {value:'2'});
   if (path === '/installation/repositories') {
     if (adminInstallationFailure) return answer(503,{});
@@ -125,7 +164,7 @@ async function github(request) {
     if (sub === '/collaborators/member/permission') return answer(200, {permission:o.permission ?? 'write',role_name:'custom-role-name',user:{login:o.permissionLogin ?? 'member',id:o.permissionId ?? 42}});
     const pullMetadata = (pull, index) => ({...pull,number:index+1,state:o.pullState ?? 'open',user:{login:o.pullAuthor ?? 'isp-golem-xiv[bot]'},head:{ref:pull.head,repo:{full_name:onboardRepo}},base:{ref:pull.base,repo:{full_name:onboardRepo}},html_url:`https://github.com/${onboardRepo}/pull/${index+1}`});
     if (sub === '/pulls' && method === 'GET') {assert.equal(url.searchParams.get('state'),'all'); assert.equal(url.searchParams.get('head'),'isp-insoft-gmbh:golems/enable'); assert.equal(url.searchParams.get('per_page'),'1'); return answer(200,o.pulls.slice(0,1).map(pullMetadata));}
-    if (sub === '/git/ref/heads/trunk') return answer(200, {object:{type:'commit',sha:head}});
+    if (sub === '/git/ref/heads/trunk') return answer(200, {object:{type:'commit',sha:o.credentialHead ?? head}});
     if (sub === '/commits/trunk') {state.fullCommitReads++; return answer(200, {sha:head,files:[{patch:'x'.repeat(524288)}]});}
     if (sub === '/contents/.golems') return o.golems ? answer(200, [...o.golems].map(([name,content]) => ({name,type:'file',size:Buffer.byteLength(content)}))) : answer(404, {});
     if (sub.startsWith('/contents/.golems/') && method === 'GET') {
@@ -262,10 +301,11 @@ async function github(request) {
   throw new Error(`Unexpected fixture API: ${method} ${path}`);
 }
 // Exercise Rust -> named org DO binding without conflating policy tests with queue tests.
-modules['policy-entry.js'] = {type:'esm', contents:`export {default, CredentialProfiles} from './index.js'; export class PolicyCoordinator { async fetch(request) { return fetch('https://fixture-coordinator.invalid', {method:'POST',body:await request.text()}); } }`};
-const createWorker = (profiles = false) => new Miniflare({workers:[{
-  config:{name:'router-fixture', compatibilityDate:'2026-10-06', manifest:{mainModule:'policy-entry.js', modules}, exports:{PolicyCoordinator:{type:'durable-object',storage:'sqlite'},CredentialProfiles:{type:'durable-object',storage:'sqlite'}}, env:{
-    COORDINATOR:{type:'durable-object',worker:'router-fixture',exportName:'PolicyCoordinator'},
+modules['policy-entry.js'] = {type:'esm', contents:`export {default, Coordinator, CredentialProfiles} from './index.js'; export class PolicyCoordinator { async fetch(request) { return fetch('https://fixture-coordinator.invalid', {method:'POST',body:await request.text()}); } }`};
+const createWorker = (profiles = false, credentialPin = null) => new Miniflare({workers:[{
+  config:{name:'router-fixture', compatibilityDate:'2026-10-06', manifest:{mainModule:'policy-entry.js', modules}, exports:{PolicyCoordinator:{type:'durable-object',storage:'sqlite'},Coordinator:{type:'durable-object',storage:'sqlite'},CredentialProfiles:{type:'durable-object',storage:'sqlite'}}, env:{
+    COORDINATOR:{type:'durable-object',worker:'router-fixture',exportName:credentialPin ? 'Coordinator' : 'PolicyCoordinator'},
+    ...(credentialPin ? {CREDENTIAL_WORKFLOW_SHA:{type:'text',value:credentialPin}} : {}),
     CREDENTIAL_PROFILES:{type:'durable-object',worker:'router-fixture',exportName:'CredentialProfiles'},
     ...(profiles ? {CREDENTIAL_PROFILE_PUBLIC_KEY:{type:'text',value:sealedFixture.recipientPublic}} : {}),
     VERSION:{type:'text', value:'fixture-version'},
@@ -1073,6 +1113,150 @@ async function credentialMention(id) {
   assert.deepEqual([state.dispatches.length, state.enqueueAttempts.length, state.checks.length, state.secretReads.length], before);
 }
 
+async function credentialExecution({operatorCookie, csrf, router, base64, seal, open}) {
+  const pin = '3'.repeat(40), stalePin = '4'.repeat(40);
+  const signer = generateKeyPairSync('rsa', {modulusLength:2048});
+  const jwk = {...signer.publicKey.export({format:'jwk'}),kid:'fixture-job-issuer',alg:'RS256',use:'sig'};
+  const pipeline = state.credentialWorkflow = {tip:stalePin,tips:[],jwk,runs:new Map(),journal:{sha:'5'.repeat(40),content:Buffer.from(JSON.stringify({version:2,records:[]})).toString('base64')}};
+  const prior = {permission:state.onboard.permission,golems:state.onboard.golems,installation,protocol2,documents:state.documents};
+  state.onboard.permission = 'admin';
+  state.onboard.golems = new Map([['credential-task.md', credentialDefinition]]);
+  installation = [{id:150,full_name:onboardRepo,default_branch:'trunk',topics:[]}];
+  protocol2 = true;
+  const when = Date.UTC(2026,11,4,12);
+  state.documents = new Map([[cursorPath,{sha:'6'.repeat(40),content:Buffer.from(JSON.stringify({version:2,day:Math.floor(when/86400000),page:1,repository:null,completed:[],sweep_new:false,after:null,selected:null,done:false})).toString('base64')}]]);
+  const app = createWorker(true, pin);
+  const profilePath = `${base}/v1/admin/credential-profiles?repository=${encodeURIComponent(onboardRepo)}`;
+  const browserReq = (url, body) => app.dispatchFetch(url,{method:body ? 'POST' : 'GET',headers:{Cookie:operatorCookie,Origin:router,'X-Golem-Csrf':csrf,'X-Golem-Repository':'150','Content-Type':'application/json'},...(body ? {body:JSON.stringify(body)} : {})});
+  const jwt = claims => {
+    const token = [Buffer.from(JSON.stringify({alg:'RS256',kid:jwk.kid})).toString('base64url'),Buffer.from(JSON.stringify(claims)).toString('base64url')].join('.');
+    return `${token}.${sign('sha256',Buffer.from(token),signer.privateKey).toString('base64url')}`;
+  };
+  const release = (run, claims = {}, overrides = {}) => {
+    const now = Math.floor(Date.now()/1000), workflow = `${ops}/.github/workflows/credential-runner.yml@refs/heads/trunk`;
+    const token = jwt({iss:'https://token.actions.githubusercontent.com',sub:`repo:${ops}:environment:credential-execution`,aud:`isp-golem-credential:${run.wire.delivery_id}:${run.wire.queue_generation}`,
+      repository:ops,repository_id:'500',environment:'credential-execution',ref:'refs/heads/trunk',workflow_ref:workflow,workflow_sha:pin,sha:pin,event_name:'workflow_dispatch',
+      run_id:String(run.id),run_attempt:'1',iat:now,nbf:now,exp:now+60,...claims});
+    return app.dispatchFetch(`${base}/internal/credential-release`,{method:'POST',headers:{Authorization:`Bearer ${token}`},body:JSON.stringify({request_id:run.wire.delivery_id,generation:run.wire.queue_generation,run_id:run.id,attempt:1,...overrides})});
+  };
+  const tickApp = async time => (await app.getWorker()).scheduled({scheduledTime:time,cron:'* * * * *'});
+  const tagCount = state.tags.size;
+  try {
+    const view = await (await browserReq(profilePath)).json();
+    assert.equal(view.execution_configured,true,'configuration is not readiness');
+    assert.equal(Object.hasOwn(view,'execution_available'),false);
+    const listed = await (await browserReq(`${base}/v1/admin/repositories`)).json();
+    assert.equal(listed.repositories[0].golems[0].enabled,false,'not an ordinary golem');
+    const wrap = revision => {
+      const message = new TextEncoder().encode(JSON.stringify([view.repository_id,'staging-read',revision,sealedFixture.message]));
+      try { return {action:'replace',name:'staging-read',key:view.public_key,sealed:base64.toBase64(seal(message,base64.fromBase64(view.public_key))),revision}; }
+      finally { message.fill(0); }
+    };
+    const saved = await (await browserReq(profilePath,wrap(view.revision))).json();
+    const grant = {action:'grant',name:'staging-read',golem:'credential-task',head:view.head,revision:saved.revision};
+    const granted = await (await browserReq(profilePath,grant)).json();
+    const manual = {repository:onboardRepo,repository_id:150,golem:grant.golem,head:view.head,revision:granted.revision};
+    const launch = `${base}/v1/admin/credential-run`;
+    const before = [state.secretReads.length,state.checks.length];
+    assert.equal((await browserReq(launch,manual)).status,409,'stale pin rejected before seat selection');
+    assert.deepEqual([state.secretReads.length,state.checks.length],before);
+    assert.equal((await browserReq(launch,{...manual,instructions:'ignored?'})).status,400);
+    pipeline.tip = pin;
+    pipeline.tips = [pin,stalePin];
+    assert.equal((await browserReq(launch,manual)).status,202);
+    assert.equal(pipeline.runs.size,0,'coordinator rechecks pin immediately before dispatch');
+    assert.equal(state.checks.at(-1).conclusion,'failure');
+    state.onboard.permission = 'write';
+    assert.equal((await browserReq(launch,manual)).status,403);
+    state.onboard.permission = 'admin';
+    assert.equal((await browserReq(launch,manual)).status,202);
+    assert.equal(pipeline.runs.size,1);
+    const first = [...pipeline.runs.values()][0];
+    assert.equal(first.wire.trigger,'manual');
+    assert.equal(first.wire.head_sha,view.head);
+    assert.equal(first.wire.instructions,'');
+    assert.equal(first.wire.issue_number,null);
+    assert.equal((await release(first,{run_id:'40'})).status,403);
+    assert.equal((await release(first,{run_attempt:'2'})).status,403);
+    assert.equal((await release(first,{workflow_sha:stalePin})).status,403);
+    assert.equal((await release(first,{repo:'irrelevant',repository_id:'501'})).status,403);
+    assert.equal((await release(first,{exp:Math.floor(Date.now()/1000)-1})).status,403);
+    assert.equal((await release(first,{}, {run_id:42})).status,409);
+    assert.equal((await release(first,{aud:'another-request'})).status,403);
+    const issued = await release(first);
+    assert.equal(issued.status,200);
+    const envelope = await issued.json();
+    assert.ok(open(envelope.profiles[0].sealed) === JSON.stringify([150,grant.name,view.revision,sealedFixture.message]), 'sealed delivery carries exact context');
+    if (process.argv.includes('--credential-sandbox')) await proveCredentialSandbox(JSON.parse(open(envelope.profiles[0].sealed))[3]);
+    assert.equal((await release(first)).status,409,'one exact release only');
+    await tickApp(when);
+    await tickApp(when+60_000);
+    assert.equal(pipeline.runs.size,1,'schedule waits on the seat and golem held by the manual run');
+    Object.assign(first,{status:'completed',conclusion:'success'});
+    await tickApp(when+120_000);
+    assert.equal(pipeline.runs.size,2,'trusted scheduler dispatched approved pinned golem after the manual run ended');
+    const scheduled = [...pipeline.runs.values()][1];
+    assert.equal(scheduled.wire.trigger,'schedule');
+    assert.equal(scheduled.wire.actor_id,null);
+    assert.equal(scheduled.wire.head_sha,view.head);
+    const scheduledRelease = await release(scheduled);
+    assert.equal(scheduledRelease.status,200);
+    const scheduledEnvelope = await scheduledRelease.json();
+    assert.ok(open(scheduledEnvelope.profiles[0].sealed) === JSON.stringify([150,grant.name,view.revision,sealedFixture.message]));
+    if (process.argv.includes('--credential-sandbox')) {
+      await proveCredentialSandbox(JSON.parse(open(scheduledEnvelope.profiles[0].sealed))[3]);
+      console.log('Credential sandbox: manual and scheduled release envelopes exercised the production entrypoint under a networkless Linux namespace.');
+    }
+    Object.assign(scheduled,{status:'completed',conclusion:'success'});
+    await tickApp(when+180_000);
+    assert.equal((await browserReq(launch,manual)).status,202);
+    const staleRun = [...pipeline.runs.values()].at(-1);
+    state.onboard.credentialHead = '7'.repeat(40);
+    assert.equal((await release(staleRun)).status,403,'target head changed before JIT release');
+    delete state.onboard.credentialHead;
+    Object.assign(staleRun,{status:'completed',conclusion:'failure'});
+    await tickApp(when+240_000);
+    assert.equal((await browserReq(launch,manual)).status,202);
+    const staleOpsRun = [...pipeline.runs.values()].at(-1);
+    assert.equal(staleOpsRun.head_sha,pin);
+    assert.equal(staleOpsRun.wire.head_sha,view.head);
+    pipeline.tip = stalePin;
+    const staleOps = await release(staleOpsRun);
+    assert.equal(staleOps.status,403,'ops trunk moved after the exact run was dispatched');
+    const staleOpsBody = await staleOps.json();
+    assert.ok(!Object.hasOwn(staleOpsBody,'profiles') && !Object.hasOwn(staleOpsBody,'key'),'moved ops head issues no credential envelope');
+    pipeline.tip = pin;
+    Object.assign(staleOpsRun,{status:'completed',conclusion:'failure'});
+    await tickApp(when+300_000);
+    assert.equal((await browserReq(launch,manual)).status,202);
+    const revokedRun = [...pipeline.runs.values()].at(-1);
+    const revoked = await (await browserReq(profilePath,{action:'revoke',name:grant.name,golem:grant.golem,revision:granted.revision})).json();
+    assert.ok(revoked.profiles.every(profile => !profile.grants.length));
+    assert.equal((await release(revokedRun)).status,403,'revoke wins before JIT release');
+    Object.assign(revokedRun,{status:'completed',conclusion:'failure'});
+    await tickApp(when+360_000);
+    const regranted = await (await browserReq(profilePath,{...grant, revision:revoked.revision})).json();
+    assert.equal((await browserReq(launch,{...manual,revision:regranted.revision})).status,202);
+    const replacedRun = [...pipeline.runs.values()].at(-1);
+    const rotated = await (await browserReq(profilePath,wrap(regranted.revision))).json();
+    assert.ok(rotated.profiles.every(profile => !profile.grants.length));
+    assert.equal((await release(replacedRun)).status,403,'replacement invalidates previously approved release');
+    assert.equal(state.tags.size,tagCount,'manual and scheduled credential requests use no tags');
+    const journal = Buffer.from(pipeline.journal.content,'base64').toString('utf8');
+    assert.ok(!journal.includes(envelope.profiles[0].sealed) && !journal.includes(sealedFixture.message) && !journal.includes(grant.name));
+    console.log('Credential execution: manual and scheduled through built Worker, exact signed Actions identity, fresh grants and sealed-only release; no live dispatch.');
+  } finally {
+    await app.dispose();
+    delete state.credentialWorkflow;
+    state.onboard.permission = prior.permission;
+    state.onboard.golems = prior.golems;
+    delete state.onboard.credentialHead;
+    installation = prior.installation;
+    protocol2 = prior.protocol2;
+    state.documents = prior.documents;
+  }
+}
+
 // Runs last: registering changes member's seats and preferred seat, which earlier scenarios pin.
 async function seatRegistration() {
   const router = 'https://isp-golem-xiv.isp-insoft-gmbh.workers.dev';
@@ -1458,6 +1642,7 @@ async function seatRegistration() {
     delete state.membershipLogin;
     await profileWorker.dispose();
   }
+  await credentialExecution({operatorCookie, csrf, router, base64, seal, open});
   assert.notEqual(first.slice(0, 44), second.slice(0, 44), 'fresh ephemeral key per seal');
   assert.equal(open(first), sealedFixture.message);
   // Writes: same origin, a session, its CSRF token, a valid request and the current key.

@@ -201,17 +201,17 @@ Read-only runs print the snapshot, Mise selection and agent phases and end with 
    A Worker without this feature also lacks its cleanup tick, so arrange authorized retention for existing rows if rollback persists.
    Do not assume rollback or deleting a row erases provider-managed copies.
 
-## Repository credential profiles: management-only rollout
+## Repository credential profiles
 
-Do not add `credentials: [staging-read]` to production golem definitions yet.
-The router deliberately disables declarations, including scheduled definitions and stale dashboard run boxes.
-The ordinary Repositories listing shows only the disabled reason.
-Once management is deployed and configured, a current target-repository admin with a fresh identity-bearing browser session can open **Load credential profiles** on a configured repository.
+Management is deployed from #109 (`31bd5ac`); credential execution is staged locally and not enabled in production.
+Do not add `credentials: [staging-read]` to production golems until execution rollout is verified.
+Credential declarations never start ordinary runs from mentions, events, or GitHub dashboard boxes.
+A current target-repository admin with a fresh identity-bearing browser session can open **Load credential profiles** on a configured repository.
 The browser seals each value for the profile public key before upload; the Worker stores ciphertext in a dedicated per-repository Durable Object and never returns it to the admin UI.
 Grants require a declaration naming that profile at the displayed default-branch commit.
 Replacing or deleting a value removes all its grants; recreating a profile does not restore them.
 The profile store is not the transcript cache and writes no Git refs, Actions inputs, or GitHub secrets.
-There is no release route, credential-bearing runner mode, or manual or scheduled credential dispatch.
+The [staged execution workflow](ops-staging/credential-runner.yml) is not part of the live `ops/` mirror.
 
 ### Enable management
 
@@ -232,28 +232,35 @@ There is no release route, credential-bearing runner mode, or manual or schedule
    Do not roll back via a deploy script that predates `credential-profiles-sqlite-v1`.
    Key rotation is a public-key update followed by new sealed values and explicit new grants, not a restore of prior grants.
 
-### Future credential execution
+### Credential execution rollout
 
-Release sequence for the complete feature, not authorization to provision or deploy:
+The staged mode accepts manual requests only from a freshly authorized target-repository admin in `/admin`, or from the authenticated scheduler with an active named owner.
+There is no freeform instruction, issue, pull request, comment, or continuation context.
+Each requested profile must be granted to the golem at the exact current default-branch commit.
+The first execution mode uses nonrefreshing Anthropic seats with Claude or Pi so a refresh file cannot carry profile contents back to the host.
+It rejects definitions with `verify` rather than silently skipping a verification promise.
+The agent receives `GOLEM_PROFILE_<UPPERCASE_NAME_WITH_UNDERSCORES>` on a read-only snapshot with disposable writable space; `staging-read` maps to `GOLEM_PROFILE_STAGING_READ`.
+The check records workflow status only, not a model report or task success, and no agent session, reply, diff, verifier output, or artifact is retained.
+An authorized sandbox can disclose any value it can read, including via its permitted network access.
 
-1. Finish non-tag credential admission serialized with the existing seat coordinator and implement exact-run OIDC release and runner isolation.
-   GitHub Actions seat secrets are write-only through the API; repository-level values are evaluated when a run is queued, not just before use.
-   Keep credential requests off the legacy fallback; reject mismatches rather than stripping the marker.
-   Recheck repository ID, approved default-branch commit, grant and grant revision before seat selection and again immediately before release to the exact bound first attempt.
-2. Prove expiry, cross-run and cross-repository replay, stale grants and commits, revocation, and failure to emit a planted synthetic value outside the sandbox with a hermetic workflow and container harness.
-   An authorized sandbox can disclose any value it can read; literal masking cannot prevent arbitrary encoding or allowed egress.
-   Never pass profile values to the toolchain preparer, verifier, session cache, publication or artifacts.
-3. Deploy the reviewed execution Worker with admission and release still disabled; preserve the dedicated storage binding introduced by management.
-   Release and integrity-check the runner, pin it in trusted ops, then sync the local ops template in the usual order.
-   Independently verify the rollback versions and reconcile or fence older pending and in-flight requests before enabling authoring.
-   A local stale-checkbox test is not a deployed downgrade test.
-4. Separately provision the public key for the store and the matching private key only for the trusted ops runner.
-   Verify the exact deployed Worker and ops pin, then prove the boundary with approved synthetic values before enabling any repository.
-   Any test spending a seat needs separate approval.
-5. For rollback, disable release and admission first and reconcile or fence pending runs before reverting code or removing bindings.
-   Never restore grants automatically from older snapshots.
-   Delete, replace and revoke govern future releases, not values already issued; revoke or rotate at the issuer if an issued value must stop working.
-   Deleting an envelope is not a claim of physical erasure from provider-managed backups.
+1. Deploy reviewed Worker code with the GitHub `production` variable `CREDENTIAL_WORKFLOW_SHA` unset; it will not issue credentials or admit credential runs.
+   Keep the management binding and public key in place.
+2. Release and integrity-check the new runner, then replace both placeholders in [the staged workflow](ops-staging/credential-runner.yml) with the verified release tag and binary SHA-256.
+   Install the reviewed file as `.github/workflows/credential-runner.yml` in private ops, without changing ordinary `runner.yml`.
+   Pin the binary in the workflow source, not a mutable variable, so the trusted workflow commit covers the binary digest.
+3. Protect the exact job's `credential-execution` environment for trusted `trunk` deployments only, with reviewers and no reuse by other workflows.
+   The environment's `GOLEM_CREDENTIAL_PRIVATE_KEY` is the standard padded Base64 of the matching raw 32-byte X25519 secret key retained during the management rollout.
+   The Worker and ordinary workflow never get this key or the privileged job's identity token.
+   The staged dynamic seat selector still has a zizmor finding; resolve it or approve an explicit exception before installing the workflow.
+4. After confirming the exact ops workflow, set `CREDENTIAL_WORKFLOW_SHA` to its full **ops trunk commit** SHA in the public code repository's `production` environment, then deploy through trunk CI.
+   Any ops trunk movement requires a reviewed pin update; a well-formed pin alone is not readiness.
+   Verify real dispatch returns a run ID and the derived GitHub OIDC claims match the expected environment, workflow, SHA, event, repository ID, request audience, run and first attempt.
+   A lost dispatch response never grants credentials to a run discovered by title.
+   Any test spending a seat requires separate approval.
+5. Before rolling back, remove `CREDENTIAL_WORKFLOW_SHA`, deploy that configuration, and let credential reservations reach terminal state under a compatible coordinator.
+   Verify previous versions refuse the versioned dispatch without falling back and never roll back queue code while credential records are active.
+   Delete, replacement, or revoke governs future releases, not already issued values; revoke or rotate at the issuer if an issued value must stop working.
+   Never restore grants automatically or assume deletion physically erases provider-managed backups.
 
 ## Release and verify
 

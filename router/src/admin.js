@@ -523,7 +523,7 @@
       try {
         state = await get(path);
         if (!section.isConnected) return;
-        status.textContent = 'Profiles and grants can be managed; credential execution is not available.';
+        status.textContent = state.execution_configured ? 'Execution pin configured. Each run still requires a current grant and trusted workflow.' : 'Profiles and grants can be managed; credential execution is not configured.';
         render();
       } catch (error) {
         status.textContent = error.message === 'membership'
@@ -546,7 +546,7 @@
         const updated = await response.json();
         if (!section.isConnected) return;
         state = {...state, ...updated};
-        status.textContent = 'Saved. Credential execution is not available.';
+        status.textContent = 'Saved.';
         render();
       } catch (error) {
         status.textContent = error.message === 'changed' ? 'State changed. Reload profiles and review before retrying.' : 'Change not confirmed. Reload profiles before retrying.';
@@ -582,6 +582,22 @@
       };
       form.append(nameLabel, valueLabel, save);
       content.append(el('p', 'Values cannot be viewed here. Replacing or deleting a value removes its grants. Grants are for one reviewed default-branch commit. Removing a grant cannot recall a value already issued.', 'muted'), form);
+      if (state.execution_configured) for (const declaration of state.declarations) {
+        if (!declaration.profiles.every(name => state.profiles.some(profile => profile.name === name && profile.current_key
+          && profile.grants.some(grant => grant.golem === declaration.golem && grant.head === state.head)))) continue;
+        content.append(button(`Request run: ${declaration.golem}`, async () => {
+          if (busy || !confirm(`Request ${declaration.golem} at ${state.head} on your Anthropic seat? This run only records status.`)) return;
+          busy = load.disabled = true;
+          status.textContent = 'Checking current authorization…';
+          try {
+            const response = await fetch('/v1/admin/credential-run', {method:'POST', credentials:'same-origin', cache:'no-store', redirect:'error',
+              headers:{'Content-Type':'application/json','X-Golem-Csrf':byId('onboarding-csrf').value},
+              body:JSON.stringify({repository:repo, repository_id:state.repository_id, golem:declaration.golem, head:state.head, revision:state.revision})});
+            status.textContent = response.status === 202 ? 'Request accepted. See the target commit check for status.' : 'Request not accepted. Reload profiles and check the grant, workflow pin, and seat.';
+          } catch { status.textContent = 'Request status unknown. Check the target commit before retrying.'; }
+          finally { busy = load.disabled = false; }
+        }));
+      }
       for (const profile of state.profiles) {
         const row = el('div', undefined, 'action-block');
         row.append(el('h4', profile.name));

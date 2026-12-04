@@ -22,6 +22,12 @@ def main [] {
   let redeployment = deployment-metadata $version key secret client "credential-profiles-sqlite-v1" $public
   assert (not ("migrations" in $redeployment))
   assert equal ($redeployment.bindings | where name == CREDENTIAL_PROFILE_PUBLIC_KEY | get 0) {name: CREDENTIAL_PROFILE_PUBLIC_KEY, type: plain_text, text: $public}
+  let ops_pin = "fedcba9876543210fedcba9876543210fedcba98"
+  let execution = deployment-metadata $version key secret client "credential-profiles-sqlite-v1" $public $ops_pin
+  assert equal ($execution.bindings | where name == CREDENTIAL_WORKFLOW_SHA | get 0) {name: CREDENTIAL_WORKFLOW_SHA, type: plain_text, text: $ops_pin}
+  assert (not ("CREDENTIAL_WORKFLOW_SHA" in ($redeployment.bindings | get name)))
+  assert error { deployment-metadata $version key secret client "credential-profiles-sqlite-v1" "" $version }
+  assert error { deployment-metadata $version key secret client "credential-profiles-sqlite-v1" $public "bad-pin" }
   let disabled = deployment-metadata $version key secret client "credential-profiles-sqlite-v1"
   assert (not ("migrations" in $disabled))
   assert equal ($disabled.bindings | where name == CREDENTIAL_PROFILES | length) 1

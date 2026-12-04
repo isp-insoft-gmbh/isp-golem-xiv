@@ -177,7 +177,7 @@ pub(super) async fn admin(request: &mut Request, env: &Env) -> Result<Response> 
             .and_then(Value::as_array)
             .ok_or_else(|| failure("missing profile metadata"))?;
         return registration::json_answer(
-            &json!({"repository_id":repo_id, "public_key":key, "head":head, "declarations":declarations, "execution_available":false, "revision":revision, "profiles":profiles}),
+            &json!({"repository_id":repo_id, "public_key":key, "head":head, "declarations":declarations, "execution_configured":execution_pin(env).is_some(), "revision":revision, "profiles":profiles}),
         );
     }
     if request.headers().get("Content-Type")?.as_deref() != Some("application/json") {
@@ -216,7 +216,178 @@ pub(super) async fn admin(request: &mut Request, env: &Env) -> Result<Response> 
     registration::json_answer(&result)
 }
 
-fn eligible(golem: &crate::Golem) -> bool {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManualRun {
+    repository: String,
+    repository_id: u64,
+    golem: String,
+    head: String,
+    revision: String,
+}
+
+pub(super) async fn manual(request: &mut Request, env: &Env) -> Result<Response> {
+    if request.headers().get("Content-Type")?.as_deref() != Some("application/json") {
+        return reject(400);
+    }
+    let Ok(bytes) = bounded(read_stream(request.stream()?, 1024), 5000).await else {
+        return reject(400);
+    };
+    let Ok(input) = serde_json::from_slice::<ManualRun>(&bytes) else {
+        return reject(400);
+    };
+    if !valid_repository(&input.repository)
+        || !valid_golem_name(&input.golem)
+        || !super::valid_sha(&input.head)
+        || !crate::valid_delivery(&input.revision)
+    {
+        return reject(400);
+    }
+    let Some((github, info, repo_id)) = authorized(request, env, &input.repository).await? else {
+        return reject(403);
+    };
+    if repo_id != input.repository_id || github.head(&input.repository, &info).await? != input.head
+    {
+        return reject(409);
+    }
+    let Some(golem) = github
+        .golem(&input.repository, &input.head, &input.golem)
+        .await?
+    else {
+        return reject(409);
+    };
+    let Some((login, actor_id)) = registration::queue_identity(request, env)? else {
+        return reject(403);
+    };
+    let initial = json!({"delivery_id":super::random_state(), "repository_id":repo_id, "repository":input.repository,
+        "head_sha":input.head,"trigger":"manual","issue_number":null,"comment_id":null,"actor_id":actor_id,
+        "actor_login":login,"seat_login":login,"instructions":"","expected_revision":input.revision});
+    let Some(prepared) = prepare(env, &github, &golem, initial).await? else {
+        return reject(409);
+    };
+    super::admit_request(env, &github, &prepared).await?;
+    Ok(registration::json_answer(
+        &json!({"request_id": prepared.get("delivery_id"), "status":"accepted"}),
+    )?
+    .with_status(202))
+}
+
+pub(super) async fn prepare(
+    env: &Env,
+    github: &Github,
+    golem: &crate::Golem,
+    mut request: Value,
+) -> Result<Option<Value>> {
+    let (Some(pin), Some(key)) = (execution_pin(env), public_key(env)) else {
+        return Ok(None);
+    };
+    if !eligible(golem) || golem.frontmatter.verify.is_some() || !super::protocol_v2(github).await?
+    {
+        return Ok(None);
+    }
+    // Refuse a stale configured pin before looking up or selecting a seat.
+    let ops_ref = github
+        .get(&format!("/repos/{}/git/ref/heads/trunk", crate::OPS))
+        .await?;
+    if ops_ref.pointer("/object/type").and_then(Value::as_str) != Some("commit")
+        || ops_ref.pointer("/object/sha").and_then(Value::as_str) != Some(&pin)
+    {
+        return Ok(None);
+    }
+    let repo_id = request
+        .get("repository_id")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| failure("missing credential repository identity"))?;
+    let (status, data) = store(
+        env,
+        repo_id,
+        json!({"action":"authorize","repoId":repo_id,"key":key,"golem":golem.name,
+        "head":request.get("head_sha"),"names":golem.credential_profiles()}),
+    )
+    .await?;
+    let Some(revision) = data
+        .get("revision")
+        .and_then(Value::as_str)
+        .filter(|revision| crate::valid_delivery(revision))
+    else {
+        return Ok(None);
+    };
+    if status != 200
+        || request
+            .get("expected_revision")
+            .and_then(Value::as_str)
+            .is_some_and(|expected| expected != revision)
+    {
+        return Ok(None);
+    }
+    let seat = super::string(&request, "seat_login")?;
+    let Some(choice) = super::seat_choice(github, golem, seat)
+        .await?
+        .filter(|choice| {
+            choice.runnable()
+                && choice.provider == "anthropic"
+                && matches!(choice.harness.as_str(), "claude" | "pi")
+        })
+    else {
+        return Ok(None);
+    };
+    let fields = request
+        .as_object_mut()
+        .ok_or_else(|| failure("invalid credential request"))?;
+    fields.remove("expected_revision");
+    fields.insert("workflow_sha".into(), json!(pin));
+    fields.insert("credential_revision".into(), json!(revision));
+    fields.insert("profiles".into(), json!(golem.credential_profiles()));
+    fields.insert("created_ms".into(), json!(worker::Date::now().as_millis()));
+    let mut prepared = super::prepare_request(github, golem, &choice, request).await?;
+    prepared
+        .as_object_mut()
+        .ok_or_else(|| failure("invalid credential request"))?
+        .insert("version".into(), json!(3));
+    Ok(Some(prepared))
+}
+
+pub(super) async fn release(request: &mut Request, env: &Env) -> Result<Response> {
+    if execution_pin(env).is_none() {
+        return reject(503);
+    }
+    let authorization = request.headers().get("Authorization")?.unwrap_or_default();
+    let Some(jwt) = authorization
+        .strip_prefix("Bearer ")
+        .filter(|value| !value.is_empty() && value.len() <= 10000)
+    else {
+        return reject(403);
+    };
+    let bytes = bounded(read_stream(request.stream()?, 512), 5000).await?;
+    let Ok(mut body) = serde_json::from_slice::<Value>(&bytes) else {
+        return reject(400);
+    };
+    let Some(fields) = body.as_object_mut() else {
+        return reject(400);
+    };
+    if fields.len() != 4
+        || !["request_id", "generation", "run_id", "attempt"]
+            .iter()
+            .all(|key| fields.contains_key(*key))
+    {
+        return reject(400);
+    }
+    fields.insert("jwt".into(), json!(jwt));
+    let mut response = super::coordinator(env, "credential_release", body).await?;
+    let status = response.status_code();
+    if status != 200 {
+        return reject(status);
+    }
+    let bytes = response_bytes(&mut response, 131_072).await?;
+    registration::secured(Response::from_bytes(bytes)?, "application/json")
+}
+
+pub(super) fn execution_pin(env: &Env) -> Option<String> {
+    let pin = env.var("CREDENTIAL_WORKFLOW_SHA").ok()?.to_string();
+    super::valid_sha(&pin).then_some(pin)
+}
+
+pub(super) fn eligible(golem: &crate::Golem) -> bool {
     golem.requests_credentials()
         && golem
             .errors

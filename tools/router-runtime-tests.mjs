@@ -10,7 +10,8 @@ const require = createRequire(import.meta.url);
 const miniflare = require.resolve("miniflare", { paths: [root, resolve(root, "lib")] });
 const repository = fileURLToPath(new URL("../", import.meta.url));
 for (const script of ["router/tests/runtime.mjs", "router/tests/worker.mjs", "tools/coordinator-worker-test.mjs", "router/tests/coordinator.mjs"]) {
-  const result = spawnSync(process.execPath, [script, miniflare, "router/build"], {
+  const optional = script === "router/tests/worker.mjs" && process.argv.includes("--credential-sandbox") ? ["--credential-sandbox"] : [];
+  const result = spawnSync(process.execPath, [script, miniflare, "router/build", ...optional], {
     cwd: repository,
     stdio: "inherit",
     timeout: 60000,

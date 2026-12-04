@@ -112,6 +112,7 @@ pub(super) async fn route(
                 | "/v1/admin/queue/preview"
                 | "/v1/admin/queue/confirm"
                 | "/v1/admin/credential-profiles"
+                | "/v1/admin/credential-run"
         ) && method == Method::Post)
     {
         return Some(
@@ -163,6 +164,9 @@ pub(super) async fn route(
         }
         (Method::Get | Method::Post, "/v1/admin/credential-profiles") => {
             bounded(super::profiles::admin(request, env), 25_000).await
+        }
+        (Method::Post, "/v1/admin/credential-run") => {
+            bounded(super::profiles::manual(request, env), 25_000).await
         }
         (Method::Get, "/auth/github/callback") => bounded(callback(request, env), 20_000).await,
         (Method::Get, "/v1/seats/key") => bounded(key(request, env), 20_000).await,
