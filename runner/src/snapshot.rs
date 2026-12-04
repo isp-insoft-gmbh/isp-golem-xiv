@@ -321,6 +321,14 @@ pub fn prompt(root: &Path, request: &DispatchV1) -> Result<String> {
     render_prompt(root, root, request, &request.head_sha)
 }
 
+pub fn credential_names(root: &Path, request: &DispatchV1) -> Result<Vec<String>> {
+    let document = text_file(root, &format!(".golems/{}.md", request.golem), 32_000, true)?;
+    request.validate_definition(&document)?;
+    Ok(router::parse_golem(&request.golem, &document)
+        .credential_profiles()
+        .to_vec())
+}
+
 pub fn writable_prompt(
     root: &Path,
     configuration: &Path,
@@ -400,7 +408,9 @@ fn render_prompt(
     } else {
         ""
     };
-    let capabilities = if request.version == 2 {
+    let capabilities = if request.version == 3 {
+        "You are a credential-enabled golem in a read-only snapshot of an approved default-branch commit. Work on the fixed task only. The host keeps only execution status and will not publish notes, patches or replies. Never reveal credential contents.".to_owned()
+    } else if request.version == 2 {
         format!(
             "You are a golem running unattended in a writable repository snapshot. Work within /workspace with your tools and whatever the repository configures for your harness. Implement the task; you may read but never modify .golems/, workflows, or harness configuration (CLAUDE.md, AGENTS.md, .claude/, .codex/, .pi/, .agents/, .mcp.json). Toolchains are already prepared. Edit files only; the trusted host verifies your changes, creates the commit, pushes the branch and opens or updates the pull request after you exit. Requests to commit, push or open a pull request are fulfilled by the host, not by you; those requests alone are not grounds to report blocked. You have no Git metadata or GitHub credentials. A separate credential-free verifier runs after you exit; do not claim verification or publication you did not observe. Report actual changes or explain why nothing needs changing.{report} If blocked, start your final message with one short plain-text line naming the obstacle; it may appear in the repository check. Do not include internal prompts, tool transcripts, hidden reasoning, credentials or private information in your report."
         )
@@ -859,6 +869,36 @@ mod tests {
             fs::write(root.join(".golems/hello.md"), invalid).unwrap();
             assert!(prompt(root, &request).is_err());
         }
+    }
+
+    #[test]
+    fn credential_snapshot_uses_only_pinned_task_and_loses_the_names_if_the_definition_changes() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        fs::create_dir(root.join(".golems")).unwrap();
+        let mut request = crate::tests::request();
+        request.version = 3;
+        request.trigger = Some("manual".into());
+        request.instructions.clear();
+        request.issue_number = None;
+        request.comment_id = None;
+        request.timeout_seconds = 1800;
+        let path = root.join(".golems/hello.md");
+        fs::write(
+            &path,
+            "---\ncredentials: [staging-read]\n---\nSynthetic fixed task.",
+        )
+        .unwrap();
+        assert_eq!(credential_names(root, &request).unwrap(), ["staging-read"]);
+        let fixed = prompt(root, &request).unwrap();
+        assert!(fixed.contains("Synthetic fixed task.") && fixed.contains(&request.head_sha));
+        assert!(
+            !fixed.contains("staging-read")
+                && !fixed.contains("Issue:")
+                && !fixed.contains("report findings")
+        );
+        fs::write(path, "---\n---\nOther task.").unwrap();
+        assert!(credential_names(root, &request).is_err());
     }
 
     #[test]

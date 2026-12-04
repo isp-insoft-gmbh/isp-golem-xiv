@@ -10,12 +10,13 @@ Current state for whoever continues; decisions are in [DECISIONS.md](DECISIONS.m
   On v24 a Claude Code canary on the Anthropic seat passed its full lifecycle; the documentation and refactor golems have not yet run on a current runner.
 - **Docs:** README, developer onboarding in [CONTRIBUTING.md](CONTRIBUTING.md), the introductory Confluence page [isp-golem-xiv: Golems für unsere GitHub-Repositories](https://isp-insoft.atlassian.net/wiki/spaces/RD/pages/2279178242) and its child [isp-golem-xiv: Einstieg für Entwickler](https://isp-insoft.atlassian.net/wiki/spaces/RD/pages/2277376047) are current; the current line coverage ratchet holds router 98.4%, runner 88.9%, xtask 46.6%.
 
-## Repository credential profiles (management rollout pending)
+## Repository credential profiles
 
-`feat/repository-credential-profiles` adds repository-admin-only management of sealed values and commit-bound grants in a dedicated Worker Durable Object.
-The local deployment changes wire the additive namespace migration and the optional `production` public-key variable; nothing was deployed or provisioned.
-Credential declarations still cannot execute, even with a grant; non-tag coordinator admission, exact-run OIDC release and isolated sandbox injection are not implemented.
-See [approved trust boundary](DECISIONS.md#2026-12-04-repository-credential-profile-trust-boundary), [management rollout](OPERATIONS.md#enable-management) and [local evidence](EVIDENCE.md#2026-12-04-repository-credential-profile-management).
+Management is deployed via #109 from `31bd5ac`.
+`feat/credential-delivery` stages manual and scheduled credential runs, exact-workflow OIDC release and isolated environment delivery; execution is not deployed or enabled.
+The staging workflow is separate from the live ops mirror.
+The local #110 review fix keeps credential reservations held until reconciliation proves exact attempt one and the latest attempt terminal.
+See [trust boundary](DECISIONS.md#2026-12-04-repository-credential-profile-trust-boundary), [execution rollout](OPERATIONS.md#credential-execution-rollout) and [local evidence](EVIDENCE.md#2026-12-04-credential-delivery-local-verification).
 
 ## Before 1.0
 

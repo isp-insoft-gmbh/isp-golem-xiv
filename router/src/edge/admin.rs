@@ -376,7 +376,9 @@ pub(super) async fn data(request: &Request, env: &Env, section: &str) -> Result<
         "runs" => runs(&github, page, as_of).await?,
         "undispatched" => undispatched(&github, page, as_of, after.as_deref()).await?,
         "seats" => seats(&github).await?,
-        "repositories" => repositories(&github, page).await?,
+        "repositories" => {
+            repositories(&github, page, super::profiles::execution_pin(env).is_some()).await?
+        }
         _ => return Err(failure("invalid admin section")),
     };
     registration::json_answer(&value)
@@ -707,7 +709,11 @@ async fn seats(github: &Github) -> Result<Value> {
     )
 }
 
-async fn repositories(github: &Github, page: u64) -> Result<Value> {
+async fn repositories(
+    github: &Github,
+    page: u64,
+    credential_execution_configured: bool,
+) -> Result<Value> {
     let list = github
         .get(&format!(
             "/installation/repositories?per_page=1&page={page}"
@@ -766,7 +772,9 @@ async fn repositories(github: &Github, page: u64) -> Result<Value> {
             .into_iter()
             .map(|g| {
                 let reason = if g.requests_credentials() {
-                    Some(crate::CREDENTIAL_PROFILES_UNAVAILABLE)
+                    Some(if credential_execution_configured && super::profiles::eligible(&g) {
+                        "Credential request; see profile management for authorization"
+                    } else { crate::CREDENTIAL_PROFILES_UNAVAILABLE })
                 } else if g.errors.is_empty() {
                     None
                 } else {

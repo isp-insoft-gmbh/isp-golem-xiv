@@ -2,7 +2,7 @@
 # Deliberately uses the Workers API: cf deploy consumes a different build format.
 # Upload is atomic with secrets, so first deployment has no unbound-secret window.
 const SESSION_DATABASE_ID = "84eefdd7-fcf5-4945-afe7-c5403d5d958e"
-export def deployment-metadata [version: string, private_key: string, webhook_secret: string, client_secret: string, migration_tag: string = "", profile_public_key: string = ""] {
+export def deployment-metadata [version: string, private_key: string, webhook_secret: string, client_secret: string, migration_tag: string = "", profile_public_key: string = "", credential_workflow_sha: string = ""] {
   if $version !~ '^[a-f0-9]{40}$' { error make {msg: "VERSION must be a commit SHA"} }
   if ($private_key | is-empty) or ($webhook_secret | is-empty) or ($client_secret | is-empty) {
     error make {msg: "Worker secrets must not be empty"}
@@ -13,6 +13,12 @@ export def deployment-metadata [version: string, private_key: string, webhook_se
       error make {msg: "Invalid CREDENTIAL_PROFILE_PUBLIC_KEY"}
     }
     [{name: CREDENTIAL_PROFILE_PUBLIC_KEY, type: plain_text, text: $profile_public_key}]
+  }
+  let execution_binding = if ($credential_workflow_sha | is-empty) { [] } else {
+    if $credential_workflow_sha !~ '^[a-f0-9]{40}$' or ($profile_binding | is-empty) {
+      error make {msg: "CREDENTIAL_WORKFLOW_SHA needs a full ops commit SHA and profile public key"}
+    }
+    [{name: CREDENTIAL_WORKFLOW_SHA, type: plain_text, text: $credential_workflow_sha}]
   }
   let profile_migration = {new_sqlite_classes: [CredentialProfiles]}
   let migrations = match $migration_tag {
@@ -39,7 +45,7 @@ export def deployment-metadata [version: string, private_key: string, webhook_se
       {name: COORDINATOR, type: durable_object_namespace, class_name: Coordinator}
       {name: CREDENTIAL_PROFILES, type: durable_object_namespace, class_name: CredentialProfiles}
       {name: SESSION_CACHE, type: d1, database_id: $SESSION_DATABASE_ID}
-    ] | append $profile_binding)
+    ] | append $profile_binding | append $execution_binding)
   } | merge $migrations
 }
 
@@ -145,7 +151,7 @@ def main [] {
   let account_api = $"https://api.cloudflare.com/client/v4/accounts/($account)"
   validate-session-database $account_api $authorization
   let migration_tag = current-migration $"($account_api)/workers/services/isp-golem-xiv" $authorization
-  let metadata = deployment-metadata $version $env.APP_PRIVATE_KEY $env.WEBHOOK_SECRET $env.APP_CLIENT_SECRET $migration_tag ($env.CREDENTIAL_PROFILE_PUBLIC_KEY? | default "")
+  let metadata = deployment-metadata $version $env.APP_PRIVATE_KEY $env.WEBHOOK_SECRET $env.APP_CLIENT_SECRET $migration_tag ($env.CREDENTIAL_PROFILE_PUBLIC_KEY? | default "") ($env.CREDENTIAL_WORKFLOW_SHA? | default "")
   let javascript = open --raw ($root | path join router build index.js) | into binary
   let wasm = open --raw ($root | path join router build index_bg.wasm)
   let coordinator = open --raw ($root | path join router build coordinator.js) | into binary

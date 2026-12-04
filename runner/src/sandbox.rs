@@ -906,6 +906,62 @@ pub async fn run_writable(
     .await
 }
 
+fn credential_container(
+    workspace: &Path,
+    name: &str,
+    request: &golem_runner::DispatchV1,
+    seat: &str,
+    seconds: u64,
+) -> Result<Command> {
+    let mut create = create_container(workspace, name, false, true, false, seconds)?;
+    create.args(["--env", "GOLEM_CREDENTIAL_FRAME=1"]);
+    match request.harness.as_str() {
+        "claude" => configure_agent(&mut create, seat, request.model.as_deref(), true),
+        "pi" => configure_pi(
+            &mut create,
+            Credential::Token(seat),
+            request.model.as_deref(),
+        )?,
+        _ => return Err("unsupported credential harness"),
+    }
+    Ok(create)
+}
+
+/// Credential mode deliberately has no session, mutable host mount, or output consumer.
+pub async fn run_credential(
+    workspace: &Path,
+    name: &str,
+    request: &golem_runner::DispatchV1,
+    seat: &str,
+    input: &[u8],
+    seconds: u64,
+) -> Result<Result<()>> {
+    let create = match credential_container(workspace, name, request, seat, seconds) {
+        Ok(create) => create,
+        Err(error) => return Ok(Err(error)),
+    };
+    Ok(lifecycle(
+        create,
+        name,
+        Some(input),
+        seconds,
+        Report {
+            stage: "credential agent",
+            execution_failure: "credential agent failed",
+            output_log: None,
+            recorder: None,
+        },
+    )
+    .await?
+    .and_then(|result| {
+        if result.timed_out {
+            Err("credential agent timed out")
+        } else {
+            Ok(())
+        }
+    }))
+}
+
 /// The sibling `<workspace>.golem-tools` must live in the supervisor's private
 /// temporary parent. Caller removes that parent only after destruction is confirmed.
 /// Activates installed tool paths and Rust's selected toolchain only, never
@@ -918,6 +974,15 @@ pub async fn prepare_target(
     workspace: &Path,
     name: &str,
     guard: &OutputGuard,
+) -> Result<Result<()>> {
+    prepare_target_mount(workspace, name, guard, true).await
+}
+
+pub async fn prepare_target_mount(
+    workspace: &Path,
+    name: &str,
+    guard: &OutputGuard,
+    writable: bool,
 ) -> Result<Result<()>> {
     let tools = match toolchain_path(workspace) {
         Ok(tools) => tools,
@@ -939,11 +1004,17 @@ pub async fn prepare_target(
     if std::os::unix::fs::chown(&tools, Some(uid), Some(gid)).is_err() {
         return Ok(Err("cannot set target toolchain owner"));
     }
-    let mut create =
-        match create_container(workspace, name, true, true, true, TARGET_TIMEOUT_SECONDS) {
-            Ok(create) => create,
-            Err(error) => return Ok(Err(error)),
-        };
+    let mut create = match create_container(
+        workspace,
+        name,
+        writable,
+        true,
+        true,
+        TARGET_TIMEOUT_SECONDS,
+    ) {
+        Ok(create) => create,
+        Err(error) => return Ok(Err(error)),
+    };
     create.args([IMAGE, "--prepare-target"]);
     Ok(lifecycle(
         create,
@@ -1090,6 +1161,71 @@ mod tests {
             )
             .await.unwrap().unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credential_container_mounts_workspace_and_tools_read_only_and_takes_profile_data_only_on_stdin()
+     {
+        let temporary = tempfile::tempdir().unwrap();
+        let workspace = temporary.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(toolchain_path(&workspace).unwrap()).unwrap();
+        let mut request = crate::tests::request();
+        for harness in ["claude", "pi"] {
+            request.harness = harness.into();
+            let command = credential_container(
+                &workspace,
+                "golem-test-credential",
+                &request,
+                "synthetic-seat",
+                30,
+            )
+            .unwrap();
+            let args: Vec<_> = command
+                .as_std()
+                .get_args()
+                .filter_map(std::ffi::OsStr::to_str)
+                .collect();
+            for target in ["/workspace", "/target-tools"] {
+                assert!(
+                    args.iter()
+                        .any(|arg| arg.contains(&format!("target={target},readonly,")))
+                );
+                assert_eq!(
+                    args.iter()
+                        .filter(|arg| arg.contains(&format!("target={target},")))
+                        .count(),
+                    1
+                );
+            }
+            assert!(args.contains(&"GOLEM_CREDENTIAL_FRAME=1"));
+            assert!(args.contains(&"--interactive"));
+            assert!(args.contains(&"--log-driver=none"));
+            assert!(
+                !args
+                    .iter()
+                    .any(|arg| arg.contains("GOLEM_PROFILE_") || arg.contains("ACTIONS_ID_TOKEN"))
+            );
+            assert!(
+                command
+                    .as_std()
+                    .get_envs()
+                    .all(|(name, _)| !name.to_string_lossy().contains("PROFILE")
+                        && !name.to_string_lossy().contains("ACTIONS_ID_TOKEN"))
+            );
+        }
+        request.harness = "codex".into();
+        assert!(
+            credential_container(
+                &workspace,
+                "golem-test-credential",
+                &request,
+                "synthetic-seat",
+                30
+            )
+            .is_err()
+        );
     }
 
     #[test]

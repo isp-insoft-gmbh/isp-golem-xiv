@@ -711,6 +711,22 @@ Log: 2026-11-20 "One definition per scan bound; ignored outputs never publish"
 
 New dated entries go here, newest first.
 
+### 2026-12-04: Stage exact-run credential delivery
+
+Use protocol 3 in a separate staged ops workflow with OIDC and the private key limited to its trusted job, while ordinary protocol 2 remains unchanged.
+The shared coordinator reserves the same seat and golem resources; it stores immutable credential requests and short-lived retirement receipts in SQLite, not Git tags.
+The scheduler cursor retains nonsecret admission metadata for a prepared scheduled occurrence.
+The queue journal contains the nonsecret request digest and dispatch run ID; loss of the immutable request record fails closed.
+Use GitHub's exact dispatch result before verifying OIDC; never bind a credential job by a title or a generic HMAC callback.
+Credential reconciliation after a rerun still uses exact attempt one for the check outcome; it frees the reservation only after terminal proof for the latest attempt remains unchanged across the check write.
+Pin the exact ops trunk commit, recheck current repo identity and default head, and release at most once against the unchanged profile-store revision.
+A lost or ambiguous response does not trigger a retry with a different run identity.
+
+Keep credential execution read-only with a check derived only from terminal workflow status.
+Use nonrefreshing Anthropic seats in this mode rather than mount a credential-bearing writable refresh directory on the host.
+Forward profile values only in a bounded frame over agent stdin; the trusted image entrypoint supplies the fixed env prefix to the harness and discards both harness output streams.
+The workflow staging artifact has no live pin and is not in the live ops mirror.
+
 ### 2026-12-04: Prepare production management without credential execution
 
 Oliver approved wiring management into the existing production deploy workflow, without deploying it from this branch.
@@ -736,7 +752,7 @@ Reuse browser sealed boxes with a profile public key, not the GitHub Actions sea
 The store contains authoritative non-rebuildable state; replacing or deleting a profile clears its grants, and immutable expected revisions reject stale or concurrent updates.
 Never restore grants automatically.
 No profile state goes in transcript D1 or Git tags.
-Management is implemented locally, while the shared parser still refuses every credential golem at execution boundaries.
+Management shipped in #109; the shared parser still refuses credential requests on ordinary execution paths.
 `contract.nuon` is unchanged.
 
 ### 2026-12-03: Enable bounded owner-only session activity

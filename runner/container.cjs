@@ -54,9 +54,18 @@ function toolEnvironment() {
     return env;
   } finally { fs.closeSync(fd); }
 }
+let credentialInput;
 function execute(executable, args, env, filter) {
+  // Credential jobs return exit status only. No raw or transformed agent output crosses this pipe.
+  const privateRun = credentialInput !== undefined;
+  if (privateRun) filter = undefined;
+  const child = cp.spawn(executable, args, { env: privateRun ? {...env, ...credentialInput.env} : env,
+    stdio: privateRun ? ['pipe', 'ignore', 'ignore'] : filter ? ['inherit', 'pipe', 'inherit'] : 'inherit', cwd: '/workspace' });
+  if (privateRun) {
+    child.stdin.on('error', () => { child.kill(); });
+    child.stdin.end(credentialInput.prompt);
+  }
   // Forward termination and preserve the watchdog's process group.
-  const child = cp.spawn(executable, args, { env, stdio: filter ? ['inherit', 'pipe', 'inherit'] : 'inherit', cwd: '/workspace' });
   child.on('error', () => { process.exitCode = 1; });
   child.on(filter ? 'close' : 'exit', (code, signal) => { process.exitCode = signal ? 1 : code; });
   for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => child.kill(signal));
@@ -150,6 +159,26 @@ if (args[0] === '--prepare-target') {
   const command = fs.readFileSync(0, 'utf8');
   execute('/bin/bash', ['--noprofile', '--norc', '-c', command || ':'], toolEnvironment());
 } else {
+  if (process.env.GOLEM_CREDENTIAL_FRAME === '1') {
+    const buffer = Buffer.alloc(524289);
+    try {
+      let offset = 0;
+      for (; offset < buffer.length;) {
+        const count = fs.readSync(0, buffer, offset, buffer.length - offset);
+        if (count === 0) break;
+        offset += count;
+      }
+      if (offset >= buffer.length) process.exit(64);
+      const input = JSON.parse(new TextDecoder('utf-8', {fatal:true}).decode(buffer.subarray(0, offset)));
+      if (typeof input.prompt !== 'string' || typeof input.env !== 'object' || !input.env || Array.isArray(input.env)) process.exit(64);
+      const vars = Object.entries(input.env);
+      if (vars.length < 1 || vars.length > 16 || vars.some(([name, value]) => !/^GOLEM_PROFILE_[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*$/.test(name)
+        || name.length > 78 || typeof value !== 'string' || !value || value.includes('\0') || Buffer.byteLength(value) > 4096)) process.exit(64);
+      credentialInput = input;
+    } catch { process.exitCode = 64; }
+    finally { buffer.fill(0); }
+    if (!credentialInput) process.exit(64);
+  }
   const harness = process.env.GOLEM_HARNESS ?? 'claude';
   const base = process.env.GOLEM_WRITABLE === '1' ? toolEnvironment() : targetEnv;
   // Each harness receives only its own seat variable, never the other's.

@@ -138,7 +138,7 @@ impl DispatchV1 {
             return Err("version 1 cannot contain version 2 fields");
         }
         request.validate_context()?;
-        if !matches!(request.version, 1 | 2)
+        if !matches!(request.version, 1..=3)
             || !delivery_valid
             || owner != "isp-insoft-gmbh"
             || !identifier(owner, 39)
@@ -158,7 +158,7 @@ impl DispatchV1 {
             || !identifier(&request.seat_login, 39)
             || !runner_executes(&request.provider, &request.harness, request.model.as_deref())
             // pi and codex run writable golems only; the read-only v1 protocol stays on claude.
-            || (request.harness != "claude" && request.version != 2)
+            || (request.harness != "claude" && request.version == 1)
             || request.fallback.as_ref().is_some_and(|fallback| {
                 fallback.trim().is_empty()
                     || fallback.len() > 512
@@ -189,14 +189,26 @@ impl DispatchV1 {
         {
             return Err("invalid dispatch context");
         }
-        if self.version == 2 {
-            if !matches!(
-                self.trigger.as_deref(),
-                Some("mention" | "dashboard" | "event" | "schedule")
-            ) || self
-                .branch
-                .as_deref()
-                .is_none_or(|branch| !valid_branch(branch))
+        if self.version >= 2 {
+            let valid_trigger = if self.version == 3 {
+                matches!(self.trigger.as_deref(), Some("manual" | "schedule"))
+                    && self.instructions.is_empty()
+                    && self.issue_number.is_none()
+                    && self.comment_id.is_none()
+                    && self.verify.is_none()
+                    && self.provider == "anthropic"
+                    && matches!(self.harness.as_str(), "claude" | "pi")
+            } else {
+                matches!(
+                    self.trigger.as_deref(),
+                    Some("mention" | "dashboard" | "event" | "schedule")
+                )
+            };
+            if !valid_trigger
+                || self
+                    .branch
+                    .as_deref()
+                    .is_none_or(|branch| !valid_branch(branch))
                 || self
                     .queue_generation
                     .as_deref()
@@ -219,7 +231,11 @@ impl DispatchV1 {
                 return Err("invalid scheduled context");
             }
         }
-        if self.human() {
+        if self.version == 3 && self.trigger.as_deref() == Some("manual") {
+            if self.actor_id.is_none() || actor != Some(&self.seat_login) {
+                return Err("invalid manual credential context");
+            }
+        } else if self.human() {
             // A dashboard run box has no comment; the dashboard issue is the trigger context.
             if self.issue_number.is_none()
                 || self.comment_id.is_some() == self.dashboard()
@@ -267,7 +283,16 @@ impl DispatchV1 {
     /// Rejects invalid definitions or dispatch settings not matching the pinned definition.
     pub fn validate_definition(&self, document: &str) -> Result<()> {
         let definition = router::parse_golem(&self.golem, document);
-        if !definition.errors.is_empty() {
+        let valid = if self.version == 3 {
+            definition.requests_credentials()
+                && definition
+                    .errors
+                    .iter()
+                    .all(|error| error == router::CREDENTIAL_PROFILES_UNAVAILABLE)
+        } else {
+            definition.errors.is_empty()
+        };
+        if !valid {
             return Err("invalid golem definition");
         }
         let timeout = definition
@@ -286,7 +311,7 @@ impl DispatchV1 {
         {
             return Err("dispatch differs from definition");
         }
-        if self.version == 2
+        if self.version >= 2
             && (front
                 .branch
                 .unwrap_or_else(|| format!("golems/{}", self.golem))
@@ -1044,6 +1069,41 @@ mod tests {
         assert!(parse(&credential_request.to_string()).is_err());
         value["version"] = serde_json::json!(3);
         assert!(parse(&value.to_string()).is_err());
+    }
+
+    #[test]
+    fn credential_protocol_binds_only_manual_and_scheduled_fixed_tasks() {
+        let mut wire: serde_json::Value = serde_json::from_str(&request_json()).unwrap();
+        wire["version"] = serde_json::json!(3);
+        wire["trigger"] = serde_json::json!("manual");
+        wire["instructions"] = serde_json::json!("");
+        wire["branch"] = serde_json::json!("golems/hello");
+        wire["queue_generation"] = serde_json::json!("12345678-1234-1234-1234-123456789abc");
+        wire["issue_number"] = serde_json::Value::Null;
+        wire["comment_id"] = serde_json::Value::Null;
+        let manual = parse(&wire.to_string()).unwrap();
+        assert!(
+            manual
+                .validate_definition("---\ncredentials: [staging-read]\n---\nTask")
+                .is_ok()
+        );
+        assert!(manual.validate_definition("---\n---\nTask").is_err());
+        for (field, value) in [
+            ("instructions", serde_json::json!("untrusted")),
+            ("actor_id", serde_json::Value::Null),
+            ("issue_number", serde_json::json!(10)),
+            ("trigger", serde_json::json!("event")),
+        ] {
+            let mut foreign = wire.clone();
+            foreign[field] = value;
+            assert!(parse(&foreign.to_string()).is_err());
+        }
+        wire["trigger"] = serde_json::json!("schedule");
+        wire["actor_id"] = serde_json::Value::Null;
+        wire["actor_login"] = serde_json::Value::Null;
+        wire["owner"] = wire["seat_login"].clone();
+        let schedule = parse(&wire.to_string()).unwrap();
+        assert!(schedule.validate_definition("---\ncredentials: [staging-read]\nowner: test-member\nschedule: daily\n---\nTask").is_ok());
     }
 
     #[test]

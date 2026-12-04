@@ -2336,7 +2336,7 @@ async fn schedule_batch(env: &Env, github: &Github, now_ms: u64) -> Result<()> {
     }
     if let Some(mut selected) = cursor.selected.take() {
         if selected.prepared.is_none() && selected.minute == minute {
-            selected.prepared = prepare_schedule(github, &selected, cursor.day).await?;
+            selected.prepared = prepare_schedule(env, github, &selected, cursor.day).await?;
             if selected.prepared.is_some() {
                 cursor.selected = Some(selected);
                 // Persist exact request/check before claiming or attempting admission.
@@ -2352,7 +2352,9 @@ async fn schedule_batch(env: &Env, github: &Github, now_ms: u64) -> Result<()> {
             let id = string(request, "delivery_id")?;
             // An existing matching daily claim is not proof of queue admission.
             // Coordinator alone decides idempotent admission/dispatch for this payload.
-            github.claim(id, id).await?;
+            if request.get("version").and_then(Value::as_u64) != Some(3) {
+                github.claim(id, id).await?;
+            }
             admit_request(env, github, request).await?;
         }
         // Persisted identity, not an unstable directory offset, advances the scan.
@@ -2364,7 +2366,13 @@ async fn schedule_batch(env: &Env, github: &Github, now_ms: u64) -> Result<()> {
         save_schedule_cursor(github, &cursor, sha.as_deref()).await?;
         return Ok(());
     }
-    discover_schedule(github, &mut cursor, now_ms).await?;
+    discover_schedule(
+        github,
+        &mut cursor,
+        now_ms,
+        profiles::execution_pin(env).is_some(),
+    )
+    .await?;
     save_schedule_cursor(github, &cursor, sha.as_deref()).await?;
     Ok(())
 }
@@ -2373,6 +2381,7 @@ async fn discover_schedule(
     github: &Github,
     cursor: &mut ScheduleCursor,
     now_ms: u64,
+    credential_execution_configured: bool,
 ) -> Result<()> {
     // One installation repository per cron, one occurrence per batch: durable continuation,
     // only discovering repositories available to the App installation.
@@ -2426,7 +2435,8 @@ async fn discover_schedule(
                 .next_golem(repository, &head, cursor.after.as_deref())
                 .await?
             {
-                if golem.errors.is_empty()
+                if (golem.errors.is_empty()
+                    || (credential_execution_configured && profiles::eligible(&golem)))
                     && let Some(due) = golem
                         .frontmatter
                         .schedule
@@ -2467,6 +2477,7 @@ async fn discover_schedule(
 }
 
 async fn prepare_schedule(
+    env: &Env,
     github: &Github,
     selected: &ScheduleSelection,
     day: u64,
@@ -2482,6 +2493,28 @@ async fn prepare_schedule(
     let Some(golem) = github.golem(repository, &head, &selected.golem).await? else {
         return Ok(None);
     };
+    if golem.requests_credentials() {
+        let Some(seat) = golem.frontmatter.owner.as_deref() else {
+            return Ok(None);
+        };
+        if repository == OPS
+            || head != selected.definition_sha
+            || !golem
+                .frontmatter
+                .schedule
+                .as_ref()
+                .is_some_and(|schedule| crate::schedule_matches(schedule, day))
+            || !github.member(seat).await?
+        {
+            return Ok(None);
+        }
+        let id = occurrence_id(&format!(
+            "schedule-credential/{}/{}/{day}",
+            selected.repository_id, golem.name
+        ));
+        let request = json!({"delivery_id":id,"repository_id":selected.repository_id,"repository":repository,"head_sha":head,"trigger":"schedule","issue_number":null,"comment_id":null,"actor_id":null,"actor_login":null,"seat_login":seat,"instructions":""});
+        return profiles::prepare(env, github, &golem, request).await;
+    }
     if golem.errors.is_empty()
         && golem
             .frontmatter
@@ -2599,6 +2632,11 @@ async fn fetch(mut request: Request, env: Env, ctx: Context) -> Result<Response>
             .await
             .or_else(|_| Response::error("Session unavailable", 503))?;
         return registration::secured(response, "text/plain; charset=utf-8");
+    }
+    if request.method() == Method::Post && path == "/internal/credential-release" {
+        return bounded(profiles::release(&mut request, &env), 25_000)
+            .await
+            .or_else(|_| Response::error("Credential release unavailable", 503));
     }
     if request.method() == Method::Post && path == "/internal/queue" {
         return match bounded(internal_queue(&mut request, &env), 25_000).await {

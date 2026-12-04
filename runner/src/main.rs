@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod github;
+mod profiles;
 mod sandbox;
 mod session;
 mod snapshot;
@@ -83,7 +84,11 @@ async fn run() -> Result<()> {
         _ => {}
     }
     let request = dispatch()?;
-    if arguments.as_slice() == ["--validate"] {
+    if matches!(arguments.as_slice(), [flag] if flag == "--validate" || flag == "--validate-credential")
+    {
+        if (request.version == 3) != (arguments.as_slice() == ["--validate-credential"]) {
+            return Err("dispatch refused by this workflow");
+        }
         let output = environment("GITHUB_OUTPUT", 4096)?;
         let mut file = OpenOptions::new()
             .append(true)
@@ -92,6 +97,13 @@ async fn run() -> Result<()> {
         writeln!(file, "seat_secret={}", request.seat_secret_name())
             .map_err(|_| "cannot write workflow validation outputs")?;
         return Ok(());
+    }
+    if request.version == 3 {
+        return if arguments.as_slice() == ["--run-credential"] {
+            profiles::run(&request).await
+        } else {
+            Err("credential dispatch requires the credential workflow")
+        };
     }
     if !arguments.is_empty() {
         return Err("unsupported runner arguments");

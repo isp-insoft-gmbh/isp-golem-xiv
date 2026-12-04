@@ -146,9 +146,33 @@ export class CredentialProfiles {
       if (!Number.isSafeInteger(input.repoId) || input.repoId < 1) return jsonProfile(null, 400);
       return await this.storage.transaction(async txn => {
         const state = await txn.get('profiles') ?? {repoId: input.repoId, revision: null, profiles: []};
-        if (state.repoId !== input.repoId) return jsonProfile(null, 409);
+        if (state.repoId !== input.repoId || typeof input.key !== 'string') return jsonProfile(null, 409);
+        if (state.revision !== null && state.key !== input.key) {
+          const rotated = state.key !== undefined;
+          let cleared = false;
+          for (const profile of state.profiles) {
+            if ((rotated || profile.key !== input.key) && profile.grants.length) {
+              profile.grants = [];
+              cleared = true;
+            }
+          }
+          state.key = input.key;
+          if (rotated || cleared) state.revision = crypto.randomUUID();
+          await txn.put('profiles', state);
+        }
         const view = () => jsonProfile({revision: state.revision, profiles: state.profiles.map(({name, grants, key}) => ({name, grants, current_key: key === input.key}))});
         if (input.action === 'list') return view();
+        if (['authorize', 'release'].includes(input.action)) {
+          if (typeof input.key !== 'string' || !profileGolem.test(input.golem) || !profileSha.test(input.head)
+            || !Array.isArray(input.names) || input.names.length === 0 || input.names.length > 16
+            || !input.names.every(isProfileName) || new Set(input.names).size !== input.names.length
+            || (input.action === 'release' && input.revision !== state.revision)) return jsonProfile(null, 409);
+          const profiles = input.names.map(name => state.profiles.find(row => row.name === name));
+          if (!profiles.every(profile => profile?.key === input.key
+            && profile.grants.some(grant => grant.golem === input.golem && grant.head === input.head))) return jsonProfile(null, 409);
+          if (input.action === 'authorize') return jsonProfile({revision: state.revision});
+          return jsonProfile({profiles: profiles.map(({name, sealed, sealedAt}) => ({name, sealed, sealed_at: sealedAt}))});
+        }
         if (!isProfileName(input.name)) return jsonProfile(null, 400);
         if (input.revision !== state.revision) return jsonProfile(null, 409);
         const profile = state.profiles.find(row => row.name === input.name);
