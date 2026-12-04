@@ -57,3 +57,4 @@ jobs:
           APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
           APP_CLIENT_SECRET: ${{ secrets.APP_CLIENT_SECRET }}
+          CREDENTIAL_PROFILE_PUBLIC_KEY: ${{ vars.CREDENTIAL_PROFILE_PUBLIC_KEY }}

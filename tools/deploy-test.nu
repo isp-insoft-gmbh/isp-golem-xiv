@@ -11,11 +11,24 @@ def main [] {
   assert equal ($metadata.bindings | where name == APP_CLIENT_SECRET | get 0.text) "dummy-client-secret"
   assert equal ($metadata.bindings | where name == COORDINATOR | get 0) {name: COORDINATOR, type: durable_object_namespace, class_name: Coordinator}
   assert equal ($metadata.bindings | where name == SESSION_CACHE | get 0) {name: SESSION_CACHE, type: d1, database_id: "84eefdd7-fcf5-4945-afe7-c5403d5d958e"}
-  assert equal $metadata.migrations {new_tag: "coordinator-sqlite-v1", steps: [{new_sqlite_classes: [Coordinator]}]}
+  assert equal ($metadata.bindings | where name == CREDENTIAL_PROFILES | get 0) {name: CREDENTIAL_PROFILES, type: durable_object_namespace, class_name: CredentialProfiles}
+  assert (not ("CREDENTIAL_PROFILE_PUBLIC_KEY" in ($metadata.bindings | get name)))
+  assert equal $metadata.migrations {new_tag: "credential-profiles-sqlite-v1", steps: [{new_sqlite_classes: [Coordinator]} {new_sqlite_classes: [CredentialProfiles]}]}
   # Custom failure logs persist; invocation logs, which would record request URLs, stay off.
   assert equal $metadata.observability {enabled: true, logs: {enabled: true, invocation_logs: false, persist: true}, redact_query_string: true}
-  let redeployment = deployment-metadata $version key secret client "coordinator-sqlite-v1"
+  let public = 0x[0900000000000000000000000000000000000000000000000000000000000000] | encode base64
+  let upgrade = deployment-metadata $version key secret client "coordinator-sqlite-v1" $public
+  assert equal $upgrade.migrations {old_tag: "coordinator-sqlite-v1", new_tag: "credential-profiles-sqlite-v1", steps: [{new_sqlite_classes: [CredentialProfiles]}]}
+  let redeployment = deployment-metadata $version key secret client "credential-profiles-sqlite-v1" $public
   assert (not ("migrations" in $redeployment))
+  assert equal ($redeployment.bindings | where name == CREDENTIAL_PROFILE_PUBLIC_KEY | get 0) {name: CREDENTIAL_PROFILE_PUBLIC_KEY, type: plain_text, text: $public}
+  let disabled = deployment-metadata $version key secret client "credential-profiles-sqlite-v1"
+  assert (not ("migrations" in $disabled))
+  assert equal ($disabled.bindings | where name == CREDENTIAL_PROFILES | length) 1
+  assert (not ("CREDENTIAL_PROFILE_PUBLIC_KEY" in ($disabled.bindings | get name)))
+  for invalid in ["wrong-key" ($public | str replace --regex '.$' 'A') $"($public)\n" ('A' | fill --width 43 | append '=' | str join)] {
+    assert error { deployment-metadata $version key secret client "credential-profiles-sqlite-v1" $invalid }
+  }
   assert error { deployment-metadata $version key secret client unknown }
   assert error { deployment-metadata "bad-version" key secret client }
   assert error { deployment-metadata $version "" secret client }

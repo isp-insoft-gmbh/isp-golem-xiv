@@ -762,7 +762,23 @@ async fn repositories(github: &Github, page: u64) -> Result<Value> {
             Ok((enabled, golems)) => (Some(enabled), golems, "available"),
             Err(_) => (None, Vec::new(), "unavailable"),
         };
-        let golems: Vec<_> = golems.into_iter().map(|g| json!({"name":if crate::valid_golem_name(&g.name) {g.name} else {"invalid filename".into()},"enabled":g.errors.is_empty(),"reason":if g.errors.is_empty() {None} else {Some("invalid definition; inspect .golems/ in GitHub")}})).collect();
+        let golems: Vec<_> = golems
+            .into_iter()
+            .map(|g| {
+                let reason = if g.requests_credentials() {
+                    Some(crate::CREDENTIAL_PROFILES_UNAVAILABLE)
+                } else if g.errors.is_empty() {
+                    None
+                } else {
+                    Some("invalid definition; inspect .golems/ in GitHub")
+                };
+                json!({
+                    "name": if crate::valid_golem_name(&g.name) {g.name} else {"invalid filename".into()},
+                    "enabled": reason.is_none(),
+                    "reason": reason,
+                })
+            })
+            .collect();
         rows.push(json!({"repo":name,"repository_id":id,"enabled":enabled,"metadata_status":metadata_status,"golems":golems}));
     }
     Ok(

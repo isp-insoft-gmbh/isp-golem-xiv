@@ -42,6 +42,7 @@ extern "C" {
 }
 
 mod admin;
+mod profiles;
 mod registration;
 
 type Result<T> = std::result::Result<T, worker::Error>;

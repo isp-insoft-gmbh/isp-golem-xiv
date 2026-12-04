@@ -2,14 +2,23 @@
 # Deliberately uses the Workers API: cf deploy consumes a different build format.
 # Upload is atomic with secrets, so first deployment has no unbound-secret window.
 const SESSION_DATABASE_ID = "84eefdd7-fcf5-4945-afe7-c5403d5d958e"
-export def deployment-metadata [version: string, private_key: string, webhook_secret: string, client_secret: string, migration_tag: string = ""] {
+export def deployment-metadata [version: string, private_key: string, webhook_secret: string, client_secret: string, migration_tag: string = "", profile_public_key: string = ""] {
   if $version !~ '^[a-f0-9]{40}$' { error make {msg: "VERSION must be a commit SHA"} }
   if ($private_key | is-empty) or ($webhook_secret | is-empty) or ($client_secret | is-empty) {
     error make {msg: "Worker secrets must not be empty"}
   }
+  let profile_binding = if ($profile_public_key | is-empty) { [] } else {
+    # Standard padded Base64 of 32 raw X25519 public-key bytes, not a PEM or a private key.
+    if $profile_public_key !~ '^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$' or $profile_public_key =~ '^A{43}=$' {
+      error make {msg: "Invalid CREDENTIAL_PROFILE_PUBLIC_KEY"}
+    }
+    [{name: CREDENTIAL_PROFILE_PUBLIC_KEY, type: plain_text, text: $profile_public_key}]
+  }
+  let profile_migration = {new_sqlite_classes: [CredentialProfiles]}
   let migrations = match $migration_tag {
-    "" => { {migrations: {new_tag: "coordinator-sqlite-v1", steps: [{new_sqlite_classes: [Coordinator]}]}} }
-    "coordinator-sqlite-v1" => { {} }
+    "" => { {migrations: {new_tag: "credential-profiles-sqlite-v1", steps: [{new_sqlite_classes: [Coordinator]} $profile_migration]}} }
+    "coordinator-sqlite-v1" => { {migrations: {old_tag: $migration_tag, new_tag: "credential-profiles-sqlite-v1", steps: [$profile_migration]}} }
+    "credential-profiles-sqlite-v1" => { {} }
     _ => { error make {msg: "Unknown Worker migration tag; reconcile migration history before deployment"} }
   }
   {
@@ -22,14 +31,15 @@ export def deployment-metadata [version: string, private_key: string, webhook_se
       logs: {enabled: true, invocation_logs: false, persist: true}
       redact_query_string: true
     }
-    bindings: [
+    bindings: ([
       {name: APP_PRIVATE_KEY, type: secret_text, text: $private_key}
       {name: WEBHOOK_SECRET, type: secret_text, text: $webhook_secret}
       {name: APP_CLIENT_SECRET, type: secret_text, text: $client_secret}
       {name: VERSION, type: plain_text, text: $version}
       {name: COORDINATOR, type: durable_object_namespace, class_name: Coordinator}
+      {name: CREDENTIAL_PROFILES, type: durable_object_namespace, class_name: CredentialProfiles}
       {name: SESSION_CACHE, type: d1, database_id: $SESSION_DATABASE_ID}
-    ]
+    ] | append $profile_binding)
   } | merge $migrations
 }
 
@@ -135,7 +145,7 @@ def main [] {
   let account_api = $"https://api.cloudflare.com/client/v4/accounts/($account)"
   validate-session-database $account_api $authorization
   let migration_tag = current-migration $"($account_api)/workers/services/isp-golem-xiv" $authorization
-  let metadata = deployment-metadata $version $env.APP_PRIVATE_KEY $env.WEBHOOK_SECRET $env.APP_CLIENT_SECRET $migration_tag
+  let metadata = deployment-metadata $version $env.APP_PRIVATE_KEY $env.WEBHOOK_SECRET $env.APP_CLIENT_SECRET $migration_tag ($env.CREDENTIAL_PROFILE_PUBLIC_KEY? | default "")
   let javascript = open --raw ($root | path join router build index.js) | into binary
   let wasm = open --raw ($root | path join router build index_bg.wasm)
   let coordinator = open --raw ($root | path join router build coordinator.js) | into binary

@@ -28,7 +28,7 @@ const run = {id:77, attempt:1, conclusion:'failure', updated_at:'2030-01-01T11:0
 const recorded = {actor_login:'fixture-owner', at:snapshot, evidence_sha:'3'.repeat(40)};
 const prs = {pull:{title:'Enable golems', head:'golems/enable', base:'trunk', body:'Review before merging.'},files:[['.golems/hello.md','A synthetic definition.']]};
 let denied = false, stale = true, posts = 0, previews = 0, starts = 0;
-let sessionReads = 0, sessionState = 'partial';
+let sessionReads = 0, sessionState = 'partial', profileReads = 0;
 const logged = {run_id:run.id, attempt:1, repo, golem:'historical-session', trigger:'mention', seat:'example-alex/anthropic', outcome:'blocked', model:'fixture', completed_at:snapshot, duration_s:1, log:`https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/${run.id}`};
 const failures = [];
 const server = createServer(async (req, res) => {
@@ -55,6 +55,13 @@ const server = createServer(async (req, res) => {
       case '/v1/admin/undispatched': return reply(200, {runs:[], listing_complete:true, next_page:null, malformed_audits:0});
       case '/v1/admin/seats': return reply(200, {seats:[], complete:true});
       case '/v1/admin/repositories': return reply(200, {repositories, total_repositories:repositories.length, complete:true, next_page:null});
+      case '/seats.js': return reply(200, '', 'text/javascript'); // Crypto is covered against the delivered Worker.
+      case '/v1/admin/credential-profiles':
+        profileReads++;
+        assert.equal(req.method, 'GET');
+        assert.equal(url.searchParams.get('repository'), repositories[1].repo);
+        if (profileReads === 1) return reply(403, {});
+        return reply(200, {repository_id:123, head:'a'.repeat(40), revision:null, profiles:[{name:'staging-read',grants:[{golem:'hello',head:'b'.repeat(40)}],current_key:true}], declarations:[{golem:'hello',profiles:['staging-read']}], execution_available:false});
       case '/v1/admin/onboarding/preview':
         assert.equal(req.method, 'GET'); assert.equal(url.searchParams.get('repository'), repo); return reply(200, prs);
       case '/v1/admin/onboarding':
@@ -249,6 +256,19 @@ try {
   await size(1120, 900, 'dark');
   await noOverflow();
   await shot('desktop-dark-repositories');
+  await click(repositories[1].repo);
+  await click('Load credential profiles');
+  await until(text('Requires a current repository admin'));
+  assert.equal(await js(text('New credential value')), false);
+  await click('Load credential profiles');
+  await until(text('Save sealed value'));
+  assert.equal(await js(`document.querySelector('#repositories input[type=password]').value === ''`), true);
+  await until(text('Grant to hello'));
+  await shot('desktop-dark-profile-management');
+  await size(360, 720, 'light');
+  await noOverflow();
+  await shot('mobile-light-profile-management');
+  await click('Back to repositories');
   await size(1120, 900, 'light');
   await click(repo);
   await click('Review starter PR');

@@ -261,9 +261,13 @@ async fn schedule_validates_seat_check_and_pinned_definition_without_comment_met
     request.actor_id = None;
     request.issue_number = None;
     request.comment_id = None;
-    for (branch, valid) in [("golems/hello", true), ("other", false)] {
+    for (branch, credentials, valid) in [
+        ("golems/hello", "", true),
+        ("other", "", false),
+        ("golems/hello", "credentials: [staging-read]\n", false),
+    ] {
         let definition = format!(
-            "---\nowner: member\nschedule: daily\ntimeout: 1m\nbranch: {branch}\n---\nInspect repository\n"
+            "---\nowner: member\nschedule: daily\ntimeout: 1m\nbranch: {branch}\n{credentials}---\nInspect repository\n"
         );
         let (github, seen) = server(vec![
             (

@@ -36,6 +36,40 @@ Two `ci` runs of commit `2ff1fa3` on different Blacksmith machines (run 45377744
 
 New dated proofs go here, newest first.
 
+### 2026-12-04: Management rollout wiring
+
+The loopback [deployment transport suite](tools/deploy-http-test.mjs) checked the four multipart modules and the fresh, Coordinator-only upgrade, already migrated and unknown-tag cases without contacting Cloudflare.
+[Metadata tests](tools/deploy-test.nu) confirmed missing, invalid and configured public-key cases and unchanged private bindings.
+The fresh built Worker suite used the profile namespace with no key for ordinary golems, and exercised management with an isolated synthetic key fixture.
+The browser sealing fixture rejected the 32-byte low-order public key starting with `01`, and its adjacent valid-key fixture still matched libsodium ciphertext.
+This does not prove rejection of every malformed key.
+
+The local Linux CI task through runner and Worker packaging, workerd, and dependency bans, licenses and sources passed with the repository's Rust 1.99.1 pin.
+Coverage was router 98.6%, runner 89.7%, xtask 50.8% with no threshold changes.
+The explicitly enabled advisory scan failed on existing locked `curve25519-dalek` and `dryoc` advisories RUSTSEC-2026-0620 and RUSTSEC-2026-0621; neither dependencies nor advisory policy were changed.
+Workflow actionlint and offline zizmor, cargo-machete, typos, rumdl and `tools/ci.nu` passed separately.
+No production deployment, key provisioning, release, or seat run was attempted.
+
+### 2026-12-04: Repository credential profile management
+
+`mise run test-worker` rebuilt the Wasm Worker and ran [the Worker suite](router/tests/worker.mjs) in WSL workerd with a real local SQLite Durable Object and GitHub doubles.
+It proved same-origin session and CSRF checks, current target-repository admin permission, and refusal when numeric actor ID matched but the returned membership or collaborator login differed.
+It also exercised sealed upload, metadata-only responses, wrong repository and commit refusal, one winner for concurrent grants from the same revision, grant removal on rotation, explicit revoke and delete, stale replay after delete, and recreation without inherited grants.
+The management flow produced no change to dispatch attempts, checks, Git tags, seat reads, or seat writes.
+[The Chrome fixture](router/tests/admin-browser.mjs) exercised denied and allowed rendering, empty password input, grant affordance and mobile overflow.
+Desktop dark and mobile light screenshots were visually inspected; this is rendering evidence only, not a browser mutation or live auth proof.
+No credential dispatch, release, or sandbox injection is wired, so no end-to-end execution or leakage claim is made.
+
+### 2026-12-04: Repository credential declaration guard
+
+`mise run test-worker` rebuilt the local Wasm Worker and passed the workerd suites under WSL with GitHub and Actions doubles.
+In [the dashboard fixture](router/tests/worker.mjs), the ordinary `hello` checkbox admitted a run; after its definition gained `credentials: [staging-read]`, the old checkbox was refused and reset without an increase in raw admission attempts or checks.
+The same suite refused legacy and v2 mentions before seat metadata lookup, skipped the scheduled declaration, refused a previously selected schedule that changed to a credential declaration, and showed disabled status in `/admin` without the profile name.
+`cargo test --locked --workspace` passed, including parser fail-closed cases, pinned v2 definition validation, dispatch parse refusal and legacy snapshot refusal before prompt construction.
+Pinned source `e1ab298` rejects unknown frontmatter fields and runner JSON fields, and accepts only runner protocol versions 1 and 2; this is a source review, not a deployed downgrade test.
+The initial Windows run used the local Rust 1.100.1 override and hit `map_unwrap_or` warnings on unchanged call sites; strict host and Wasm Clippy passed later with the actual repository pin, Rust 1.99.1.
+The proof covers local artifacts only; no live older Worker, rollback, profile management, credential release or seat use was tested.
+
 ### 2026-12-03: Approved reply excerpts, local verification
 
 - Runner fixtures keep typed report and blocked explanation text only after eligible target feedback and successful reply and check writes.

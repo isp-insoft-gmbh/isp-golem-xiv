@@ -130,7 +130,7 @@ pub fn identity_cookie(key: &[u8; 32], session: &str, id: u64) -> Option<String>
     let id = id.to_string();
     let tag = mac(key, &[b"identity", session.as_bytes(), id.as_bytes()])?;
     Some(format!(
-        "{IDENTITY_COOKIE}={id}.{}; Path=/v1/admin/queue; Max-Age={SESSION_SECONDS}; HttpOnly; Secure; SameSite=Lax",
+        "{IDENTITY_COOKIE}={id}.{}; Path=/v1/admin; Max-Age={SESSION_SECONDS}; HttpOnly; Secure; SameSite=Lax",
         hex(&tag.finalize().into_bytes())
     ))
 }

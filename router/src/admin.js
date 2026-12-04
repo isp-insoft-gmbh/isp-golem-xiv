@@ -1,5 +1,5 @@
 'use strict';
-// Metadata stays text. No innerHTML, credential access, local storage, or external requests.
+// Render metadata as text; profile values only enter the local sealed-box form.
 (() => {
   const byId = id => document.getElementById(id);
   const rows = [];
@@ -508,6 +508,110 @@
     if (row.log && /^https:\/\/github\.com\/isp-insoft-gmbh\/isp-golem-xiv-ops\/actions\/runs\/[1-9][0-9]*$/.test(row.log)) parent.append(link('Open private run log', row.log));
     sessionDetail(parent, row);
   });
+  function credentialProfiles(parent, repo) {
+    const section = el('section', undefined, 'action-block');
+    const status = el('p');
+    status.setAttribute('role', 'status');
+    const content = el('div');
+    const path = `/v1/admin/credential-profiles?repository=${encodeURIComponent(repo)}`;
+    let state, busy = false;
+    const load = button('Load credential profiles', async () => {
+      if (busy) return;
+      busy = load.disabled = true;
+      content.replaceChildren();
+      status.textContent = 'Checking repository admin access…';
+      try {
+        state = await get(path);
+        if (!section.isConnected) return;
+        status.textContent = 'Profiles and grants can be managed; credential execution is not available.';
+        render();
+      } catch (error) {
+        status.textContent = error.message === 'membership'
+          ? 'Requires a current repository admin. Sign in again if needed.' : 'Profiles unavailable.';
+        if (error.message === 'membership') content.append(link('Sign in again', '/v1/admin/queue/sign-in'));
+      } finally { busy = load.disabled = false; }
+    });
+    async function change(input) {
+      if (busy) return;
+      busy = load.disabled = true;
+      content.replaceChildren();
+      status.textContent = 'Saving…';
+      try {
+        const response = await fetch(path, {
+          method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+          headers: {'Content-Type': 'application/json', 'X-Golem-Csrf': byId('onboarding-csrf').value, 'X-Golem-Repository': String(state.repository_id)},
+          body: JSON.stringify({...input, revision: state.revision}),
+        });
+        if (!response.ok) throw new Error(response.status === 409 ? 'changed' : 'refused');
+        const updated = await response.json();
+        if (!section.isConnected) return;
+        state = {...state, ...updated};
+        status.textContent = 'Saved. Credential execution is not available.';
+        render();
+      } catch (error) {
+        status.textContent = error.message === 'changed' ? 'State changed. Reload profiles and review before retrying.' : 'Change not confirmed. Reload profiles before retrying.';
+      } finally { busy = load.disabled = false; }
+    }
+    function render() {
+      const form = el('form');
+      const name = el('input');
+      name.required = true;
+      name.maxLength = 64;
+      name.pattern = '[a-z][a-z0-9]*(?:-[a-z0-9]+)*';
+      const value = el('input');
+      value.type = 'password';
+      value.required = true;
+      value.autocomplete = 'off';
+      value.maxLength = 1024;
+      const nameLabel = el('label', 'Profile name '); nameLabel.append(name);
+      const valueLabel = el('label', 'New credential value '); valueLabel.append(value);
+      const save = el('button', 'Save sealed value'); save.type = 'submit';
+      form.onsubmit = event => {
+        event.preventDefault();
+        if (state.profiles.some(profile => profile.name === name.value)
+          && !confirm('Replace this value and remove every grant for this profile?')) { value.value = ''; return; }
+        const bytes = new TextEncoder().encode(JSON.stringify([state.repository_id, name.value, state.revision, value.value]));
+        value.value = '';
+        try {
+          if (bytes.length > 5900) throw new Error('size');
+          const {fromBase64, toBase64} = self.golemBase64;
+          const sealed = toBase64(self.golemSeal(bytes, fromBase64(state.public_key)));
+          void change({action: 'replace', name: name.value, key: state.public_key, sealed});
+        } catch { status.textContent = 'Could not seal the value. No value was submitted.'; }
+        finally { bytes.fill(0); }
+      };
+      form.append(nameLabel, valueLabel, save);
+      content.append(el('p', 'Values cannot be viewed here. Replacing or deleting a value removes its grants. Grants are for one reviewed default-branch commit. Removing a grant cannot recall a value already issued.', 'muted'), form);
+      for (const profile of state.profiles) {
+        const row = el('div', undefined, 'action-block');
+        row.append(el('h4', profile.name));
+        if (!profile.current_key) row.append(el('p', 'Encryption key changed. Replace the value before granting access.', 'muted'));
+        row.append(button('Delete profile', () => {
+          if (confirm(`Delete ${profile.name} and all its grants?`)) void change({action: 'delete', name: profile.name});
+        }));
+        const grants = el('ul');
+        for (const grant of profile.grants) {
+          const item = el('li', `${grant.golem} · ${grant.head.slice(0, 12)} `);
+          item.append(button('Revoke', () => change({action: 'revoke', name: profile.name, golem: grant.golem})));
+          grants.append(item);
+        }
+        if (profile.grants.length) row.append(grants);
+        for (const declaration of state.declarations) {
+          if (!profile.current_key || !declaration.profiles.includes(profile.name)
+            || profile.grants.some(grant => grant.golem === declaration.golem && grant.head === state.head)) continue;
+          row.append(button(`Grant to ${declaration.golem}`, () => {
+            if (confirm(`Grant ${declaration.golem} access to ${profile.name} at ${state.head}?`)) {
+              void change({action: 'grant', name: profile.name, golem: declaration.golem, head: state.head});
+            }
+          }));
+        }
+        content.append(row);
+      }
+    }
+    section.append(el('h3', 'Credential profiles'), load, status, content);
+    parent.append(section);
+  }
+
   const loadedRepositories = new Map();
   const repoGroups = ['Configured', 'Not configured', 'Unknown'];
   function repositorySummary(repo) {
@@ -524,6 +628,7 @@
     const {group, state} = repositorySummary(repo);
     if (group === 'Unknown') return;
     if (group === 'Not configured') onboarding(parent, repo.repo);
+    if (group === 'Configured') credentialProfiles(parent, repo.repo);
     if (state === 'No definitions') parent.append(el('p', 'Add a .golems/ definition to enable work.'));
     if (!repo.golems.length) return;
     const definitions = el('ul', undefined, 'definitions');

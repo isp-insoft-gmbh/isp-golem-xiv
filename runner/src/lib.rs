@@ -1032,6 +1032,21 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_runner_refuses_credential_dispatch_instead_of_downgrading() {
+        let mut value: serde_json::Value = serde_json::from_str(&request_json()).unwrap();
+        value["version"] = serde_json::json!(2);
+        value["trigger"] = serde_json::json!("mention");
+        value["branch"] = serde_json::json!("golems/hello");
+        value["queue_generation"] = serde_json::json!("12345678-1234-1234-1234-123456789abc");
+        assert!(parse(&value.to_string()).is_ok());
+        let mut credential_request = value.clone();
+        credential_request["credentials"] = serde_json::json!(["staging-read"]);
+        assert!(parse(&credential_request.to_string()).is_err());
+        value["version"] = serde_json::json!(3);
+        assert!(parse(&value.to_string()).is_err());
+    }
+
+    #[test]
     fn version_two_context_definition_and_owner_mapping_are_bound() {
         let mut value: serde_json::Value = serde_json::from_str(&request_json()).unwrap();
         value["version"] = serde_json::json!(2);

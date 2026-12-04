@@ -350,6 +350,14 @@ fn render_prompt(
         .strip_prefix("---\n")
         .or_else(|| definition.strip_prefix("---\r\n"))
     {
+        // Unlike v2, legacy target validation does not fetch or parse the pinned definition.
+        if request.version == 1
+            && !router::parse_golem(&request.golem, &definition)
+                .errors
+                .is_empty()
+        {
+            return Err("invalid golem definition");
+        }
         if let Some(task) = frontmatter
             .strip_prefix("---\n")
             .or_else(|| frontmatter.strip_prefix("---\r\n"))
@@ -850,6 +858,22 @@ mod tests {
         for invalid in ["---\nharness: claude", "---\nharness: claude\n---\n", "   "] {
             fs::write(root.join(".golems/hello.md"), invalid).unwrap();
             assert!(prompt(root, &request).is_err());
+        }
+    }
+
+    #[test]
+    fn legacy_snapshot_refuses_credential_declaration_before_rendering_task() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        fs::create_dir(root.join(".golems")).unwrap();
+        let request = crate::tests::request();
+        for declaration in ["credentials: [staging-read]", "\"credentials\": null"] {
+            fs::write(
+                root.join(".golems/hello.md"),
+                format!("---\r\n{declaration}\r\n---\r\nThis task must not be sent to a model."),
+            )
+            .unwrap();
+            assert_eq!(prompt(root, &request), Err("invalid golem definition"));
         }
     }
 

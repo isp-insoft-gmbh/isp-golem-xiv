@@ -126,6 +126,67 @@ export async function readSession(env, runId) {
   return JSON.stringify(expires_at > Date.now() ? {harness, expires_at, state, events, reply} : null);
 }
 
+// Authoritative profile/grant state: one dedicated object per immutable target repo ID.
+// This object never receives a decryption key or plaintext. Only the Rust edge can call it.
+const profileName = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
+const profileSha = /^[a-f0-9]{40}$/;
+const profileGolem = /^[a-z0-9_-]{1,64}$/;
+const sealedEnvelope = /^(?:[A-Za-z0-9+/]{4})+(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const isProfileName = name => typeof name === 'string' && name.length <= 64 && profileName.test(name);
+const jsonProfile = (value, status = 200) => Response.json(value, {status, headers: {'Cache-Control': 'no-store'}});
+
+export class CredentialProfiles {
+  constructor(ctx) { this.storage = ctx.storage; }
+
+  async fetch(request) {
+    try {
+      if (request.method !== 'POST') return jsonProfile(null, 405);
+      // Requests are bounded by the edge. Bind a stored state to its numeric repository identity.
+      const input = await request.json();
+      if (!Number.isSafeInteger(input.repoId) || input.repoId < 1) return jsonProfile(null, 400);
+      return await this.storage.transaction(async txn => {
+        const state = await txn.get('profiles') ?? {repoId: input.repoId, revision: null, profiles: []};
+        if (state.repoId !== input.repoId) return jsonProfile(null, 409);
+        const view = () => jsonProfile({revision: state.revision, profiles: state.profiles.map(({name, grants, key}) => ({name, grants, current_key: key === input.key}))});
+        if (input.action === 'list') return view();
+        if (!isProfileName(input.name)) return jsonProfile(null, 400);
+        if (input.revision !== state.revision) return jsonProfile(null, 409);
+        const profile = state.profiles.find(row => row.name === input.name);
+        switch (input.action) {
+          case 'replace': {
+            // Fixed header overhead for sealed boxes, plus the bounded UTF-8 envelope.
+            if (typeof input.sealed !== 'string' || input.sealed.length > 8192 || !sealedEnvelope.test(input.sealed)
+              || atob(input.sealed).length <= 48 || (!profile && state.profiles.length >= 16)) return jsonProfile(null, 400);
+            if (profile) state.profiles = state.profiles.filter(row => row !== profile);
+            state.profiles.push({name: input.name, key: input.key, sealed: input.sealed, sealedAt: input.revision, grants: []});
+            break;
+          }
+          case 'delete':
+            if (!profile) return jsonProfile(null, 404);
+            state.profiles = state.profiles.filter(row => row !== profile);
+            break;
+          case 'grant':
+            if (!profile || profile.key !== input.key) return jsonProfile(null, 409);
+            if (!profileGolem.test(input.golem) || !profileSha.test(input.head)) return jsonProfile(null, 400);
+            profile.grants = profile.grants.filter(grant => grant.golem !== input.golem);
+            if (profile.grants.length >= 20) return jsonProfile(null, 400);
+            profile.grants.push({golem: input.golem, head: input.head});
+            break;
+          case 'revoke':
+            if (!profile) return jsonProfile(null, 404);
+            if (!profileGolem.test(input.golem)) return jsonProfile(null, 400);
+            profile.grants = profile.grants.filter(grant => grant.golem !== input.golem);
+            break;
+          default: return jsonProfile(null, 400);
+        }
+        state.revision = crypto.randomUUID();
+        await txn.put('profiles', state);
+        return view();
+      });
+    } catch { return jsonProfile(null, 503); }
+  }
+}
+
 export async function expireSessions(env) {
   await env.SESSION_CACHE.prepare(`DELETE FROM session_attempts WHERE (run_id, attempt) IN (
     SELECT run_id, attempt FROM session_attempts WHERE expires_at <= ? ORDER BY expires_at, run_id, attempt LIMIT 128

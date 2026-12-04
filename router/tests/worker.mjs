@@ -26,6 +26,7 @@ const ops = 'isp-insoft-gmbh/isp-golem-xiv-ops';
 let head = 'a'.repeat(40);
 const privateKey = generateKeyPairSync('rsa', {modulusLength: 2048}).privateKey.export({type:'pkcs1', format:'pem'});
 const secret = 'fixture-webhook-secret';
+const credentialDefinition = '---\ncredentials: [staging-read]\nschedule: daily\nowner: member\n---\nSynthetic task.';
 const files = new Map([
   ['hello.md', '---\n---\nRead the private fixture repository.'],
   ['broken.md', '---\nschedule: someday\n---\nInvalid schedule.'],
@@ -121,7 +122,7 @@ async function github(request) {
     const o = state.onboard;
     const sub = path.slice(`/repos/${onboardRepo}`.length);
     if (sub === '') return answer(200, {id:150, full_name:onboardRepo, default_branch:'trunk', private:true, topics:[], archived:o.archived ?? false});
-    if (sub === '/collaborators/member/permission') return answer(200, {permission:o.permission ?? 'write',role_name:'custom-role-name'});
+    if (sub === '/collaborators/member/permission') return answer(200, {permission:o.permission ?? 'write',role_name:'custom-role-name',user:{login:o.permissionLogin ?? 'member',id:o.permissionId ?? 42}});
     const pullMetadata = (pull, index) => ({...pull,number:index+1,state:o.pullState ?? 'open',user:{login:o.pullAuthor ?? 'isp-golem-xiv[bot]'},head:{ref:pull.head,repo:{full_name:onboardRepo}},base:{ref:pull.base,repo:{full_name:onboardRepo}},html_url:`https://github.com/${onboardRepo}/pull/${index+1}`});
     if (sub === '/pulls' && method === 'GET') {assert.equal(url.searchParams.get('state'),'all'); assert.equal(url.searchParams.get('head'),'isp-insoft-gmbh:golems/enable'); assert.equal(url.searchParams.get('per_page'),'1'); return answer(200,o.pulls.slice(0,1).map(pullMetadata));}
     if (sub === '/git/ref/heads/trunk') return answer(200, {object:{type:'commit',sha:head}});
@@ -220,7 +221,7 @@ async function github(request) {
     const login = path.split('/').at(-1);
     if (login === 'outsider' || state.removedMembers.has(login)) return answer(404, {});
     if (login === 'member' && state.membershipStatus) return answer(state.membershipStatus, {});
-    return answer(200, {state:'active', role:login === 'member' ? state.memberRole ?? 'member' : 'member', user:{login,id:state.membershipId ?? 42}});
+    return answer(200, {state:'active', role:login === 'member' ? state.memberRole ?? 'member' : 'member', user:{login:state.membershipLogin ?? login,id:state.membershipId ?? 42}});
   }
   if (path === `/repos/${ops}/actions/secrets/public-key`) return answer(200, {key_id:'568250167242549743', key:sealedFixture.recipientPublic});
   if (path.startsWith(`/repos/${ops}/actions/secrets/`)) {
@@ -261,10 +262,12 @@ async function github(request) {
   throw new Error(`Unexpected fixture API: ${method} ${path}`);
 }
 // Exercise Rust -> named org DO binding without conflating policy tests with queue tests.
-modules['policy-entry.js'] = {type:'esm', contents:`export {default} from './index.js'; export class PolicyCoordinator { async fetch(request) { return fetch('https://fixture-coordinator.invalid', {method:'POST',body:await request.text()}); } }`};
-const createWorker = () => new Miniflare({workers:[{
-  config:{name:'router-fixture', compatibilityDate:'2026-10-06', manifest:{mainModule:'policy-entry.js', modules}, exports:{PolicyCoordinator:{type:'durable-object',storage:'sqlite'}}, env:{
+modules['policy-entry.js'] = {type:'esm', contents:`export {default, CredentialProfiles} from './index.js'; export class PolicyCoordinator { async fetch(request) { return fetch('https://fixture-coordinator.invalid', {method:'POST',body:await request.text()}); } }`};
+const createWorker = (profiles = false) => new Miniflare({workers:[{
+  config:{name:'router-fixture', compatibilityDate:'2026-10-06', manifest:{mainModule:'policy-entry.js', modules}, exports:{PolicyCoordinator:{type:'durable-object',storage:'sqlite'},CredentialProfiles:{type:'durable-object',storage:'sqlite'}}, env:{
     COORDINATOR:{type:'durable-object',worker:'router-fixture',exportName:'PolicyCoordinator'},
+    CREDENTIAL_PROFILES:{type:'durable-object',worker:'router-fixture',exportName:'CredentialProfiles'},
+    ...(profiles ? {CREDENTIAL_PROFILE_PUBLIC_KEY:{type:'text',value:sealedFixture.recipientPublic}} : {}),
     VERSION:{type:'text', value:'fixture-version'},
     APP_PRIVATE_KEY:{type:'text', value:privateKey},
     WEBHOOK_SECRET:{type:'text', value:secret},
@@ -395,6 +398,9 @@ try {
   await eventually(() => state.comments.length > refusalCount, 'bare first line remains a bare mention');
   assert.ok(state.comments.at(-1).startsWith('<!-- isp-golem-xiv kind=refused reason=unknown-golem -->'), 'legacy v1 keeps its refusal');
   assert.equal(state.dispatches.length, 0);
+  files.set('credential-task.md', credentialDefinition);
+  await credentialMention('legacy-credential-mention');
+  files.delete('credential-task.md');
   const deliveries = await Promise.all([deliver('duplicate', payload()), deliver('duplicate', payload())]);
   assert.ok(deliveries.every(response => response.status === 202));
   await eventually(() => state.reactions.some(reaction => reaction.content === 'rocket'), 'dispatch and rocket');
@@ -437,6 +443,9 @@ try {
   dispatchStatus = 204;
   files.set('hello.md', '---\nbranch: golems/retained\nverify: cargo test\nowner: member\n---\nContinue retained branch.');
   const directDispatches = state.dispatches.length;
+  files.set('credential-task.md', credentialDefinition);
+  await credentialMention('v2-credential-mention');
+  files.delete('credential-task.md');
   assert.equal((await deliver('v2-mention',payload())).status,202);
   await eventually(() => state.queue.length === 1, 'v2 mention admission');
   assert.equal(state.dispatches.length,directDispatches,'v2 router never dispatches directly');
@@ -781,7 +790,8 @@ try {
   for(const name of ['alpha','zeta']) files.set(`${name}.md`,'---\nschedule: daily\nowner: member\n---\nScheduled task.');
   // Twenty definitions remain discoverable with a reserved file present.
   files.set('AGENTS.md', 'Authoring notes.');
-  for (let i=0;i<18;i++) files.set(`zz-manual-${i}.md`, '---\n---\nManual task.');
+  for (let i=0;i<17;i++) files.set(`zz-manual-${i}.md`, '---\n---\nManual task.');
+  files.set('zz-with-profile.md', credentialDefinition);
   repositoryFiles.set(repository2,new Map([['beta.md','---\nschedule: daily\nowner: member\n---\nSecond repo task.']]));
   installation = [metadata(repository),metadata(repository2)];
   const day = Date.UTC(2026,10,6,12);
@@ -835,6 +845,19 @@ try {
   assert.ok(oldScheduleIds.every(id => state.enqueueAttempts.filter(req => req.delivery_id === id).length === attemptsBeforeSweep.get(id)),'rescan never retries completed daily occurrences, including previously retried admissions');
   assert.ok(oldScheduleIds.every(id => state.queue.filter(req => req.delivery_id === id).length === 1),'completed occurrences are not readmitted');
   assert.equal(state.checks.length,checksBeforeLate+1,'completed occurrences are not prepared again');
+  // A schedule selected while ordinary cannot start after opting into credentials.
+  const cursorBeforeOptIn = cursor();
+  const changedMinute = day/60_000+110;
+  cursorBeforeOptIn.selected = {
+    repository, repository_id:99, golem:'alpha', definition_sha:'b'.repeat(40), minute:changedMinute,
+  };
+  state.documents.get(cursorPath).content = Buffer.from(JSON.stringify(cursorBeforeOptIn)).toString('base64');
+  files.set('alpha.md', credentialDefinition);
+  const beforeOptIn = [state.enqueueAttempts.length, state.checks.length, state.secretReads.length];
+  await tick(changedMinute*60_000);
+  assert.equal(cursor().selected, null);
+  assert.equal(cursor().after, 'alpha');
+  assert.deepEqual([state.enqueueAttempts.length, state.checks.length, state.secretReads.length], beforeOptIn);
   // A scheduler selection persisted before the rename rule must advance without a file fetch.
   const cursorBeforeRename = cursor();
   const renameMinute = day/60_000+111;
@@ -1014,22 +1037,40 @@ async function dashboardScenarios(o, push) {
   await sleep(300);
   assert.equal(runs().length, 1, 'bot and unrelated edits start nothing');
   assert.equal(o.comments.length, 0, 'and answer nothing');
+  // A stale checkbox for a definition that now requests credentials is not authorization.
+  const priorDefinition = o.golems.get('hello.md');
+  o.golems.set('hello.md', credentialDefinition);
   // Refusals answer the ticker in the dashboard issue and clear the boxes.
   for (const [id, sender, golem, reason] of [
     ['v2-dashboard-outsider', {id:77, login:'outsider', type:'User'}, 'hello', 'not-member'],
     ['v2-dashboard-noseat', {id:43, login:'noseat', type:'User'}, 'g0', 'no-seat'],
+    ['v2-dashboard-credential', member, 'hello', 'unknown-golem'],
   ]) {
     const box = tickBox(clean, golem);
     board().body = box;
     const comments = o.comments.length;
+    const before = [state.enqueueAttempts.length, state.checks.length];
     assert.equal((await deliver(id, edited(sender, clean, box), true, false, 'issues')).status, 202);
     await eventually(() => o.comments.length === comments + 1, `${reason} refusal`);
     const refusal = o.comments.at(-1);
     assert.equal(refusal.issue, board().number);
     assert.ok(refusal.body.startsWith(`<!-- isp-golem-xiv kind=refused reason=${reason} -->\n@${sender.login}, the run box of \`${golem}\` did not start a run.`), refusal.body);
     await eventually(() => board().body === clean, `${reason} box cleared`);
-    assert.equal(runs().length, 1, `${reason} never enqueues`);
+    assert.deepEqual([state.enqueueAttempts.length, state.checks.length], before, `${id} neither attempts admission nor creates a check`);
+    assert.equal(runs().length, 1, `${id} leaves only the original dashboard run`);
   }
+  o.golems.set('hello.md', priorDefinition);
+  console.log('Dashboard credential guard: ordinary hello admitted; stale credential checkbox refused and reset, with no admission attempt or check.');
+}
+
+async function credentialMention(id) {
+  const comments = state.comments.length;
+  const before = [state.dispatches.length, state.enqueueAttempts.length, state.checks.length, state.secretReads.length];
+  assert.equal((await deliver(id, payload('member', '@isp-golem-xiv credential-task\nUntrusted comment'))).status, 202);
+  await eventually(() => state.comments.length > comments, 'credential mention refused');
+  assert.match(state.comments.at(-1), /kind=refused reason=unknown-golem/);
+  assert.ok(!state.comments.at(-1).includes('staging-read'));
+  assert.deepEqual([state.dispatches.length, state.enqueueAttempts.length, state.checks.length, state.secretReads.length], before);
 }
 
 // Runs last: registering changes member's seats and preferred seat, which earlier scenarios pin.
@@ -1244,12 +1285,19 @@ async function seatRegistration() {
   assert.ok(adminRepositoryFiles, 'selected installation repository has its own index fixture');
   assert.ok(!adminRepositoryFiles.has('admin-invalid.md'));
   adminRepositoryFiles.set('admin-invalid.md','---\nschedule: someday\n---\nInvalid definition fixture.');
+  adminRepositoryFiles.set('admin-credential.md', credentialDefinition);
   let adminRepos;
   try { adminRepos = await (await adminRequest('repositories')).json(); }
-  finally { adminRepositoryFiles.delete('admin-invalid.md'); }
+  finally {
+    adminRepositoryFiles.delete('admin-invalid.md');
+    adminRepositoryFiles.delete('admin-credential.md');
+  }
   assert.equal(adminRepos.repositories[0].repo,installation[0].full_name);
-  assert.ok(adminRepos.repositories[0].golems.some(g => !g.enabled), 'disabled definitions are listed');
   assert.equal(adminRepos.repositories[0].golems.find(g => g.name === 'admin-invalid')?.enabled,false);
+  const credentialGolem = adminRepos.repositories[0].golems.find(g => g.name === 'admin-credential');
+  assert.equal(credentialGolem?.enabled,false);
+  assert.match(credentialGolem.reason, /credential execution.*unavailable/);
+  assert.ok(!JSON.stringify(adminRepos).includes('staging-read'));
   // Listing failures remain endpoint failures; only repository-specific metadata is isolated.
   adminInstallationFailure = true;
   try {
@@ -1309,6 +1357,9 @@ async function seatRegistration() {
   const browser = {crypto: globalThis.crypto};
   new Function('self', script)(browser);
   const {nacl, golemSeal: seal, golemBase64: base64} = browser;
+  const lowOrder = new Uint8Array(32);
+  lowOrder[0] = 1;
+  assert.throws(() => seal(new Uint8Array(1), lowOrder), /invalid public key/);
   const scalar = label => new Uint8Array(createHash('sha256').update(label).digest());
   const recipient = nacl.box.keyPair.fromSecretKey(scalar(sealedFixture.recipientSecret));
   assert.equal(Buffer.from(recipient.publicKey).toString('base64'), sealedFixture.recipientPublic);
@@ -1325,6 +1376,88 @@ async function seatRegistration() {
   };
   const first = base64.toBase64(seal(message, base64.fromBase64(key.key)));
   const second = base64.toBase64(seal(new TextEncoder().encode('replacement-sign-in'), base64.fromBase64(key.key)));
+  const profilePath = `${base}/v1/admin/credential-profiles?repository=${encodeURIComponent(onboardRepo)}`;
+  const o = state.onboard;
+  const prior = {permission:o.permission, golems:o.golems};
+  const profileWorker = createWorker(true);
+  const profileCall = (input, overrides = {}, runtime = profileWorker) => runtime.dispatchFetch(profilePath, {
+    method: input ? 'POST' : 'GET', headers: {Cookie:operatorCookie, ...(input ? {Origin:router, 'X-Golem-Csrf':csrf, 'X-Golem-Repository':'150', 'Content-Type':'application/json'} : {}), ...overrides},
+    ...(input ? {body:JSON.stringify(input)} : {}),
+  });
+  const counts = [state.enqueueAttempts.length, state.dispatches.length, state.checks.length, state.tags.size, state.secretReads.length, state.seatWrites.length];
+  try {
+    o.golems = new Map([['credential-task.md', credentialDefinition]]);
+    o.permission = 'write';
+    assert.equal((await profileCall()).status, 403);
+    o.permission = 'admin';
+    assert.equal((await profileCall(null, {}, worker)).status, 503, 'storage bound without public key fails closed');
+    assert.equal((await profileCall(null, {Cookie:session})).status, 403);
+    assert.equal((await profileCall(null, {Authorization:'Bearer valid-fixture-token'})).status, 403);
+    o.permissionId = 44;
+    assert.equal((await profileCall()).status, 403, 'role but wrong stable identity denied');
+    delete o.permissionId;
+    o.permissionLogin = 'different-login';
+    assert.equal((await profileCall()).status, 403, 'collaborator response has correct ID but a different login');
+    delete o.permissionLogin;
+    state.membershipLogin = 'different-login';
+    assert.equal((await profileCall()).status, 403, 'membership response has correct ID but a different login');
+    delete state.membershipLogin;
+    const loaded = await profileCall();
+    assert.equal(loaded.status, 200);
+    assert.equal(loaded.headers.get('Cache-Control'), 'private, no-store');
+    const view = await loaded.json();
+    assert.equal(view.repository_id, 150);
+    assert.deepEqual(view.profiles, []);
+    assert.deepEqual(view.declarations, [{golem:'credential-task',profiles:['staging-read']}]);
+    const wrap = revision => {
+      const clear = new TextEncoder().encode(JSON.stringify([view.repository_id, 'staging-read', revision, sealedFixture.message]));
+      try { return {action:'replace', name:'staging-read', revision, key:view.public_key, sealed:base64.toBase64(seal(clear, base64.fromBase64(view.public_key)))}; }
+      finally { clear.fill(0); }
+    };
+    const initial = wrap(view.revision);
+    assert.equal((await profileCall(initial, {Origin:'https://outside.invalid'})).status, 403);
+    assert.equal((await profileCall(initial, {'X-Golem-Csrf':'bad'})).status, 403);
+    assert.equal((await profileCall(initial, {'X-Golem-Repository':'151'})).status, 409);
+    assert.equal((await profileCall({...initial, value:sealedFixture.message})).status, 400);
+    assert.equal((await profileCall({...initial, name:'LD_PRELOAD'})).status, 409);
+    const saved = await profileCall(initial);
+    assert.equal(saved.status, 200);
+    const returned = await saved.text();
+    assert.ok(!returned.includes(initial.sealed) && !returned.includes(sealedFixture.message), 'response is metadata only');
+    const created = JSON.parse(returned);
+    assert.deepEqual(created.profiles, [{name:'staging-read', grants:[], current_key:true}]);
+    const grant = {action:'grant',name:'staging-read',golem:'credential-task',head:view.head,revision:created.revision};
+    assert.equal((await profileCall({...grant,head:'f'.repeat(40)})).status, 409);
+    assert.equal((await profileCall({...grant,golem:'ordinary'})).status, 409);
+    o.permission = 'write';
+    assert.equal((await profileCall(grant)).status, 403, 'privilege loss checked on mutation');
+    o.permission = 'admin';
+    const grants = await Promise.all([profileCall(grant), profileCall(grant)]);
+    assert.deepEqual(grants.map(response => response.status).sort(), [200,409], 'concurrent revisions cannot both commit');
+    const granted = await grants.find(response => response.status === 200).json();
+    assert.deepEqual(granted.profiles[0].grants, [{golem:'credential-task',head:view.head}]);
+    assert.equal((await profileCall(grant)).status, 409, 'stale revision cannot replay');
+    const replaced = await (await profileCall(wrap(granted.revision))).json();
+    assert.deepEqual(replaced.profiles[0].grants, [], 'replacement does not restore grants');
+    const regranted = await (await profileCall({...grant, revision:replaced.revision})).json();
+    const revoked = await (await profileCall({action:'revoke',name:grant.name,golem:grant.golem,revision:regranted.revision})).json();
+    assert.deepEqual(revoked.profiles[0].grants, []);
+    const deleted = await (await profileCall({action:'delete',name:grant.name,revision:revoked.revision})).json();
+    assert.deepEqual(deleted.profiles, []);
+    assert.equal((await profileCall(initial)).status, 409, 'deletion never revives the first revision');
+    const recreated = await (await profileCall(wrap(deleted.revision))).json();
+    assert.deepEqual(recreated.profiles[0].grants, [], 're-created profile never inherits a grant');
+    const final = await (await profileCall()).text();
+    assert.ok(!final.includes(initial.sealed) && !final.includes(sealedFixture.message));
+    assert.deepEqual([state.enqueueAttempts.length, state.dispatches.length, state.checks.length, state.tags.size, state.secretReads.length, state.seatWrites.length], counts);
+    console.log('Credential profiles: authenticated admin, sealed upload, stale and cross-role refusal, grant, rotation, revoke, delete; no dispatch or seat access.');
+  } finally {
+    Object.assign(o, prior);
+    delete o.permissionId;
+    delete o.permissionLogin;
+    delete state.membershipLogin;
+    await profileWorker.dispose();
+  }
   assert.notEqual(first.slice(0, 44), second.slice(0, 44), 'fresh ephemeral key per seal');
   assert.equal(open(first), sealedFixture.message);
   // Writes: same origin, a session, its CSRF token, a valid request and the current key.
