@@ -28,6 +28,8 @@ const run = {id:77, attempt:1, conclusion:'failure', updated_at:'2030-01-01T11:0
 const recorded = {actor_login:'fixture-owner', at:snapshot, evidence_sha:'3'.repeat(40)};
 const prs = {pull:{title:'Enable golems', head:'golems/enable', base:'trunk', body:'Review before merging.'},files:[['.golems/hello.md','A synthetic definition.']]};
 let denied = false, stale = true, posts = 0, previews = 0, starts = 0;
+let sessionReads = 0, sessionState = 'partial';
+const logged = {run_id:run.id, attempt:1, repo, golem:'historical-session', trigger:'mention', seat:'example-alex/anthropic', outcome:'blocked', model:'fixture', completed_at:snapshot, duration_s:1, log:`https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/${run.id}`};
 const failures = [];
 const server = createServer(async (req, res) => {
   const reply = (status, body, type='application/json') => {
@@ -41,7 +43,15 @@ const server = createServer(async (req, res) => {
       case '/admin.css': return reply(200, assets[1], 'text/css');
       case '/admin.js': return reply(200, assets[2], 'text/javascript');
       case '/v1/admin/queue': return denied ? reply(403, {}) : reply(200, {snapshot_at:snapshot, rows:[retired, ready, held, pending, waiting, crossSeat], next:[]});
-      case '/v1/admin/runs': return reply(200, {as_of:1, from:snapshot, to:snapshot, runs:[], workflow_health:[], total_workflow_runs:0, listing_complete:true, next_page:null, missing_audits:0, before_audits:0, malformed_audits:0, pending:0});
+      case '/v1/admin/runs': return reply(200, {as_of:1, from:snapshot, to:snapshot, runs:[logged], workflow_health:[], total_workflow_runs:1, listing_complete:true, next_page:null, missing_audits:0, before_audits:0, malformed_audits:0, pending:0});
+      case '/v1/admin/queue/session':
+        sessionReads++;
+        assert.equal(req.method, 'GET');
+        assert.equal(url.search, '?run_id=77&attempt=1');
+        return denied ? reply(403, {}) : reply(200, sessionState === null ? null : {
+          harness:'claude', expires_at:Date.now()+3600000, state:sessionState, events:['started','tool:read','assistant','agent_killed'],
+          reply: {kind:'blocked',text:'Maintainer approval needed.\n<em id="fixture-injection">Literal, not markup</em>',truncated:true}
+        });
       case '/v1/admin/undispatched': return reply(200, {runs:[], listing_complete:true, next_page:null, malformed_audits:0});
       case '/v1/admin/seats': return reply(200, {seats:[], complete:true});
       case '/v1/admin/repositories': return reply(200, {repositories, total_repositories:repositories.length, complete:true, next_page:null});
@@ -145,6 +155,36 @@ try {
   await js('document.querySelector(".skip").focus()');
   await press('Enter','Enter',13);
   assert.equal(await js('document.activeElement.id'), 'main');
+  await until(text('historical-session'));
+  await click('historical-session');
+  assert.equal(sessionReads, 0, 'No private request before explicit load');
+  await click('Load session', '#runs button');
+  await until("!Array.from(document.querySelectorAll('#runs button')).find(e => e.textContent === 'Load session').disabled");
+  assert.deepEqual(failures, []);
+  assert.equal(await js(text('Agent was killed')), true, await js("document.getElementById('run-session-status').textContent"));
+  assert.equal(await js(text('Partial: agent execution ended early')), true);
+  assert.deepEqual(await js(`[...document.querySelectorAll('#run-session-events li')].map(e => e.textContent)`),
+    ['Agent capture started','Read tool','Assistant message (text omitted)','Agent was killed before its time limit']);
+  assert.equal(await js("document.querySelector('#run-session-events pre').textContent"),
+    'Maintainer approval needed.\n<em id="fixture-injection">Literal, not markup</em>');
+  assert.equal(await js("document.getElementById('fixture-injection') === null"), true);
+  assert.equal(await js(text('Excerpt shortened')), true);
+  await noOverflow();
+  await js("document.getElementById('run-session-title').scrollIntoView({block:'center'})");
+  await shot('mobile-dark-session');
+  await size(1120, 900, 'light');
+  await noOverflow();
+  await js("document.getElementById('run-session-title').scrollIntoView({block:'center'})");
+  await shot('desktop-light-session');
+  sessionState = 'truncated';
+  await click('Load session');
+  await until(text('Truncated:'));
+  sessionState = null;
+  await click('Load session');
+  await until(text('No session available'));
+  assert.equal(await js(text('Agent was killed')), false);
+  await click('Back to run history');
+  await size(390, 1100, 'dark');
   await click('Queue');
   assert.deepEqual(await js(`[...document.querySelectorAll('#queue-list .record-group:first-child .record strong')].map(row => row.textContent.split(' / ').at(-1))`), ['review-notes','hello','audit-notes','completed'], 'reservations first, then pending journal order even when request timestamps disagree');
   await noOverflow();
@@ -222,10 +262,16 @@ try {
   await until(text('Queue is restricted'));
   assert.equal(await js('document.getElementById("queue-tab").hidden'), true);
   assert.equal(await js('document.querySelectorAll("#queue-list .record").length'), 0);
+  await until(text('historical-session'));
+  await click('historical-session');
+  await click('Load session');
+  await until(text('Session access requires an active organization owner'));
+  assert.equal(await js(text('Agent was killed')), false);
+  assert.equal(sessionReads, 4);
   assert.deepEqual(exceptions, []);
   assert.deepEqual(failures, []);
   assert.deepEqual([previews, posts, starts], [4,3,1]);
-  console.log('Browser: seat grouping and journal order, cross-seat blocker, repository groups, narrow keyboard/scrolling, dark/light reflow, filters, release eligible/stale/confirmed/unbound, exact cancel, starter preview/existing and member denial passed.');
+  console.log('Browser: seat grouping and journal order, cross-seat blocker, repository groups, narrow keyboard/scrolling, dark/light reflow, filters, release eligible/stale/confirmed/unbound, exact cancel, starter preview/existing, member denial and private session states passed.');
 } finally {
   ws?.close(); server.close();
   child.kill();

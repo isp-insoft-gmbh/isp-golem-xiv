@@ -30,6 +30,13 @@ Existing starter PRs are not changed; `security.md` remains a valid golem filena
 [Fixture verification](EVIDENCE.md#2026-12-03-golem-authoring-index-and-reserved-definitions) passed; Pages serves the plain-text index.
 Live acceptance for the new starter set is pending approval.
 
+## Session cache (2026-12-03)
+
+Local implementation on `feat/session-cache`; review, schema application, Worker deployment and runner release/pin are pending.
+It covers bound protocol v2 Claude Code, Codex and Pi runs only; legacy read-only Claude v1 is excluded.
+Run detail can include an already-published typed reply excerpt alongside activity; no additional migration is needed for the excerpt.
+See [rollout order](OPERATIONS.md#roll-out-the-session-cache) and [local evidence](EVIDENCE.md#2026-12-03-private-session-cache-local-verification).
+
 ## Open gaps
 
 - Runner v28 includes eligible blocked explanations in target checks; live behavior is not yet verified by a run.

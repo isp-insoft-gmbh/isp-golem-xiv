@@ -428,18 +428,28 @@ fn sign_in_rejected(message: &str) -> bool {
 impl Stream {
     fn parse(stdout: &[u8], partial: bool) -> Result<Self> {
         let mut stream = Self::default();
-        for (index, value) in serde_json::Deserializer::from_slice(stdout)
-            .into_iter::<serde_json::Value>()
-            .enumerate()
-        {
-            if index >= RECORDS_MAX {
-                return Err("too many harness records");
-            }
+        let mut records = 0;
+        let mut hints = 0;
+        for value in serde_json::Deserializer::from_slice(stdout).into_iter::<serde_json::Value>() {
             let value = match value {
                 Ok(value) => value,
                 Err(error) if partial && error.is_eof() => break,
                 Err(_) => return Err("invalid harness result"),
             };
+            if matches!(
+                value.get("type").and_then(serde_json::Value::as_str),
+                Some("golem_session_tool" | "golem_session_omitted")
+            ) {
+                hints += 1;
+                if hints > 257 {
+                    return Err("too many harness hints");
+                }
+                continue;
+            }
+            records += 1;
+            if records > RECORDS_MAX {
+                return Err("too many harness records");
+            }
             stream.record(&value)?;
             if stream
                 .last_message

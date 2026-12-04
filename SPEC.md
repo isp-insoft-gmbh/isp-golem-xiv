@@ -240,8 +240,15 @@ Every organization member can open it after signing in with GitHub.
 
 Everything shown is derived from GitHub: runs in the ops repository with one machine-readable audit record each, seat names, the App installation, and the golem index.
 The implementation chooses the audit record's form and records it in `DECISIONS.md`.
-The dashboard keeps no data of its own beyond rebuildable caches, works within Workers Free limits, and never shows a credential.
+The dashboard works within Workers Free limits and never shows a credential.
 Log links lead to the ops repository, so only people with access to it can read logs.
+
+An audited run detail can show private session activity for the exact bound first attempt on a current protocol v2 runner.
+Only an active organization owner can request it, with a fresh GitHub role and identity check on each request.
+The view shows ordered, allowlisted activity such as assistant-message occurrences, tool categories and exit reasons, not a transcript.
+It also shows a bounded excerpt of a typed final report or blocked explanation when the runner successfully posted that text as an authorized target reply and completed the check.
+The cache is optional evidence, not queue ownership, a publication result, or a substitute for the private Actions log.
+Expired, evicted and never-recorded sessions are not available.
 
 Operations separates run history from the current Queue; Repositories separates setup and starter PR review from incident work.
 Queue is visible only to active GitHub organization owners, with a fresh role check for every read, preview and confirmation.

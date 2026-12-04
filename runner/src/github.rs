@@ -1035,15 +1035,8 @@ fn response_sha(value: &Value) -> Result<String> {
     Ok(sha.to_owned())
 }
 
-fn queue_body(
-    request: &DispatchV1,
-    run_id: &str,
-    attempt: &str,
-    action: &str,
-    timestamp_ms: u128,
-) -> Result<Vec<u8>> {
+pub(crate) fn runner_identity(request: &DispatchV1, run_id: &str, attempt: &str) -> Result<Value> {
     if request.version != 2
-        || !["bind", "complete"].contains(&action)
         || [run_id, attempt].iter().any(|value| {
             value.is_empty()
                 || value.len() > 20
@@ -1067,17 +1060,34 @@ fn queue_body(
     if generation.is_empty() {
         return Err("missing queue generation");
     }
-    let mut body = json!({"action":action, "request_id":request.delivery_id, "generation":generation, "run_id":serde_json::Number::from(run_id), "attempt":serde_json::Number::from(attempt), "timestamp_ms":timestamp_ms});
+    Ok(
+        json!({"request_id":request.delivery_id, "generation":generation, "run_id":run_id, "attempt":attempt}),
+    )
+}
+
+fn queue_body(
+    request: &DispatchV1,
+    run_id: &str,
+    attempt: &str,
+    action: &str,
+    timestamp_ms: u128,
+) -> Result<Vec<u8>> {
+    if !matches!(action, "bind" | "complete") {
+        return Err("invalid queue identity or action");
+    }
+    let mut body = runner_identity(request, run_id, attempt)?;
+    let object = body.as_object_mut().ok_or("invalid queue body")?;
+    object.insert("action".into(), json!(action));
+    object.insert("timestamp_ms".into(), json!(timestamp_ms));
     if action == "complete" {
         // Calling complete is the native supervisor's attestation, never container input.
-        let object = body.as_object_mut().ok_or("invalid queue body")?;
         object.insert("containers_destroyed".to_owned(), json!(true));
         object.insert("publication_complete".to_owned(), json!(true));
     }
     serde_json::to_vec(&body).map_err(|_| "cannot encode queue request")
 }
 
-fn queue_signature(key: &str, body: &[u8]) -> Result<String> {
+pub(crate) fn queue_signature(key: &str, body: &[u8]) -> Result<String> {
     let normalized = key.replace("\r\n", "\n");
     let key = normalized.trim();
     if key.is_empty() {

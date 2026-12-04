@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { createHash, createHmac, generateKeyPairSync, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { gzipSync, gunzipSync } from "node:zlib";
 import { resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
@@ -17,6 +18,8 @@ for (const name of ["index.js", "index_bg.wasm", "coordinator.js", "runtime.js"]
 }
 const key = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" });
 const secret = "artifact-fixture-webhook-secret";
+const clientSecret = "artifact-fixture-oauth-secret";
+let ownerRole = "admin", ownerId = 43, ownerStatus = 200;
 const repository = "isp-insoft-gmbh/isp-golem-xiv-test-artifact";
 const ops = "/repos/isp-insoft-gmbh/isp-golem-xiv-ops";
 const target = `/repos/${repository}`;
@@ -61,6 +64,7 @@ async function githubFixture(request) {
     return content === undefined ? json(404) : json(200, { type: "file", encoding: "base64", content: Buffer.from(content).toString("base64") });
   }
   if (path === "/orgs/isp-insoft-gmbh/memberships/member") return json(200, { state: "active" });
+  if (path === "/orgs/isp-insoft-gmbh/memberships/owner") return json(ownerStatus, {state:"active", role:ownerRole, user:{login:"owner", id:ownerId}});
   if (path === `${ops}/actions/secrets/SEAT_MEMBER__ANTHROPIC`) return json(200);
   if (path === `${target}/check-runs` && method === "POST") {
     checks.push(body);
@@ -177,6 +181,8 @@ const config = {
         VERSION: { type: "text", value: "fixture-version" },
         APP_PRIVATE_KEY: { type: "text", value: key },
         WEBHOOK_SECRET: { type: "text", value: secret },
+        APP_CLIENT_SECRET: { type: "text", value: clientSecret },
+        SESSION_CACHE: { type: "d1", id: "local-session-fixture" },
         COORDINATOR: { type: "durable-object", worker: "coordinator-artifact", exportName: "Coordinator" },
       },
     },
@@ -188,8 +194,8 @@ async function eventually(condition, description) {
   for (let attempt = 0; attempt < 200; attempt++) { if (condition()) return; await sleep(25); }
   assert.fail(`Timed out: ${description}`);
 }
-async function scheduled() {
-  const response = await worker.dispatchFetch("https://fixture.invalid/cdn-cgi/local/scheduled?cron=*+*+*+*+*");
+async function scheduled(time) {
+  const response = await worker.dispatchFetch(`https://fixture.invalid/cdn-cgi/local/scheduled?cron=*+*+*+*+*${time === undefined ? "" : `&time=${time}`}`);
   assert.equal(response.status, 200, await response.text());
 }
 async function mention(id, golem, commentId) {
@@ -208,6 +214,110 @@ async function callback(action, sent, runId, fields = {}, status = 200, signingK
   assert.equal(response.status, status, text);
   return status === 200 ? JSON.parse(text) : text;
 }
+// D1 and the Worker share only local synthetic state. Install reviewed SQL exactly as a batch.
+async function sessionDatabase() {
+  const db = await worker.getD1Database("SESSION_CACHE", "coordinator-artifact");
+  const source = await readFile(new URL("../router/migrations/0001_session_cache.sql", import.meta.url), "utf8");
+  const statements = source.split(/;\r?\n(?=CREATE|--|\r?\n|$)/).map(s => s.trim()).filter(Boolean);
+  await db.batch(statements.map(sql => db.prepare(sql)));
+  return db;
+}
+
+async function chunk(sent, fields = {}, status = 204, signingKey = key) {
+  const body = JSON.stringify({action:"session_chunk", request_id:sent.delivery_id, generation:sent.queue_generation,
+    run_id:1001, attempt:1, timestamp_ms:Date.now(), containers_destroyed:true, harness:"claude",
+    sequence:0, state:"open", events:["started"], ...fields});
+  const signature = createHmac("sha256", signingKey.trim()).update(body).digest("hex");
+  const response = await worker.dispatchFetch("https://fixture.invalid/internal/session", {
+    method:"POST", body, headers:{"Content-Type":"application/json","X-Golem-Signature-256":`sha256=${signature}`},
+  });
+  assert.equal(response.status, status, await response.text());
+  assert.equal(response.headers.get("Cache-Control"), "private, no-store");
+}
+
+function ownerCookie(id = 43, duration = 1800) {
+  const sessionKey = createHmac("sha256", clientSecret).update("isp-golem-xiv session key v1").digest();
+  const mac = (...parts) => createHmac("sha256", sessionKey).update(parts.join("\n")).digest("hex");
+  const expires = Math.trunc(Date.now()/1000) + duration;
+  const session = `owner.${expires}.${mac("session","owner",expires)}`;
+  return `golem_session=${session}; golem_identity=${id}.${mac("identity",session,id)}`;
+}
+
+async function readSession(status, headers = {Cookie:ownerCookie()}, query = "run_id=1001&attempt=1") {
+  const response = await worker.dispatchFetch(`https://fixture.invalid/v1/admin/queue/session?${query}`, {headers});
+  const body = await response.text();
+  assert.equal(response.status, status, body);
+  assert.equal(response.headers.get("Cache-Control"), "private, no-store");
+  if (status === 200) return JSON.parse(body);
+  assert.ok(!body.includes("tool:read") && !body.includes("Fixture needs maintainer approval"), "denied reads cannot return session data");
+}
+
+async function verifySession(first, db) {
+  const before = index.content, beforeCalls = calls;
+  await chunk(first, {}, 401, "wrong-key");
+  await chunk(first, {timestamp_ms:Date.now()-120000}, 401);
+  for (const fields of [{attempt:2},{run_id:1002},{generation:randomUUID()},{request_id:randomUUID()}]) {
+    await chunk(first, fields, 409);
+  }
+  await chunk(first, {containers_destroyed:false}, 400);
+  await chunk(first, {sequence:1, events:["tool:read"]}, 409);
+  await chunk(first);
+  await chunk(first, {}, 409);
+  await chunk(first, {sequence:1, events:["raw prompt sentinel"]}, 409);
+  await chunk(first, {sequence:2, events:["tool:read"]}, 409);
+  await chunk(first, {sequence:1, events:["tool:read","assistant"]});
+  assert.equal(calls, beforeCalls, "recording needs no GitHub I/O");
+  assert.equal(index.content, before, "recording never changes queue ownership");
+  assert.deepEqual((await readSession(200)).events, ["started","tool:read","assistant"]);
+  assert.equal((await readSession(200)).state, "open", "a missing final chunk is visible");
+  const reply = {kind:"blocked",text:"Fixture needs maintainer approval.",truncated:false};
+  for (const bad of [null, {...reply,text:"é".repeat(513)}, {...reply,text:"unsafe\u202edirection"}, {...reply,toolArgs:"not allowed"}]) {
+    await chunk(first, {sequence:2,state:"partial",events:["agent_killed"],reply:bad}, 409);
+  }
+  await chunk(first, {sequence:2,events:["assistant"],reply}, 409);
+  await chunk(first, {sequence:2, state:"partial", events:["agent_killed"], reply});
+  await chunk(first, {sequence:3, events:["assistant"]}, 409);
+  const session = await readSession(200);
+  assert.equal(session.harness, "claude");
+  assert.equal(session.state, "partial");
+  assert.deepEqual(session.events, ["started","tool:read","assistant","agent_killed"]);
+  assert.deepEqual(session.reply, reply);
+  assert.ok(session.expires_at-Date.now() > 6.99*86400000 && session.expires_at-Date.now() <= 7*86400000);
+  const stored = await db.prepare("SELECT payload FROM session_chunks WHERE run_id=1001 AND attempt=1 AND sequence=1").first("payload");
+  assert.deepEqual(JSON.parse(gunzipSync(Buffer.from(stored))), ["tool:read","assistant"]);
+
+  await readSession(403, {});
+  await readSession(403, {Cookie:ownerCookie().split(";")[0]});
+  await readSession(403, {Cookie:ownerCookie(43,-1)});
+  await readSession(403, {Cookie:ownerCookie(), Authorization:"Bearer fixture"});
+  ownerRole = "member";
+  await readSession(403);
+  ownerRole = "admin"; ownerId = 99;
+  await readSession(403);
+  ownerId = 43; ownerStatus = 503;
+  await readSession(403);
+  ownerStatus = 200;
+  await readSession(400, {Cookie:ownerCookie()}, "run_id=1001&attempt=2");
+  assert.equal(await readSession(200, {Cookie:ownerCookie()}, "run_id=1002&attempt=1"), null);
+
+  await db.prepare("UPDATE session_chunks SET payload=? WHERE run_id=1001 AND sequence=1").bind(
+    Uint8Array.from(gzipSync("x".repeat(40960))).buffer
+  ).run();
+  await readSession(502);
+  await db.prepare("UPDATE session_chunks SET payload=? WHERE run_id=1001 AND sequence=1").bind(Uint8Array.from(stored).buffer).run();
+}
+
+async function verifyRetention(db) {
+  // A stale row is hidden before any physical cleanup, including corrupted blobs.
+  await db.prepare("UPDATE session_attempts SET expires_at=? WHERE run_id=1001").bind(Date.now()-1).run();
+  assert.equal(await readSession(200), null);
+  const now = Date.now();
+  await db.prepare(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1024)
+    INSERT INTO session_attempts SELECT i+2000,1,'fixture-request','fixture-generation','pi',?,? FROM n`).bind(now,now+60000).run();
+  assert.equal(await db.prepare("SELECT count(*) AS total FROM session_attempts").first("total"), 1024);
+  assert.equal(await db.prepare("SELECT count(*) AS total FROM session_chunks WHERE run_id=1001").first("total"), 0, "oldest attempt evicted with every chunk");
+}
+
 // Model the native publisher before its successful completion callback, not an inferred outcome.
 function finishRun(sent, runId) {
   Object.assign(runs.get(runId), {status:"completed",conclusion:"success",created_at:startedAt,run_started_at:startedAt,updated_at:completedAt});
@@ -261,6 +371,7 @@ try {
   assert.ok(writes.some(records => records.some(r => r.id === firstId && r.state === "reserved")));
   runs.set(1001, { id: 1001, run_attempt: 1, status: "in_progress", event: "workflow_dispatch", head_branch: "trunk", path: ".github/workflows/runner.yml", display_title: `${repository} hello` });
   const beforeDenied = index.content;
+  await chunk(first, {}, 409); // A dispatched but unbound attempt cannot write.
   await callback("bind", first, 1001, {}, 401, "wrong-key");
   await callback("bind", first, 1001, { timestamp_ms: Date.now() - 120000 }, 401);
   await callback("bind", first, 1001, { generation: randomUUID() }, 409);
@@ -289,6 +400,8 @@ try {
   assert.ok(journalReads >= readsBefore + 2, "exact committed bytes read back before grant");
   assert.ok(journalReads > readsBefore, "restored class reads authoritative GitHub journal");
   assert.equal(dispatches.length, 1);
+  const sessionDb = await sessionDatabase();
+  await verifySession(first, sessionDb);
   const boundJournal = index.content;
   for (const fields of [{}, { containers_destroyed: true }, { publication_complete: true }, { containers_destroyed: false, publication_complete: true }, { containers_destroyed: true, publication_complete: false }]) {
     await callback("complete", first, 1001, fields, 401);
@@ -306,6 +419,11 @@ try {
   finishRun(first,1001);
   assert.deepEqual(await callback("complete", first, 1001, attestations), { state: "terminal" });
   assert.equal(row(firstId).state, "terminal");
+  await chunk(first, {}, 409);
+  assert.equal((await readSession(200)).state, "partial", "retirement does not remove private capture");
+  assert.ok(!JSON.stringify([...tags.values()]).includes("Fixture needs maintainer approval"), "session prose never enters audit or tags");
+  await verifyRetention(sessionDb);
+  console.log("Session cache: exact signed bind, ordered gzip chunks, fail-closed owner reads, bounded decompression, expiry and oldest-first eviction passed.");
   assert.equal(dispatches.length, 2);
   assert.equal(dispatches[1].delivery_id, secondId);
   assert.equal(row(secondId).state, "dispatching");
@@ -427,6 +545,19 @@ try {
     assert.equal(audit.model,"fixture-observed-model");
     assert.equal(audit.duration_s,42);
   }
+  // Exercise the real scheduled handler independently of wall-clock test timing.
+  const cleanupDb = await sessionDatabase();
+  const now = Date.now();
+  await cleanupDb.prepare(`INSERT INTO session_attempts VALUES
+    (9001,1,'fixture-request','fixture-generation','pi',?,?),
+    (9002,1,'fixture-request','fixture-generation','pi',?,?)`).bind(now-120000,now-1,now,now+86400000).run();
+  const count = () => cleanupDb.prepare("SELECT count(*) AS total FROM session_attempts").first("total");
+  await scheduled(60000);
+  assert.equal(await count(),2,"non-hourly cron preserves rows");
+  await scheduled(3600000);
+  assert.equal(await count(),1,"hourly cron deletes expired rows");
+  assert.equal(await cleanupDb.prepare("SELECT run_id FROM session_attempts").first("run_id"),9002);
+  console.log("Session cache: hourly cleanup deletes expired rows and preserves fresh rows.");
   console.log("Worker artifact: cold mention, orphan restart, legacy dedup, retirement boundaries, event-index restart fairness, signed callbacks and shared-seat release passed (mock GitHub; no live proof)");
 } finally {
   await worker.dispose();

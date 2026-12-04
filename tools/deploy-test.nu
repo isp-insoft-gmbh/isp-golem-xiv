@@ -10,6 +10,7 @@ def main [] {
   assert equal ($metadata.bindings | where type == secret_text | get name) [APP_PRIVATE_KEY WEBHOOK_SECRET APP_CLIENT_SECRET]
   assert equal ($metadata.bindings | where name == APP_CLIENT_SECRET | get 0.text) "dummy-client-secret"
   assert equal ($metadata.bindings | where name == COORDINATOR | get 0) {name: COORDINATOR, type: durable_object_namespace, class_name: Coordinator}
+  assert equal ($metadata.bindings | where name == SESSION_CACHE | get 0) {name: SESSION_CACHE, type: d1, database_id: "84eefdd7-fcf5-4945-afe7-c5403d5d958e"}
   assert equal $metadata.migrations {new_tag: "coordinator-sqlite-v1", steps: [{new_sqlite_classes: [Coordinator]}]}
   # Custom failure logs persist; invocation logs, which would record request URLs, stay off.
   assert equal $metadata.observability {enabled: true, logs: {enabled: true, invocation_logs: false, persist: true}, redact_query_string: true}

@@ -36,6 +36,39 @@ Two `ci` runs of commit `2ff1fa3` on different Blacksmith machines (run 45377744
 
 New dated proofs go here, newest first.
 
+### 2026-12-03: Approved reply excerpts, local verification
+
+- Runner fixtures keep typed report and blocked explanation text only after eligible target feedback and successful reply and check writes.
+  Bot and unattended feedback, failed replies or check retries, known credentials added after parsing, and unsafe controls produce no excerpt.
+  The UTF-8 test checks the 1,024-byte bound and guards text beyond the retained prefix.
+  The locked runner binary suite reported 97 passed, 0 failed, 3 existing ignored; the suite and all-target runner Clippy with `-D warnings` both exited zero.
+  The final clean Linux workspace coverage gate under Rust 1.99.1 exited zero: router 98.6%, runner 89.7%, xtask 46.6%.
+- `mise run test-worker` exited zero; its edited Worker artifact suite round-trips the published excerpt through local D1 and denies nonterminal, oversized and control-bearing excerpts.
+  Unauthorized reads return no session data, and the synthetic excerpt is absent from ops tags.
+- The Chromium viewer displays literal HTML-shaped characters as text, with an explicit truncation notice.
+  Inspected 390 px dark and 1120 px light renders.
+- No DDL change, live service change, or provider-seat verification for this extension.
+
+### 2026-12-03: Private session cache, local verification
+
+- Linux Rust session cases `harness_projection_keeps_activity_and_omits_all_dynamic_fields`, `recorder_keeps_whole_lines_and_reserves_final_chunk_at_capacity`, and `killed_session_requires_removal_acknowledgment_before_any_upload` passed.
+  The fake Docker runner still returns `KILLED` after exit 137, and a loopback receiver sees a signed start chunk followed by ordered, allowlisted events and a partial terminal chunk.
+  Unconfirmed agent or verifier removal produces zero requests.
+- The pinned Miniflare `5.20261103.0-beta` fixture handle inserted a synthetic D1 sentinel, and the bound Worker read it through its environment.
+  The delivered Worker artifact suite with real local D1 and a GitHub double checks signed exact bind, denial before bind and after terminal transition, ordered gzip writes, corrupt oversized decoded chunks, fresh owner reads, expiry and oldest-first eviction.
+  The edited fixture exited zero with both rows after the non-hourly tick and only fresh run `9002` after the hourly tick.
+- Browser fixture in Chromium: inspected the session panel at 390 px dark and 1120 px light, including ordered labels and wrapped status without horizontal overflow.
+  The test also checks on-demand loading, partial and truncated indicators, missing data and member denial.
+- Deployment metadata and local HTTP suites check the actual binding JSON, database identity and schema preflight, without credentials or Cloudflare calls.
+- WSL `cargo test --locked --workspace` and strict host Clippy exited zero, as did pinned Windows wasm Clippy and `mise run test-worker`.
+  Pinned Linux coverage rebuilt the final runner and met router 98.4% and runner 88.9%; the workspace gate failed on xtask at 247/539 lines (45.8%), below its 46.6% ratchet.
+  Clean Linux filesystem snapshots of HEAD and the feature ran the same workspace gate with pinned Rust 1.99.1 and separate fresh targets; both exited zero and reported 253/542 lines (46.6%) for the same sole file, `x/src/main.rs`.
+  The feature snapshot measured router 98.6% and runner 89.7%; the original Windows-mounted WSL measurement still differs.
+  The threshold, xtask source and tests were not changed.
+- No deployment, release, real provider seat or acceptance run.
+  Legacy read-only Claude v1 lacks a coordinator bind and is not recorded.
+  Writable harness shapes were exercised with synthetic events, not live provider transcripts.
+
 ### 2026-12-03: v28 rollout
 
 [Public Pages deployment](https://github.com/isp-insoft-gmbh/isp-golem-xiv/actions/runs/47108430088) served the authoring index as plain text with HTTP 200 and content matching the committed source.

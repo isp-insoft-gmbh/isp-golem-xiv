@@ -33,3 +33,101 @@ export async function appJwt(pem) {
   const signature = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', key, encoder.encode(message));
   return `${message}.${b64url(new Uint8Array(signature))}`;
 }
+
+// Fixed activity labels plus an optional excerpt of an already-published typed reply.
+const sessionEvents = new Set([
+  'started', 'assistant', 'turn_started', 'turn_finished', 'harness_error', 'turn_limit',
+  'budget_limit', 'result_reported', 'reported_blocked', 'harness_settled',
+  'agent_exited', 'agent_timeout', 'agent_memory_limit', 'agent_killed', 'agent_failed',
+  'input_omitted', 'tool_finished', 'tool_failed',
+]);
+const sessionTools = new Set(['read', 'search', 'shell', 'edit', 'write', 'task', 'report', 'mcp', 'other']);
+const validEvents = events => Array.isArray(events) && events.length > 0 && events.length <= 32
+  && events.every(event => typeof event === 'string' && (sessionEvents.has(event)
+    || (event.startsWith('tool:') && sessionTools.has(event.slice(5)))));
+const sessionStates = new Set(['open', 'finished', 'partial', 'truncated']);
+const chunkBytesMax = 16384;
+const decodedBytesMax = 4096;
+const replyBytesMax = 1024;
+const safeReply = reply => reply !== null && typeof reply === 'object' && Object.keys(reply).length === 3
+  && ['report', 'blocked'].includes(reply.kind) && typeof reply.truncated === 'boolean'
+  && typeof reply.text === 'string' && reply.text.trim().length > 0 && encoder.encode(reply.text).length <= replyBytesMax
+  && !/[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(reply.text);
+const retentionMs = 7 * 86400000;
+
+async function sessionTransform(input, transform, limit) {
+  const reader = new Blob([input]).stream().pipeThrough(transform).getReader();
+  const result = new Uint8Array(limit);
+  let length = 0;
+  try {
+    // Bound fragments as well as output bytes, including malformed stored data.
+    for (let count = 0; count <= limit; count++) {
+      const {value, done} = await reader.read();
+      if (done) return result.slice(0, length);
+      if (length + value.length > limit) break;
+      result.set(value, length);
+      length += value.length;
+    }
+    throw new Error('session chunk limit');
+  } finally { await reader.cancel(); }
+}
+
+export async function writeSession(env, body) {
+  const {run_id, attempt, request_id, generation, harness, sequence, state, events, reply} = JSON.parse(body);
+  if (!['claude', 'codex', 'pi'].includes(harness) || !Number.isInteger(sequence) || sequence < 0 || sequence > 15
+    || !sessionStates.has(state) || !validEvents(events) || (sequence === 0 && (state !== 'open' || events.length !== 1 || events[0] !== 'started'))
+    || (sequence !== 0 && events.includes('started')) || (sequence === 15 && state === 'open')
+    || (reply !== undefined && (state === 'open' || !safeReply(reply)))) return false;
+  const db = env.SESSION_CACHE;
+  const now = Date.now();
+  const raw = encoder.encode(JSON.stringify(reply === undefined ? events : {events, reply}));
+  if (raw.length > decodedBytesMax) return false;
+  const gzip = await sessionTransform(raw, new CompressionStream('gzip'), chunkBytesMax);
+  const statements = [];
+  if (sequence === 0) {
+    statements.push(db.prepare(`INSERT INTO session_attempts VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (run_id, attempt) DO NOTHING`).bind(run_id, attempt, request_id, generation, harness, now, now + retentionMs));
+  }
+  statements.push(db.prepare(`INSERT INTO session_chunks (run_id, attempt, sequence, state, payload)
+    SELECT run_id, attempt, ?, ?, ? FROM session_attempts AS a
+    WHERE run_id = ? AND attempt = ? AND request_id = ? AND generation = ? AND harness = ? AND expires_at > ?
+      AND (? = 0 OR EXISTS (SELECT 1 FROM session_chunks
+        WHERE run_id = a.run_id AND attempt = a.attempt AND sequence = ? AND state = 'open'))
+    ON CONFLICT (run_id, attempt, sequence) DO NOTHING`)
+    .bind(sequence, state, gzip.buffer, run_id, attempt, request_id, generation, harness, now, sequence, sequence - 1));
+  const results = await db.batch(statements);
+  return results.at(-1)?.meta.changes === 1;
+}
+
+export async function readSession(env, runId) {
+  const {results} = await env.SESSION_CACHE.prepare(`SELECT a.harness, a.expires_at, c.sequence, c.state, c.payload
+    FROM session_attempts AS a JOIN session_chunks AS c USING (run_id, attempt)
+    WHERE a.run_id = ? AND a.attempt = 1 AND a.expires_at > ?
+    ORDER BY c.sequence LIMIT 16`).bind(Number(runId), Date.now()).all();
+  if (!results.length) return 'null';
+  const events = [];
+  let state = 'open';
+  let reply;
+  for (const [sequence, row] of results.entries()) {
+    if (row.sequence !== sequence || state !== 'open' || !sessionStates.has(row.state)
+      || !Array.isArray(row.payload) || !row.payload.length || row.payload.length > chunkBytesMax) throw new Error('invalid cached chunk');
+    const raw = await sessionTransform(Uint8Array.from(row.payload), new DecompressionStream('gzip'), decodedBytesMax);
+    const decoded = JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(raw));
+    const batch = Array.isArray(decoded) ? decoded : decoded?.events;
+    if (!validEvents(batch)) throw new Error('invalid cached events');
+    if (!Array.isArray(decoded)) {
+      if (row.state === 'open' || !safeReply(decoded.reply)) throw new Error('invalid cached reply');
+      reply = decoded.reply;
+    }
+    events.push(...batch);
+    state = row.state;
+  }
+  const {harness, expires_at} = results[0];
+  return JSON.stringify(expires_at > Date.now() ? {harness, expires_at, state, events, reply} : null);
+}
+
+export async function expireSessions(env) {
+  await env.SESSION_CACHE.prepare(`DELETE FROM session_attempts WHERE (run_id, attempt) IN (
+    SELECT run_id, attempt FROM session_attempts WHERE expires_at <= ? ORDER BY expires_at, run_id, attempt LIMIT 128
+  )`).bind(Date.now()).run();
+}

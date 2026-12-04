@@ -85,7 +85,11 @@ fn docker() -> Command {
     command
 }
 
-async fn collect_bounded<R: AsyncRead + Unpin>(mut reader: R, bytes: &mut Vec<u8>) -> Result<()> {
+async fn collect_bounded<R: AsyncRead + Unpin>(
+    mut reader: R,
+    bytes: &mut Vec<u8>,
+    mut recorder: Option<crate::session::Observer<'_, '_>>,
+) -> Result<()> {
     let mut chunk = [0; 4096];
     loop {
         let count = reader
@@ -100,6 +104,9 @@ async fn collect_bounded<R: AsyncRead + Unpin>(mut reader: R, bytes: &mut Vec<u8
             .get(..count.min(remaining))
             .ok_or("invalid output length")?;
         bytes.extend_from_slice(retained);
+        if let Some((recorder, guard)) = &mut recorder {
+            recorder.observe(bytes, guard);
+        }
         if count > remaining {
             return Err("process output exceeds limit");
         }
@@ -110,6 +117,7 @@ async fn capture(
     mut command: Command,
     input: Option<&[u8]>,
     timeout: Duration,
+    recorder: Option<crate::session::Observer<'_, '_>>,
 ) -> Result<(Execution, Option<ExitStatus>)> {
     if input.is_some() {
         command.stdin(Stdio::piped());
@@ -144,8 +152,8 @@ async fn capture(
             Ok::<(), &'static str>(())
         };
         let ((), (), (), status) = tokio::try_join!(
-            collect_bounded(stdout, &mut execution.stdout),
-            collect_bounded(stderr, &mut execution.stderr),
+            collect_bounded(stdout, &mut execution.stdout, recorder),
+            collect_bounded(stderr, &mut execution.stderr, None),
             send,
             async { child.wait().await.map_err(|_| "cannot wait for Docker") }
         )?;
@@ -164,7 +172,7 @@ async fn execute(
     input: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
-    let (execution, status) = capture(command, input, timeout).await?;
+    let (execution, status) = capture(command, input, timeout, None).await?;
     if execution.timed_out {
         return Err("container wall-clock budget exhausted");
     }
@@ -504,10 +512,11 @@ fn exit_label(status: Option<ExitStatus>) -> String {
 
 /// What a container leaves in the private run log: its stage, exit, duration and output
 /// sizes always; its output only with `output_log`, never for agents.
-struct Report<'a> {
+struct Report<'a, 'guard> {
     stage: &'static str,
     execution_failure: &'static str,
     output_log: Option<&'a OutputGuard>,
+    recorder: Option<crate::session::Observer<'a, 'guard>>,
 }
 
 /// Outer errors prohibit ALL publication: destruction was not confirmed.
@@ -517,7 +526,7 @@ async fn lifecycle(
     name: &str,
     input: Option<&[u8]>,
     seconds: u64,
-    report: Report<'_>,
+    mut report: Report<'_, '_>,
 ) -> Result<Result<Execution>> {
     // Include create/start/attach in one host wall-clock budget; the image has
     // its own watchdog, independent of Docker client/host cancellation.
@@ -529,7 +538,16 @@ async fn lifecycle(
         let mut start = docker();
         start.args(["start", "--attach", "--interactive", name]);
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let (mut execution, status) = capture(start, input, remaining).await?;
+        let (mut execution, status) = capture(
+            start,
+            input,
+            remaining,
+            report
+                .recorder
+                .as_mut()
+                .map(|(recorder, guard)| (&mut **recorder, *guard)),
+        )
+        .await?;
         let memory_limit = status.is_some_and(|status| !status.success())
             && (memory_kills_reported(&execution.stderr) || memory_limited(name).await);
         println!(
@@ -578,6 +596,17 @@ async fn lifecycle(
     if std::str::from_utf8(&acknowledgment).map(str::trim) != Ok(name) {
         return Err("container destruction acknowledgment mismatch; publication prohibited");
     }
+    // Keep only the reason here. The supervisor still owes destruction proof for any verifier.
+    if let Some((recorder, _)) = report.recorder {
+        let reason = match &result {
+            Ok(execution) if execution.timed_out => "agent_timeout",
+            Ok(_) => "agent_exited",
+            Err(error) if *error == MEMORY_LIMIT => "agent_memory_limit",
+            Err(error) if *error == KILLED => "agent_killed",
+            Err(_) => "agent_failed",
+        };
+        recorder.confirmed_exit(reason);
+    }
     Ok(result)
 }
 
@@ -606,6 +635,7 @@ async fn agent(
     settings: &Agent<'_>,
     prompt: &str,
     timeout_seconds: u64,
+    recorder: Option<crate::session::Observer<'_, '_>>,
 ) -> Result<Result<Execution>> {
     let writable = settings.writable;
     // Pi and Codex run writable golems only; the read-only v1 protocol stays on claude.
@@ -643,6 +673,7 @@ async fn agent(
             stage: "agent",
             execution_failure: "harness container execution failed",
             output_log: None,
+            recorder,
         },
     )
     .await
@@ -831,15 +862,17 @@ pub async fn run(
         model,
         writable: false,
     };
-    Ok(agent(workspace, name, &settings, prompt, timeout_seconds)
-        .await?
-        .and_then(|execution| {
-            if execution.timed_out {
-                Err("agent wall-clock budget exhausted")
-            } else {
-                Ok((execution.stdout, execution.stderr))
-            }
-        }))
+    Ok(
+        agent(workspace, name, &settings, prompt, timeout_seconds, None)
+            .await?
+            .and_then(|execution| {
+                if execution.timed_out {
+                    Err("agent wall-clock budget exhausted")
+                } else {
+                    Ok((execution.stdout, execution.stderr))
+                }
+            }),
+    )
 }
 
 /// # Errors
@@ -850,18 +883,27 @@ pub async fn run_writable(
     workspace: &Path,
     name: &str,
     credential: Credential<'_>,
-    harness: &str,
-    model: Option<&str>,
+    harness_model: (&str, Option<&str>),
     prompt: &str,
     timeout_seconds: u64,
+    recorder: Option<crate::session::Observer<'_, '_>>,
 ) -> Result<Result<Execution>> {
+    let (harness, model) = harness_model;
     let settings = Agent {
         credential,
         harness,
         model,
         writable: true,
     };
-    agent(workspace, name, &settings, prompt, timeout_seconds).await
+    agent(
+        workspace,
+        name,
+        &settings,
+        prompt,
+        timeout_seconds,
+        recorder,
+    )
+    .await
 }
 
 /// The sibling `<workspace>.golem-tools` must live in the supervisor's private
@@ -912,6 +954,7 @@ pub async fn prepare_target(
             stage: "target preparation",
             execution_failure: "target preparation container execution failed",
             output_log: Some(guard),
+            recorder: None,
         },
     )
     .await?
@@ -954,6 +997,7 @@ pub async fn verify(
             stage: "verification",
             execution_failure: "verification container execution failed",
             output_log: Some(guard),
+            recorder: None,
         },
     )
     .await?
@@ -1281,7 +1325,15 @@ mod tests {
                 model: None,
                 writable,
             };
-            let result = agent(Path::new("/unused"), "golem-test", &settings, "prompt", 60).await;
+            let result = agent(
+                Path::new("/unused"),
+                "golem-test",
+                &settings,
+                "prompt",
+                60,
+                None,
+            )
+            .await;
             assert!(
                 matches!(result, Ok(Err("unsupported harness"))),
                 "{harness}"
@@ -1479,7 +1531,7 @@ mod tests {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let (execution, status) = capture(command, None, Duration::from_millis(500))
+        let (execution, status) = capture(command, None, Duration::from_millis(500), None)
             .await
             .unwrap();
         assert!(execution.timed_out);
@@ -1492,7 +1544,7 @@ mod tests {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let (execution, status) = capture(command, None, Duration::from_secs(2))
+        let (execution, status) = capture(command, None, Duration::from_secs(2), None)
             .await
             .unwrap();
         assert!(!execution.timed_out);
@@ -1573,6 +1625,20 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn killed_session_requires_removal_acknowledgment_before_any_upload() {
+        let start = r#"printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"path":"private-tool-argument"}},{"type":"thinking","thinking":"private-reasoning"},{"type":"text","text":"private-text"}]}}'; exit 137"#;
+        check_lifecycle_scenario("session-killed", "echo id", start, "echo \"$3\"");
+        check_lifecycle_scenario("session-unconfirmed", "echo id", start, "exit 1");
+        check_lifecycle_scenario(
+            "session-verify-unconfirmed",
+            "echo id",
+            start,
+            "[ \"$3\" = golem-test ] && echo \"$3\"",
+        );
+    }
+
+    #[cfg(unix)]
     fn check_lifecycle_scenario(scenario: &str, create: &str, start: &str, remove: &str) {
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
@@ -1586,7 +1652,12 @@ mod tests {
         };
         std::fs::write(&executable, format!("#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\ncase \"$1\" in\ncreate) {create};;\nstart) {start};;\ninspect) {inspect};;\nrm) {remove};;\n*) exit 98;;\nesac\n", log.display())).unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
-        for phase in ["lifecycle", "prepare", "v1", "writable", "verify"] {
+        let phases: &[&str] = if scenario.starts_with("session-") {
+            &["session"]
+        } else {
+            &["lifecycle", "prepare", "v1", "writable", "verify"]
+        };
+        for &phase in phases {
             // Only the direct lifecycle probe uses a one-second host deadline.
             if phase != "lifecycle" && matches!(scenario, "timeout" | "create-timeout") {
                 continue;
@@ -1629,12 +1700,16 @@ mod tests {
                 | "start-remove-failure"
                 | "start-remove-mismatch"
                 | "killed"
+                | "session-killed"
+                | "session-unconfirmed"
                 | "memory-limit"
                 | "timeout-after-memory-limit"
                 | "stale-kernel-count"
         );
         if scenario.starts_with("create-") {
             "create\nrm\n"
+        } else if scenario == "session-verify-unconfirmed" {
+            "create\nstart\ninspect\nrm\ncreate\nstart\ninspect\nrm\n"
         } else if failed {
             "create\nstart\ninspect\nrm\n"
         } else {
@@ -1648,6 +1723,10 @@ mod tests {
     async fn lifecycle_probe() {
         let scenario = std::env::var("GOLEM_TEST_SCENARIO").unwrap();
         let phase = std::env::var("GOLEM_TEST_PHASE").unwrap();
+        if phase == "session" {
+            session_lifecycle_probe(&scenario).await;
+            return;
+        }
         if phase != "lifecycle" {
             production_lifecycle_probe(&phase, &scenario).await;
             return;
@@ -1663,6 +1742,7 @@ mod tests {
                 stage: "agent",
                 execution_failure: "harness container execution failed",
                 output_log: None,
+                recorder: None,
             },
         )
         .await;
@@ -1710,6 +1790,126 @@ mod tests {
     }
 
     #[cfg(unix)]
+    async fn session_lifecycle_probe(scenario: &str) {
+        use std::net::TcpListener;
+
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(toolchain_path(&workspace).unwrap()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/internal/session", listener.local_addr().unwrap());
+        let guard = OutputGuard::default();
+        let mut recorder = crate::session::Recorder::fixture(&url);
+        let confirmed = scenario == "session-killed";
+        let server = confirmed.then(|| {
+            let listener = listener.try_clone().unwrap();
+            std::thread::spawn(move || receive_session_chunks(&listener))
+        });
+        let result = run_writable(
+            &workspace,
+            "golem-test",
+            Credential::Token("fixture-seat"),
+            ("claude", None),
+            "",
+            60,
+            Some((&mut recorder, &guard)),
+        )
+        .await;
+        let whole_run = if scenario == "session-verify-unconfirmed" {
+            assert!(matches!(result, Ok(Err(KILLED))));
+            verify(&workspace, "golem-test-verify", Some(""), &guard)
+                .await
+                .and(Err("verifier fixture unexpectedly returned"))
+        } else {
+            result
+        };
+        let result = recorder.publish_after(whole_run, None).await;
+        if let Some(server) = server {
+            assert!(matches!(result, Ok(Err(KILLED))));
+            let chunks = server.join().unwrap();
+            assert_eq!(chunks[0]["sequence"], 0);
+            assert_eq!(chunks[0]["events"], serde_json::json!(["started"]));
+            assert_eq!(chunks[1]["sequence"], 1);
+            assert_eq!(chunks[1]["state"], "partial");
+            assert_eq!(
+                chunks[1]["events"],
+                serde_json::json!(["tool:read", "assistant", "agent_killed"])
+            );
+        } else {
+            assert!(matches!(
+                result,
+                Err("container destruction unconfirmed; publication prohibited")
+            ));
+        }
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[cfg(unix)]
+    fn receive_session_chunks(listener: &std::net::TcpListener) -> Vec<serde_json::Value> {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        let mut chunks = Vec::new();
+        for _ in 0..2 {
+            let mut stream = loop {
+                if let Ok((stream, _)) = listener.accept() {
+                    break stream;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "Expected signed upload"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut head = String::new();
+            for _ in 0..32 {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                head.push_str(&line);
+            }
+            assert!(head.starts_with("POST /internal/session HTTP/1.1"));
+            let lower = head.to_ascii_lowercase();
+            let header = |prefix| {
+                lower
+                    .lines()
+                    .find_map(|line| line.strip_prefix(prefix))
+                    .unwrap()
+                    .trim()
+            };
+            let size = header("content-length:").parse::<usize>().unwrap();
+            assert!(size <= 4096);
+            let mut bytes = vec![0; size];
+            reader.read_exact(&mut bytes).unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                header("x-golem-signature-256:"),
+                crate::github::queue_signature("synthetic-signing-key", &bytes).unwrap()
+            );
+            assert!(!String::from_utf8_lossy(&bytes).contains("private-"));
+            assert_eq!(body["run_id"], 41);
+            assert_eq!(body["attempt"], 1);
+            assert_eq!(body["containers_destroyed"], true);
+            chunks.push(body);
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        }
+        chunks
+    }
+
+    #[cfg(unix)]
     async fn production_lifecycle_probe(phase: &str, scenario: &str) {
         let directory = tempfile::tempdir().unwrap();
         let workspace = directory.path().join("workspace");
@@ -1726,10 +1926,10 @@ mod tests {
                 &workspace,
                 "golem-test",
                 Credential::Token("secret-seat"),
-                "claude",
-                None,
+                ("claude", None),
                 "",
                 60,
+                None,
             )
             .await
             .map(|result| {
@@ -1807,10 +2007,10 @@ mod tests {
             Path::new("/unused"),
             "golem-test",
             Credential::Token("sentinel"),
-            "claude",
-            None,
+            ("claude", None),
             "prompt",
             0,
+            None,
         )
         .await;
         assert!(matches!(result, Ok(Err("invalid sandbox timeout"))));
@@ -1893,11 +2093,17 @@ mod tests {
     #[tokio::test]
     async fn process_output_limit_rejects_flood_without_retaining_unbounded_bytes() {
         let mut bytes = Vec::new();
-        collect_bounded(&b"normal"[..], &mut bytes).await.unwrap();
+        collect_bounded(&b"normal"[..], &mut bytes, None)
+            .await
+            .unwrap();
         assert_eq!(bytes, b"normal");
         bytes.clear();
         let flood = vec![b'x'; OUTPUT_BYTES_MAX + 1];
-        assert!(collect_bounded(flood.as_slice(), &mut bytes).await.is_err());
+        assert!(
+            collect_bounded(flood.as_slice(), &mut bytes, None)
+                .await
+                .is_err()
+        );
         assert_eq!(bytes.len(), OUTPUT_BYTES_MAX);
     }
 }

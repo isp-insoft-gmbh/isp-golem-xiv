@@ -1191,7 +1191,8 @@ async function seatRegistration() {
   assert.equal(firstPage.workflow_health.length,10);
   assert.equal(firstPage.runs[1].duration_s,null);
   assert.equal(firstPage.runs[1].model,null,'unknown is not a requested model');
-  assert.deepEqual(Object.keys(firstPage.runs[0]).sort(),['completed_at','duration_s','golem','log','model','outcome','repo','run_id','seat','trigger']);
+  assert.equal(firstPage.runs[0].attempt,1,'verified attempt identifies the exact session row');
+  assert.deepEqual(Object.keys(firstPage.runs[0]).sort(),['attempt','completed_at','duration_s','golem','log','model','outcome','repo','run_id','seat','trigger']);
   runReply = await adminRequest(`runs?page=2&as_of=${firstPage.as_of}`);
   const secondPage = await runReply.json();
   assert.equal(secondPage.runs.length,1);

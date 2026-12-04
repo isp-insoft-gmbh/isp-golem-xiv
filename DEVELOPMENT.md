@@ -218,7 +218,9 @@ The authoritative queue is a bounded JSON journal `queue.json` on the ops branch
 The Durable Object answers `enqueue`, `bind`, `complete`, `stop` and `tick`; the native runner reaches `bind` and `complete` through `POST /internal/queue`, signed with `X-Golem-Signature-256` (HMAC-SHA256 over the exact body, keyed with the trimmed App PEM) and a timestamp within 60 seconds.
 The runner binds before any agent access and sends `complete` only after agent and verifier containers are destroyed and publication is done; reconciliation then writes the run's `golem-admin/<id>` audit and retires the row with a `golem-terminal/<id>` receipt.
 
-Worker bindings are `APP_PRIVATE_KEY`, `WEBHOOK_SECRET`, `VERSION` and the Durable Object `COORDINATOR`.
+Worker bindings are `APP_PRIVATE_KEY`, `APP_CLIENT_SECRET`, `WEBHOOK_SECRET`, `VERSION`, the Durable Object `COORDINATOR` and the private D1 database `SESSION_CACHE`.
+Session capture uses a separate signed runner route, not a queue operation.
+The coordinator only checks the persisted bind projection for that route; event chunks never enter the queue journal or an audit.
 
 ## Admin dashboard
 

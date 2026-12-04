@@ -31,6 +31,12 @@ extern "C" {
     fn deadline_promise(deadline: &JsValue) -> worker::js_sys::Promise;
     #[wasm_bindgen(js_name = cancelDeadline)]
     fn cancel_deadline(deadline: &JsValue);
+    #[wasm_bindgen(js_name = writeSession)]
+    fn write_session(env: &Env, body: &str) -> worker::js_sys::Promise;
+    #[wasm_bindgen(js_name = readSession)]
+    fn read_session(env: &Env, run_id: &str) -> worker::js_sys::Promise;
+    #[wasm_bindgen(js_name = expireSessions)]
+    fn expire_sessions(env: &Env) -> worker::js_sys::Promise;
     #[wasm_bindgen(js_name = randomState)]
     fn random_state() -> String;
 }
@@ -674,6 +680,54 @@ async fn internal_queue(request: &mut Request, env: &Env) -> Result<Response> {
     let value: Value = serde_json::from_slice(&bytes).map_err(|_| failure("invalid queue body"))?;
     let action = string(&value, "action")?.to_owned();
     coordinator(env, &action, value).await
+}
+
+async fn internal_session(request: &mut Request, env: &Env) -> Result<Response> {
+    let signature = request
+        .headers()
+        .get("X-Golem-Signature-256")?
+        .unwrap_or_default();
+    if signature.len() != 71
+        || request.headers().get("Content-Type")?.as_deref() != Some("application/json")
+    {
+        return Response::error("Invalid session authorization", 401);
+    }
+    let Ok(bytes) = bounded(read_stream(request.stream()?, 4096), 3000).await else {
+        return Response::error("Session body too large", 413);
+    };
+    let pem = env.secret("APP_PRIVATE_KEY")?.to_string();
+    let now = runtime_timestamp(worker::js_sys::Date::now())?;
+    let Some(value) = crate::signed_runner_body(&pem, &signature, &bytes, now, 4096) else {
+        return Response::error("Invalid session authorization", 401);
+    };
+    if value.get("action").and_then(Value::as_str) != Some("session_chunk")
+        || value.get("containers_destroyed").and_then(Value::as_bool) != Some(true)
+    {
+        return Response::error("Invalid session action", 400);
+    }
+    // Forward identities only; session events never enter queue state or logs.
+    let verified = coordinator(
+        env,
+        "session_bound",
+        json!({
+            "request_id": value.get("request_id"), "generation": value.get("generation"),
+            "run_id": value.get("run_id"), "attempt": value.get("attempt"),
+        }),
+    )
+    .await?;
+    match verified.status_code() {
+        204 => (),
+        409 => return Response::error("Session binding not confirmed", 409),
+        _ => return Response::error("Session binding unavailable", 503),
+    }
+    let accepted = JsFuture::from(write_session(env, &value.to_string()))
+        .await
+        .map_err(|_| failure("session storage unavailable"))?;
+    if accepted.as_bool() == Some(true) {
+        Ok(Response::empty()?.with_status(204))
+    } else {
+        Response::error("Invalid or conflicting session chunk", 409)
+    }
 }
 
 // JS epoch milliseconds are integral and safely representable throughout the supported range.
@@ -2447,11 +2501,26 @@ async fn prepare_schedule(
 
 #[worker::event(scheduled)]
 async fn scheduled(event: worker::ScheduledEvent, env: Env, _ctx: worker::ScheduleContext) {
-    let result = async {
-        let now_ms = runtime_timestamp(event.schedule())?;
-        bounded(schedule_tick(&env, now_ms), 27_000).await
-    }
-    .await;
+    let Ok(now_ms) = runtime_timestamp(event.schedule()) else {
+        return;
+    };
+    let cleanup = async {
+        if (now_ms / 60_000).is_multiple_of(60)
+            && bounded(
+                async {
+                    JsFuture::from(expire_sessions(&env))
+                        .await
+                        .map_err(|_| failure("session cleanup unavailable"))
+                },
+                5000,
+            )
+            .await
+            .is_err()
+        {
+            worker::console_error!("session cleanup unavailable");
+        }
+    };
+    let (result, ()) = futures_util::join!(bounded(schedule_tick(&env, now_ms), 27_000), cleanup);
     if result.is_err() {
         worker::console_error!("scheduled batch failed; durable cursor/claims retained");
     }
@@ -2523,6 +2592,12 @@ async fn fetch(mut request: Request, env: Env, ctx: Context) -> Result<Response>
     }
     if let Some(response) = registration::route(&mut request, &env, &path).await {
         return response;
+    }
+    if request.method() == Method::Post && path == "/internal/session" {
+        let response = bounded(internal_session(&mut request, &env), 5000)
+            .await
+            .or_else(|_| Response::error("Session unavailable", 503))?;
+        return registration::secured(response, "text/plain; charset=utf-8");
     }
     if request.method() == Method::Post && path == "/internal/queue" {
         return match bounded(internal_queue(&mut request, &env), 25_000).await {

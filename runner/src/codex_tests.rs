@@ -552,6 +552,13 @@ fn codex_result_is_the_last_typed_agent_message_of_one_completed_turn() {
             disposition: Some(crate::AgentDisposition::Completed)
         }
     );
+    let mut hints = turn(&[answer("completed", "final")]);
+    hints.push(json!({"type":"golem_session_tool","category":"file_change","finished":true,"failed":false}));
+    assert_eq!(
+        parse(&hints, None).unwrap().text,
+        "final",
+        "session hints cannot change result settlement"
+    );
     let blocked = parse(&turn(&[answer("blocked", "cannot")]), Some("gpt-5.5")).unwrap();
     assert_eq!(blocked.disposition, Some(crate::AgentDisposition::Blocked));
     assert_eq!(blocked.model, "gpt-5.5");
