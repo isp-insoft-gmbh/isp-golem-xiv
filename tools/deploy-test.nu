@@ -23,11 +23,14 @@ def main [] {
   assert (not ("migrations" in $redeployment))
   assert equal ($redeployment.bindings | where name == CREDENTIAL_PROFILE_PUBLIC_KEY | get 0) {name: CREDENTIAL_PROFILE_PUBLIC_KEY, type: plain_text, text: $public}
   let ops_pin = "fedcba9876543210fedcba9876543210fedcba98"
-  let execution = deployment-metadata $version key secret client "credential-profiles-sqlite-v1" $public $ops_pin
+  let execution = deployment-metadata $version key secret client "credential-profiles-sqlite-v1" $public $ops_pin "mapped-fixture"
   assert equal ($execution.bindings | where name == CREDENTIAL_WORKFLOW_SHA | get 0) {name: CREDENTIAL_WORKFLOW_SHA, type: plain_text, text: $ops_pin}
+  assert equal ($execution.bindings | where name == CREDENTIAL_SEAT_LOGIN | get 0.text) "mapped-fixture"
   assert (not ("CREDENTIAL_WORKFLOW_SHA" in ($redeployment.bindings | get name)))
-  assert error { deployment-metadata $version key secret client "credential-profiles-sqlite-v1" "" $version }
-  assert error { deployment-metadata $version key secret client "credential-profiles-sqlite-v1" $public "bad-pin" }
+  assert error { deployment-metadata $version key secret client "credential-profiles-sqlite-v1" "" $ops_pin "mapped-fixture" }
+  assert error { deployment-metadata $version key secret client "credential-profiles-sqlite-v1" $public "bad-pin" "mapped-fixture" }
+  assert error { deployment-metadata $version key secret client "credential-profiles-sqlite-v1" $public $ops_pin }
+  assert error { deployment-metadata $version key secret client "credential-profiles-sqlite-v1" $public $ops_pin "invalid--seat" }
   let disabled = deployment-metadata $version key secret client "credential-profiles-sqlite-v1"
   assert (not ("migrations" in $disabled))
   assert equal ($disabled.bindings | where name == CREDENTIAL_PROFILES | length) 1

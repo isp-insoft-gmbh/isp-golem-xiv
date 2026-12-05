@@ -211,7 +211,7 @@ The browser seals each value for the profile public key before upload; the Worke
 Grants require a declaration naming that profile at the displayed default-branch commit.
 Replacing or deleting a value removes all its grants; recreating a profile does not restore them.
 The profile store is not the transcript cache and writes no Git refs, Actions inputs, or GitHub secrets.
-The [staged execution workflow](ops-staging/credential-runner.yml) is not part of the live `ops/` mirror.
+The [generic workflow template](ops-staging/credential-runner.yml) omits private seat identities and is not the deployed file.
 
 ### Enable management
 
@@ -245,16 +245,21 @@ An authorized sandbox can disclose any value it can read, including via its perm
 
 1. Deploy reviewed Worker code with the GitHub `production` variable `CREDENTIAL_WORKFLOW_SHA` unset; it will not issue credentials or admit credential runs.
    Keep the management binding and public key in place.
-2. Release and integrity-check the new runner, then replace both placeholders in [the staged workflow](ops-staging/credential-runner.yml) with the verified release tag and binary SHA-256.
+2. Release and integrity-check the runner before pinning its release tag and binary SHA-256 in the private workflow.
    Install the reviewed file as `.github/workflows/credential-runner.yml` in private ops, without changing ordinary `runner.yml`.
    Pin the binary in the workflow source, not a mutable variable, so the trusted workflow commit covers the binary digest.
-3. Protect the exact job's `credential-execution` environment for trusted `trunk` deployments only, with reviewers and no reuse by other workflows.
-   The environment's `GOLEM_CREDENTIAL_PRIVATE_KEY` is the standard padded Base64 of the matching raw 32-byte X25519 secret key retained during the management rollout.
+3. Restrict the `credential-execution` environment to deployments from the exact `trunk` branch; do not reuse it for other workflows.
+   This is an environment deployment branch policy, not branch protection; private ops `trunk` is currently unprotected.
+   No per-run required reviewers are configured: the repository-admin commit grant plus JIT checks authorize manual and unattended runs.
+   The real credential job checks the validated seat name against its static secret reference before any secret-bearing step; the separate identity probe references no secrets.
+   For the current single-seat lane, `CREDENTIAL_SEAT_LOGIN` must match that exact mapping; the Router refuses other manual administrators and scheduled owners before selecting a seat.
+   To onboard a different seat, review the private workflow's static mapping change, verify the resulting ops commit with a fresh no-seat identity probe, and update the production mapping and pin together.
+4. Verify the no-seat probe on the exact merged ops `trunk` SHA with an empty credential environment before provisioning anything.
+   The environment's eventual `GOLEM_CREDENTIAL_PRIVATE_KEY` is the standard padded Base64 of the matching raw 32-byte X25519 secret key retained during the management rollout.
    The Worker and ordinary workflow never get this key or the privileged job's identity token.
-   The staged dynamic seat selector still has a zizmor finding; resolve it or approve an explicit exception before installing the workflow.
-4. After confirming the exact ops workflow, set `CREDENTIAL_WORKFLOW_SHA` to its full **ops trunk commit** SHA in the public code repository's `production` environment, then deploy through trunk CI.
+   After explicit activation approval, configure `CREDENTIAL_SEAT_LOGIN` and `CREDENTIAL_WORKFLOW_SHA` (the full **ops trunk commit** SHA) in the public code repository's `production` environment, then deploy through trunk CI.
    Any ops trunk movement requires a reviewed pin update; a well-formed pin alone is not readiness.
-   Verify real dispatch returns a run ID and the derived GitHub OIDC claims match the expected environment, workflow, SHA, event, repository ID, request audience, run and first attempt.
+   Verify dispatch returns a run ID and the GitHub OIDC claims match the exact immutable owner-and-repository-ID subject, environment, workflow, SHA, event, request audience, run, and first attempt.
    A lost dispatch response never grants credentials to a run discovered by title.
    Reruns cannot receive credentials.
    Reconciliation uses read-only evidence for exact attempt one, requires the latest attempt to be terminal, and rechecks the latest attempt after writing the target check before releasing the reservation.

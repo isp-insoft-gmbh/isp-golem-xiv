@@ -36,6 +36,25 @@ Two `ci` runs of commit `2ff1fa3` on different Blacksmith machines (run 45377744
 
 New dated proofs go here, newest first.
 
+### 2026-12-05: Credential workflow installation and pre-admission mapping
+
+[Runner v30 integrity](evidence/native-v30-integrity-20261204.json) ties the pinned binary digest to release source `dec004635caadef3c1f7c7463cdca15ce0fcb104`.
+Private ops #48 merged `a3c6a8b0d10feb85a5f954b351607eb3bd00017e` after exact PR-head CI `47456406379`; trunk CI `47456896614` passed.
+The dispatch API returned run ID `47456990957` for the no-seat probe on that exact SHA, attempt 1.
+The credential job was skipped; the identity probe failed, so that run does not prove the claimed identity.
+Private ops #49 added fixed-stage diagnostics and merged `c41865e891469ab48d78da33fc63d7dfda78b2b5`; PR CI `47457223722` and trunk CI `47457612248` passed.
+Fresh probe `47457672894`, attempt 1 on that exact SHA, passed Docker and signature checks, then failed at the name-only `sub` assertion; the credential job was skipped.
+The runtime diagnostic printed the check name, not JWT data.
+GitHub documents an immutable default subject for repositories created after 2026-07-15, and private ops was created in November 2026.
+Private ops #50 requires the exact immutable subject and owner claim; PR CI `47457830645` passed on `986ce6cabfc553303083e2770abd29a2a335b409` and trunk CI `47458161161` passed on merge `45ae46b2b2522cd48ed4a665e52f061ed48ea89c`.
+Fresh no-seat run `47458253326` on that exact merge SHA, attempt 1, passed both Docker and immutable Actions identity checks; the credential job was skipped.
+The runtime success marker was observed without displaying any token or claim values.
+The environment allowlisted exact `trunk` with no required reviewers; the repository branch was not protected and the environment secret listing was empty.
+The built Router separately passed signed synthetic release for the exact immutable subject and refused legacy name-only subjects, wrong owner claims and wrong IDs in the subject without returning envelopes.
+The full local `mise run test-worker` suite used a second synthetic repository admin and scheduled owner with an available Anthropic seat and valid grant, but no mapping in the credential workflow.
+Neither request performed a seat lookup, created a check or reservation, or dispatched a workflow.
+Production credential execution remains disabled.
+
 ### 2026-12-04: Credential rerun reconciliation review fix
 
 The new [built-Worker regression](router/tests/worker.mjs) failed on `ea91f20`: the ready successor stayed queued after the latest credential attempt had completed.

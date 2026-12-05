@@ -13,9 +13,11 @@ Current state for whoever continues; decisions are in [DECISIONS.md](DECISIONS.m
 ## Repository credential profiles
 
 Management is deployed via #109 from `31bd5ac`.
-`feat/credential-delivery` stages manual and scheduled credential runs, exact-workflow OIDC release and isolated environment delivery; execution is not deployed or enabled.
-The staging workflow is separate from the live ops mirror.
-The local #110 review fix keeps credential reservations held until reconciliation proves exact attempt one and the latest attempt terminal.
+PR #110 merged at `dec0046` and runner v30 is verified; production credential execution remains disabled.
+Private ops #48 installed the separate workflow, #49 exposed a subject mismatch, and #50 corrected it at `45ae46b2`.
+Fresh no-seat run `47458253326` passed the exact immutable identity and Docker checks; the credential job was skipped.
+Only exact `trunk` can enter the empty credential environment; ops `trunk` itself is not protected, and no required reviewer is configured.
+The public workflow template omits the private seat mapping.
 See [trust boundary](DECISIONS.md#2026-12-04-repository-credential-profile-trust-boundary), [execution rollout](OPERATIONS.md#credential-execution-rollout) and [local evidence](EVIDENCE.md#2026-12-04-credential-delivery-local-verification).
 
 ## Before 1.0

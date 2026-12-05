@@ -73,7 +73,7 @@ async function bounded(response, limit) {
   } finally { await reader.cancel(); }
 }
 
-async function verifyCredentialOidc(jwt, request, run, repositoryId) {
+async function verifyCredentialOidc(jwt, request, run, repository) {
   if (typeof jwt !== 'string' || jwt.length > 10000 || !/^[\w-]+\.[\w-]+\.[\w-]+$/.test(jwt)) return false;
   const b64 = value => Uint8Array.from(atob(value.replaceAll('-', '+').replaceAll('_', '/')), byte => byte.charCodeAt(0));
   const [header, payload, signature] = jwt.split('.');
@@ -83,9 +83,11 @@ async function verifyCredentialOidc(jwt, request, run, repositoryId) {
   const claims = decodeJson(payload);
   const now = Math.floor(Date.now() / 1000);
   const workflow = `${opsName}/${credentialWorkflow}@refs/heads/trunk`;
+  const [ownerName, repoName] = opsName.split('/');
+  const subject = `repo:${ownerName}@${repository.owner.id}/${repoName}@${repository.id}:environment:credential-execution`;
   if (claims.iss !== issuer || claims.aud !== `isp-golem-credential:${request.delivery_id}:${request.queue_generation}`
-    || claims.repository !== opsName || claims.repository_id !== String(repositoryId)
-    || claims.sub !== `repo:${opsName}:environment:credential-execution` || claims.environment !== 'credential-execution'
+    || claims.repository !== opsName || claims.repository_id !== String(repository.id) || claims.repository_owner_id !== String(repository.owner.id)
+    || claims.sub !== subject || claims.environment !== 'credential-execution'
     || claims.event_name !== 'workflow_dispatch' || claims.ref !== 'refs/heads/trunk' || claims.workflow_ref !== workflow
     || (claims.job_workflow_ref !== undefined && claims.job_workflow_ref !== workflow)
     || claims.workflow_sha !== request.workflow_sha || claims.sha !== request.workflow_sha
@@ -381,9 +383,9 @@ export class Coordinator {
     if (!row || row.state !== 'dispatching' || row.generation !== body.generation || row.run_id !== body.run_id || row.attempt !== 1) throw new Failure(409, 'state');
     const request = await this.request(row);
     const opsRepo = await this.api(ops);
-    if (!positive(opsRepo?.id) || opsRepo.full_name !== opsName) throw new Failure(403, 'identity');
+    if (!positive(opsRepo?.id) || opsRepo.full_name !== opsName || !positive(opsRepo.owner?.id) || opsRepo.owner.login !== 'isp-insoft-gmbh') throw new Failure(403, 'identity');
     let verified;
-    try { verified = await verifyCredentialOidc(body.jwt, request, row.run_id, opsRepo.id); }
+    try { verified = await verifyCredentialOidc(body.jwt, request, row.run_id, opsRepo); }
     catch (error) { throw error instanceof Failure ? error : new Failure(503, 'oidc_unavailable'); }
     if (!verified) throw new Failure(403, 'identity');
     const run = await this.run(row, row.run_id);
@@ -403,6 +405,7 @@ export class Coordinator {
   async credentialPolicy(request, repository, release = false) {
     const key = this.env.CREDENTIAL_PROFILE_PUBLIC_KEY;
     if (!key || !this.env.CREDENTIAL_PROFILES || this.env.CREDENTIAL_WORKFLOW_SHA !== request.workflow_sha
+      || typeof this.env.CREDENTIAL_SEAT_LOGIN !== 'string' || request.seat_login.toLowerCase() !== this.env.CREDENTIAL_SEAT_LOGIN.toLowerCase()
       || request.created_ms < Date.now() - 86400000
       || repository?.id !== request.repository_id || repository.full_name !== request.repository || repository.archived || repository.disabled) return null;
     if (typeof repository.default_branch !== 'string' || repository.default_branch.length > 255) return null;
