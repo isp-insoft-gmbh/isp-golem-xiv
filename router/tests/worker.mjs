@@ -88,7 +88,7 @@ async function github(request) {
     assert.equal(request.headers.get('Accept'), 'application/json');
     const form = new URLSearchParams(await request.text());
     state.oauthExchanges.push(Object.fromEntries(form));
-    const token = {'member-code':'oauth-member-token', 'outsider-code':'oauth-outsider-token'}[form.get('code')];
+    const token = {'member-code':'oauth-member-token', 'other-code':'oauth-other-token', 'outsider-code':'oauth-outsider-token'}[form.get('code')];
     return answer(200, token && form.get('client_secret') === 'fixture-client-secret' ? {access_token:token, token_type:'bearer', scope:''} : {error:'bad_verification_code'});
   }
   const credential = state.credentialWorkflow;
@@ -105,7 +105,7 @@ async function github(request) {
   const body = (['POST','PUT'].includes(method) || (method === 'DELETE' && path.includes('/contents/'))) ? await request.json() : null;
   if (path.startsWith(`/repos/${ops}/contents/`) && ['PUT','DELETE'].includes(method) && body?.branch === 'golem-state' && !state.refs.has('refs/heads/golem-state')) return answer(404, {message:'Branch not found'});
   if (credential) {
-    if (path === `/repos/${ops}`) return answer(200, {id:500, full_name:ops});
+    if (path === `/repos/${ops}`) return answer(200, {id:500, full_name:ops,owner:{login:'isp-insoft-gmbh',id:600}});
     if (path === `/repos/${ops}/git/ref/heads/trunk`) return answer(200, {object:{sha:credential.tips.shift() ?? credential.tip, type:'commit'}});
     if (path === `/repos/${ops}/contents/queue.json`) {
       if (method === 'GET') return answer(200, {...credential.journal, encoding:'base64'});
@@ -177,6 +177,7 @@ async function github(request) {
     const sub = path.slice(`/repos/${onboardRepo}`.length);
     if (sub === '') return answer(200, {id:150, full_name:onboardRepo, default_branch:'trunk', private:true, topics:[], archived:o.archived ?? false});
     if (sub === '/collaborators/member/permission') return answer(200, {permission:o.permission ?? 'write',role_name:'custom-role-name',user:{login:o.permissionLogin ?? 'member',id:o.permissionId ?? 42}});
+    if (sub === '/collaborators/other/permission') return answer(200, {permission:'admin',user:{login:'other',id:44}});
     const pullMetadata = (pull, index) => ({...pull,number:index+1,state:o.pullState ?? 'open',user:{login:o.pullAuthor ?? 'isp-golem-xiv[bot]'},head:{ref:pull.head,repo:{full_name:onboardRepo}},base:{ref:pull.base,repo:{full_name:onboardRepo}},html_url:`https://github.com/${onboardRepo}/pull/${index+1}`});
     if (sub === '/pulls' && method === 'GET') {assert.equal(url.searchParams.get('state'),'all'); assert.equal(url.searchParams.get('head'),'isp-insoft-gmbh:golems/enable'); assert.equal(url.searchParams.get('per_page'),'1'); return answer(200,o.pulls.slice(0,1).map(pullMetadata));}
     if (sub === '/git/ref/heads/trunk') return answer(200, {object:{type:'commit',sha:o.credentialHead ?? head}});
@@ -232,8 +233,8 @@ async function github(request) {
     return answer(200, state.adminRunList ?? {total_count:state.adminRuns?.length ?? 0, workflow_runs:(state.adminRuns ?? []).slice((page-1)*10,page*10)});
   }
   if (path === '/user') {
-    const oauthLogin = {'Bearer oauth-member-token':'member', 'Bearer oauth-outsider-token':'outsider'}[request.headers.get('Authorization')];
-    if (oauthLogin) return answer(200, {login:oauthLogin, id:oauthLogin === 'member' ? 42 : 43});
+    const oauthLogin = {'Bearer oauth-member-token':'member', 'Bearer oauth-other-token':'other', 'Bearer oauth-outsider-token':'outsider'}[request.headers.get('Authorization')];
+    if (oauthLogin) return answer(200, {login:oauthLogin, id:oauthLogin === 'member' ? 42 : oauthLogin === 'other' ? 44 : 43});
     if (request.headers.get('Authorization') === 'Bearer redirect-fixture-token') return new ResponseType('{}', {status:302, headers:{Location:'https://must-not-receive-token.invalid/'}});
     return answer(request.headers.get('Authorization') === 'Bearer valid-fixture-token' ? 200 : 401, {login:'member'});
   }
@@ -275,7 +276,7 @@ async function github(request) {
     const login = path.split('/').at(-1);
     if (login === 'outsider' || state.removedMembers.has(login)) return answer(404, {});
     if (login === 'member' && state.membershipStatus) return answer(state.membershipStatus, {});
-    return answer(200, {state:'active', role:login === 'member' ? state.memberRole ?? 'member' : 'member', user:{login:state.membershipLogin ?? login,id:state.membershipId ?? 42}});
+    return answer(200, {state:'active', role:login === 'member' ? state.memberRole ?? 'member' : 'member', user:{login:state.membershipLogin ?? login,id:state.membershipId ?? (login === 'other' ? 44 : 42)}});
   }
   if (path === `/repos/${ops}/actions/secrets/public-key`) return answer(200, {key_id:'568250167242549743', key:sealedFixture.recipientPublic});
   if (path.startsWith(`/repos/${ops}/actions/secrets/`)) {
@@ -320,7 +321,7 @@ modules['policy-entry.js'] = {type:'esm', contents:`export {default, Coordinator
 const createWorker = (profiles = false, credentialPin = null) => new Miniflare({workers:[{
   config:{name:'router-fixture', compatibilityDate:'2026-10-06', manifest:{mainModule:'policy-entry.js', modules}, exports:{PolicyCoordinator:{type:'durable-object',storage:'sqlite'},Coordinator:{type:'durable-object',storage:'sqlite'},CredentialProfiles:{type:'durable-object',storage:'sqlite'}}, env:{
     COORDINATOR:{type:'durable-object',worker:'router-fixture',exportName:credentialPin ? 'Coordinator' : 'PolicyCoordinator'},
-    ...(credentialPin ? {CREDENTIAL_WORKFLOW_SHA:{type:'text',value:credentialPin}} : {}),
+    ...(credentialPin ? {CREDENTIAL_WORKFLOW_SHA:{type:'text',value:credentialPin},CREDENTIAL_SEAT_LOGIN:{type:'text',value:'member'}} : {}),
     CREDENTIAL_PROFILES:{type:'durable-object',worker:'router-fixture',exportName:'CredentialProfiles'},
     ...(profiles ? {CREDENTIAL_PROFILE_PUBLIC_KEY:{type:'text',value:sealedFixture.recipientPublic}} : {}),
     VERSION:{type:'text', value:'fixture-version'},
@@ -1149,8 +1150,8 @@ async function credentialExecution({operatorCookie, csrf, router, base64, seal, 
   };
   const release = (run, claims = {}, overrides = {}) => {
     const now = Math.floor(Date.now()/1000), workflow = `${ops}/.github/workflows/credential-runner.yml@refs/heads/trunk`;
-    const token = jwt({iss:'https://token.actions.githubusercontent.com',sub:`repo:${ops}:environment:credential-execution`,aud:`isp-golem-credential:${run.wire.delivery_id}:${run.wire.queue_generation}`,
-      repository:ops,repository_id:'500',environment:'credential-execution',ref:'refs/heads/trunk',workflow_ref:workflow,workflow_sha:pin,sha:pin,event_name:'workflow_dispatch',
+    const token = jwt({iss:'https://token.actions.githubusercontent.com',sub:'repo:isp-insoft-gmbh@600/isp-golem-xiv-ops@500:environment:credential-execution',aud:`isp-golem-credential:${run.wire.delivery_id}:${run.wire.queue_generation}`,
+      repository:ops,repository_id:'500',repository_owner_id:'600',environment:'credential-execution',ref:'refs/heads/trunk',workflow_ref:workflow,workflow_sha:pin,sha:pin,event_name:'workflow_dispatch',
       run_id:String(run.id),run_attempt:'1',iat:now,nbf:now,exp:now+60,...claims});
     return app.dispatchFetch(`${base}/internal/credential-release`,{method:'POST',headers:{Authorization:`Bearer ${token}`},body:JSON.stringify({request_id:run.wire.delivery_id,generation:run.wire.queue_generation,run_id:run.id,attempt:1,...overrides})});
   };
@@ -1202,6 +1203,15 @@ async function credentialExecution({operatorCookie, csrf, router, base64, seal, 
     first.run_attempt = 1;
     assert.equal((await release(first,{workflow_sha:stalePin})).status,403);
     assert.equal((await release(first,{repo:'irrelevant',repository_id:'501'})).status,403);
+    assert.equal((await release(first,{repository_owner_id:'601'})).status,403);
+    for (const sub of [`repo:${ops}:environment:credential-execution`,
+      'repo:isp-insoft-gmbh@601/isp-golem-xiv-ops@500:environment:credential-execution',
+      'repo:isp-insoft-gmbh@600/isp-golem-xiv-ops@501:environment:credential-execution']) {
+      const denied = await release(first,{sub});
+      assert.equal(denied.status,403,'strict subject matching rejects legacy and wrong immutable IDs');
+      const body = await denied.json();
+      assert.ok(!('profiles' in body) && !('key' in body));
+    }
     assert.equal((await release(first,{exp:Math.floor(Date.now()/1000)-1})).status,403);
     assert.equal((await release(first,{}, {run_id:42})).status,409);
     assert.equal((await release(first,{aud:'another-request'})).status,403);
@@ -1306,6 +1316,35 @@ async function credentialExecution({operatorCookie, csrf, router, base64, seal, 
     const rotated = await (await browserReq(profilePath,wrap(regranted.revision))).json();
     assert.ok(rotated.profiles.every(profile => !profile.grants.length));
     assert.equal((await release(replacedRun)).status,403,'replacement invalidates previously approved release');
+    state.onboard.golems = new Map([['unmapped.md',credentialDefinition.replace('owner: member','owner: other')]]);
+    const unmapped = await (await browserReq(profilePath,{...grant,golem:'unmapped',revision:rotated.revision})).json();
+    assert.ok(unmapped.profiles.some(profile => profile.grants.some(entry => entry.golem === 'unmapped')));
+    state.seatSecrets.add('SEAT_OTHER__ANTHROPIC');
+    const login = await app.dispatchFetch(`${base}/admin`,{redirect:'manual'});
+    const oauth = new URL(login.headers.get('Location')).searchParams.get('state');
+    const callback = await app.dispatchFetch(`${base}/auth/github/callback?code=other-code&state=${oauth}`,{redirect:'manual',headers:{Cookie:`golem_oauth_state=${oauth}.admin`}});
+    assert.equal(callback.status,302);
+    const cookie = callback.headers.getSetCookie().filter(line => /^golem_(session|identity)=/.test(line)).map(line => line.split(';')[0]).join('; ');
+    const page = await app.dispatchFetch(`${base}/admin`,{headers:{Cookie:cookie}});
+    assert.equal(page.status,200);
+    const otherCsrf = (await page.text()).match(/id="onboarding-csrf" value="([0-9a-f]{64})"/)[1];
+    const queueIds = () => JSON.parse(Buffer.from(pipeline.journal.content,'base64')).records.map(row => row.id);
+    const existing = new Set(queueIds());
+    const noAdmission = [state.secretReads.length,state.checks.length,pipeline.runs.size];
+    const otherRun = await app.dispatchFetch(launch,{method:'POST',headers:{Cookie:cookie,Origin:router,'X-Golem-Csrf':otherCsrf,'Content-Type':'application/json'},
+      body:JSON.stringify({...manual,golem:'unmapped',revision:unmapped.revision})});
+    assert.equal(otherRun.status,409,'unmapped repo admin with a seat cannot request a credential run');
+    assert.deepEqual([state.secretReads.length,state.checks.length,pipeline.runs.size],noAdmission);
+    assert.ok(queueIds().every(id => existing.has(id)));
+    const tomorrow = when+86_400_000;
+    await tickApp(tomorrow);
+    const readCursor = () => JSON.parse(Buffer.from(state.documents.get(cursorPath).content,'base64'));
+    assert.equal(readCursor().selected.golem,'unmapped');
+    await tickApp(tomorrow+60_000);
+    assert.equal(readCursor().after,'unmapped');
+    assert.deepEqual([state.secretReads.length,state.checks.length,pipeline.runs.size],noAdmission,'unmapped scheduled owner with a seat is refused before admission');
+    assert.ok(queueIds().every(id => existing.has(id)));
+    console.log('Unmapped seat: eligible manual admin and scheduled owner denied before seat lookup, check, queue row or dispatch.');
     assert.equal(state.tags.size,tagCount,'manual and scheduled credential requests use no tags');
     const journal = Buffer.from(pipeline.journal.content,'base64').toString('utf8');
     assert.ok(!journal.includes(envelope.profiles[0].sealed) && !journal.includes(sealedFixture.message) && !journal.includes(grant.name));
@@ -1313,6 +1352,7 @@ async function credentialExecution({operatorCookie, csrf, router, base64, seal, 
   } finally {
     await app.dispose();
     delete state.credentialWorkflow;
+    state.seatSecrets.delete('SEAT_OTHER__ANTHROPIC');
     state.onboard.permission = prior.permission;
     state.onboard.golems = prior.golems;
     delete state.onboard.credentialHead;

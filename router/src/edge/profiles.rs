@@ -281,6 +281,10 @@ pub(super) async fn prepare(
     let (Some(pin), Some(key)) = (execution_pin(env), public_key(env)) else {
         return Ok(None);
     };
+    let seat = super::string(&request, "seat_login")?;
+    if !mapped_seat(env).is_some_and(|mapped| mapped.eq_ignore_ascii_case(seat)) {
+        return Ok(None);
+    }
     if !eligible(golem) || golem.frontmatter.verify.is_some() || !super::protocol_v2(github).await?
     {
         return Ok(None);
@@ -320,7 +324,6 @@ pub(super) async fn prepare(
     {
         return Ok(None);
     }
-    let seat = super::string(&request, "seat_login")?;
     let Some(choice) = super::seat_choice(github, golem, seat)
         .await?
         .filter(|choice| {
@@ -382,7 +385,13 @@ pub(super) async fn release(request: &mut Request, env: &Env) -> Result<Response
     registration::secured(Response::from_bytes(bytes)?, "application/json")
 }
 
+fn mapped_seat(env: &Env) -> Option<String> {
+    let login = env.var("CREDENTIAL_SEAT_LOGIN").ok()?.to_string();
+    crate::valid_login(&login).then_some(login)
+}
+
 pub(super) fn execution_pin(env: &Env) -> Option<String> {
+    mapped_seat(env)?;
     let pin = env.var("CREDENTIAL_WORKFLOW_SHA").ok()?.to_string();
     super::valid_sha(&pin).then_some(pin)
 }

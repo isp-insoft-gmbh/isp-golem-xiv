@@ -711,6 +711,15 @@ Log: 2026-11-20 "One definition per scan bound; ignored outputs never publish"
 
 New dated entries go here, newest first.
 
+### 2026-12-05: Credential environment authorizes unattended jobs without reviewers
+
+Oliver chose no per-run reviewer gate for the credential environment.
+Only deployments from exact ops `trunk` can enter the environment; this branch policy is not GitHub branch protection.
+A current target-repository admin's commit-bound grant and exact JIT authorization govern manual and scheduled jobs.
+Keep the static seat mapping in private ops and refuse unmapped actors before seat selection; an ordinary seat does not automatically make its owner eligible.
+The probe has its own job, synthetic audience, and no secret references or release request.
+Keep production execution disabled and the key offline during probe validation and until Oliver separately authorizes activation.
+
 ### 2026-12-04: Stage exact-run credential delivery
 
 Use protocol 3 in a separate staged ops workflow with OIDC and the private key limited to its trusted job, while ordinary protocol 2 remains unchanged.
