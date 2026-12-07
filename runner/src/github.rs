@@ -487,13 +487,11 @@ impl Github {
         if pull.pointer("/user/login").and_then(Value::as_str) != Some("isp-golem-xiv[bot]")
             || pull.pointer("/head/ref").and_then(Value::as_str) != Some(branch.as_str())
             || pull.pointer("/head/repo/id").and_then(Value::as_u64) != Some(request.repository_id)
-            || !pull
+            || pull
                 .get("body")
                 .and_then(Value::as_str)
-                .is_some_and(|body| {
-                    body.lines()
-                        .any(|line| line == Self::ownership_marker(request))
-                })
+                .and_then(|body| body.lines().next())
+                .is_none_or(|line| line != Self::ownership_marker(request))
         {
             return Err("branch ownership mismatch");
         }
@@ -639,13 +637,13 @@ impl Github {
         token: &str,
         base_sha: &str,
         changes: &[golem_runner::changes::Change],
-        output: &AgentOutput,
+        publication: &ChangePublication,
         guard: &OutputGuard,
     ) -> Result<Option<router::RunLink>> {
         if request.version != 2 {
             return Err("invalid change publication");
         }
-        validate_publication(base_sha, output, changes, guard)?;
+        validate_publication(base_sha, changes, guard)?;
         let repository = self
             .json(
                 Method::GET,
@@ -676,17 +674,8 @@ impl Github {
             return Err("branch ownership mismatch");
         }
         let prefix = format!("/repos/{}/git", request.repository);
-        let message = format!(
-            "golem/{}\n\n{}\nseat: {}/{}\nmodel: {}",
-            request.golem,
-            Self::ownership_marker(request),
-            request.seat_login,
-            request.provider,
-            output.model
-        );
-        guard.check(&message)?;
         let sha = self
-            .create_commit(&prefix, token, base_sha, changes, &message)
+            .create_commit(&prefix, token, base_sha, changes, &publication.message)
             .await?;
         // Revalidate immediately before ref publication. Non-force updates reject divergent races.
         if self.branch_sha(request, token).await? != current {
@@ -710,16 +699,6 @@ impl Github {
             )
             .await?;
         }
-        let body = format!(
-            "{}\n\n{}\n\nseat: {}/{}\nmodel: {}{}",
-            Self::ownership_marker(request),
-            output.text,
-            request.seat_login,
-            request.provider,
-            output.model,
-            request.fallback_line("\n")
-        );
-        guard.check(&body)?;
         let (published, updated) = if let Some(pull) = pull {
             let number = pull
                 .get("number")
@@ -731,12 +710,20 @@ impl Github {
                     Method::PATCH,
                     &format!("/repos/{}/pulls/{number}", request.repository),
                     token,
-                    Some(json!({"body":body})),
+                    Some(json!({"body":publication.pull_body})),
                 )
                 .await?;
             (result, Some(number))
         } else {
-            (self.json(Method::POST, &format!("/repos/{}/pulls", request.repository), token, Some(json!({"head":branch, "base":base, "title":format!("golem/{}", request.golem), "body":body}))).await?, None)
+            let result = self
+                .json(
+                    Method::POST,
+                    &format!("/repos/{}/pulls", request.repository),
+                    token,
+                    Some(json!({"head":branch, "base":base, "title":publication.pull_title, "body":publication.pull_body})),
+                )
+                .await?;
+            (result, None)
         };
         Ok(published_pull(request, &published, updated))
     }
@@ -991,9 +978,85 @@ impl Github {
     }
 }
 
+pub struct ChangePublication {
+    message: String,
+    pull_title: String,
+    pull_body: String,
+}
+
+impl ChangePublication {
+    pub fn new(
+        request: &DispatchV1,
+        output: &AgentOutput,
+        timed_out: bool,
+        guard: &OutputGuard,
+    ) -> Result<Self> {
+        const MESSAGE_BYTES_MAX: usize = 48_000;
+        const TITLE_BYTES_MAX: usize = 256;
+        let fallback = format!("golem/{}", request.golem);
+        let (message, title) = if let Some(proposed) = &output.commit_message {
+            let length = proposed.subject.len().saturating_add(
+                proposed
+                    .body
+                    .as_ref()
+                    .map_or(0, |body| body.len().saturating_add(2)),
+            );
+            if length > MESSAGE_BYTES_MAX || proposed.subject.trim().is_empty() {
+                return Err("empty or oversized commit message");
+            }
+            let mut message = String::with_capacity(length);
+            message.push_str(&proposed.subject);
+            if let Some(body) = &proposed.body {
+                message.push_str("\n\n");
+                message.push_str(body);
+            }
+            if message.chars().any(|c| {
+                (c.is_control() && !matches!(c, '\n' | '\t'))
+                    || matches!(c, '\u{61c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            }) {
+                return Err("unsafe commit message");
+            }
+            let title = proposed
+                .subject
+                .split(['\n', '\u{2028}', '\u{2029}'])
+                .next()
+                .unwrap_or_default()
+                .trim();
+            let title = if title.is_empty() || title.len() > TITLE_BYTES_MAX || title.contains('\t')
+            {
+                fallback
+            } else {
+                title.to_owned()
+            };
+            (message, title)
+        } else if timed_out {
+            // Preserve verified partial work without using untyped agent prose as a commit message.
+            (format!("{fallback}: incomplete run"), fallback)
+        } else {
+            return Err("missing commit message for changes");
+        };
+        let pull_body = format!(
+            "{}\n\n{}\n\nseat: {}/{}\nmodel: {}{}",
+            Github::ownership_marker(request),
+            output.text,
+            request.seat_login,
+            request.provider,
+            output.model,
+            request.fallback_line("\n")
+        );
+        guard.check(&message)?;
+        guard.check(&title)?;
+        guard.check(&pull_body)?;
+        Ok(Self {
+            message,
+            pull_title: title,
+            pull_body,
+        })
+    }
+}
+
 fn validate_publication(
     base_sha: &str,
-    output: &AgentOutput,
     changes: &[golem_runner::changes::Change],
     guard: &OutputGuard,
 ) -> Result<()> {
@@ -1001,8 +1064,6 @@ fn validate_publication(
         return Err("invalid change publication");
     }
     validate_sha(base_sha)?;
-    guard.check(&output.text)?;
-    guard.check(&output.model)?;
     let mut before = golem_runner::changes::Files::new();
     let mut after = golem_runner::changes::Files::new();
     let mut total = 0_usize;

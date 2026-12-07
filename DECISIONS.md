@@ -713,6 +713,18 @@ Log: 2026-11-20 "One definition per scan bound; ignored outputs never publish"
 
 New dated entries go here, newest first.
 
+### 2026-12-07: Agent-written commit messages
+
+Oliver decided that contributors should ask golems to commit as they would in a local session.
+Repository skills and house rules govern the message if present; the runner does not impose style, detail, prefixes, or trailers.
+Claude, Codex and Pi return a typed subject and optional body separate from the run report.
+The host checks the full message after minting the publication token, caps it at 48,000 UTF-8 bytes including the separator, and rejects blank subjects, unsafe controls and recognized or handled credentials without quoting the proposal.
+Git receives the exact subject and, if supplied, a blank separator and the exact body.
+Only a timeout without a typed proposal may use a host-written incomplete message, preserving publication of verified partial work.
+The first usable subject line can seed a new PR title; blank, tab-containing or overlong first lines use `golem/<name>` instead, and subsequent updates do not touch the title.
+Branch ownership still requires the App's PR identity, exact repository, branch and head SHA, and the runner's first-line PR marker, not a title or a marker quoted in agent prose.
+The PR footer, check and audit keep their metadata; credential-backed and read-only outcomes do not use this publication path.
+
 ### 2026-12-07: Compact Golems issue
 
 Keep the existing pinned Markdown issue with one top-level run box per dashboard-startable golem.

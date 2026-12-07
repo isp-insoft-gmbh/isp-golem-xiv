@@ -822,6 +822,7 @@ async fn timed_out_partial_changes_publish_incomplete_with_observed_model_only()
         "updated"
     );
     let observed = observed.join().unwrap().unwrap();
+    assert_eq!(observed[6].1["message"], "golem/hello: incomplete run");
     let pull_body = observed[9].1["body"].as_str().unwrap();
     assert!(pull_body.contains("Run incomplete: agent wall-clock budget exhausted."));
     assert!(pull_body.contains("model: unobserved"));
@@ -840,6 +841,216 @@ async fn timed_out_partial_changes_publish_incomplete_with_observed_model_only()
     assert!(summary.contains("outcome: incomplete"));
     assert!(summary.contains("model: unobserved"));
     assert_eq!(observed[11].1["conclusion"], "neutral");
+}
+
+// Filtered wire events, not direct construction of the runner's Rust result.
+fn commit_fixture(harness: &str, proposal: &Value) -> Vec<u8> {
+    let report = json!({"disposition":"completed", "message":"Updated the fixture.", "commit_message":proposal});
+    let records = match harness {
+        "claude" => vec![
+            json!({"type":"result","subtype":"success","is_error":false,"result":"","structured_output":report,"modelUsage":{"fixture-model":{}}}),
+        ],
+        "codex" => vec![
+            json!({"type":"thread.started","thread_id":"01a1cb6c-24f6-71c1-abec-4be3972260c7"}),
+            json!({"type":"turn.started"}),
+            json!({"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":report.to_string()}}),
+            json!({"type":"turn.completed"}),
+        ],
+        "pi" => vec![
+            json!({"type":"message_end","message":{"role":"assistant","model":"fixture-model","stopReason":"toolUse","content":[]}}),
+            json!({"type":"tool_execution_start","toolName":"golem_report","toolCallId":"report","args":report}),
+            json!({"type":"tool_execution_end","toolName":"golem_report","toolCallId":"report","isError":false}),
+            json!({"type":"agent_settled","aborted":false}),
+        ],
+        _ => unreachable!(),
+    };
+    records
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .into_bytes()
+}
+
+fn fixture_changes() -> Vec<golem_runner::changes::Change> {
+    vec![golem_runner::changes::Change {
+        path: "fixture.txt".into(),
+        file: Some(golem_runner::changes::FileState {
+            bytes: b"content\n".to_vec(),
+            executable: false,
+            link: false,
+        }),
+    }]
+}
+
+#[tokio::test]
+async fn harness_commit_messages_arrive_exactly_at_git_and_seed_only_the_initial_title() {
+    for harness in ["claude", "codex", "pi"] {
+        let long = "λ".repeat(150);
+        for (proposal, message, title) in [
+            (
+                json!({"subject":"  Keep the café open  \nsecond line", "body":"Why this matters.  \n\nRefs: #42\nReviewed-by: Example <example@example.invalid>\n"}),
+                "  Keep the café open  \nsecond line\n\nWhy this matters.  \n\nRefs: #42\nReviewed-by: Example <example@example.invalid>\n",
+                "Keep the café open",
+            ),
+            (
+                json!({"subject":long, "body":null}),
+                long.as_str(),
+                "golem/hello",
+            ),
+        ] {
+            let mut request = request();
+            request.version = 2;
+            request.harness = harness.into();
+            request.trigger = Some("mention".into());
+            let (github, observed) = server(vec![
+                (200, json!({"default_branch":"trunk"})),
+                (404, json!({})),
+                (200, json!([])),
+                (200, json!({"tree":{"sha":"b".repeat(40)}})),
+                (201, json!({"sha":"c".repeat(40)})),
+                (201, json!({"sha":"d".repeat(40)})),
+                (201, json!({"sha":"e".repeat(40)})),
+                (404, json!({})),
+                (201, json!({})),
+                (201, json!({})),
+                (201, json!({})),
+                (200, json!({})),
+            ]);
+            let output = golem_runner::writable_result(
+                harness,
+                Some("fixture-model"),
+                false,
+                &commit_fixture(harness, &proposal),
+                b"",
+                &OutputGuard::default(),
+            )
+            .unwrap();
+            let context = RunContext {
+                github: &github,
+                request: &request,
+                private_key: "unused",
+                run_id: "99",
+                attempt: "1",
+            };
+            let mut guard = OutputGuard::default();
+            guard.add("fresh-publication-token");
+            assert_eq!(
+                context
+                    .publish_writable(
+                        "fresh-publication-token",
+                        Ok(WritableResult {
+                            base_sha: request.head_sha.clone(),
+                            changes: Ok(fixture_changes()),
+                            output,
+                            timed_out: false,
+                        }),
+                        &guard,
+                        &mut None,
+                    )
+                    .await,
+                Ok(Ok(()))
+            );
+            let observed = observed.join().unwrap().unwrap();
+            assert!(observed[6].0.contains("/git/commits "));
+            assert_eq!(observed[6].1["message"], message);
+            assert!(observed[9].0.contains("/pulls "));
+            assert_eq!(observed[9].1["title"], title);
+            let pull = observed[9].1["body"].as_str().unwrap();
+            assert!(pull.starts_with("<!-- isp-golem-xiv repository=123 golem=hello -->\n"));
+            assert!(pull.contains("seat: member/anthropic\nmodel: fixture-model"));
+            assert!(
+                observed[11].1["output"]["summary"]
+                    .as_str()
+                    .unwrap()
+                    .contains("outcome: changed")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn rejected_commit_message_blocks_before_git_writes_and_never_appears_in_feedback() {
+    let token = "fresh-publication-token";
+    let refreshed = "newly-rotated-fixture-secret";
+    let mut request = request();
+    request.version = 2;
+    request.trigger = Some("mention".into());
+    for (proposal, reason) in [
+        (Value::Null, "missing commit message for changes"),
+        (
+            json!({"subject":" \t ", "body":"not the subject"}),
+            "empty or oversized commit message",
+        ),
+        (
+            json!({"subject":"Keep the fixture", "body":"x".repeat(48_000)}),
+            "empty or oversized commit message",
+        ),
+        (
+            json!({"subject":"not safe\u{202e}", "body":null}),
+            "unsafe commit message",
+        ),
+        (
+            json!({"subject":"Keep the fixture", "body":"not safe\u{0}"}),
+            "unsafe commit message",
+        ),
+        (
+            json!({"subject":token, "body":null}),
+            "credential detected; publication blocked",
+        ),
+        (
+            json!({"subject":"Keep the fixture", "body":refreshed}),
+            "credential detected; publication blocked",
+        ),
+    ] {
+        let (github, observed) = server(vec![(200, json!([])), (201, json!({})), (200, json!({}))]);
+        let context = RunContext {
+            github: &github,
+            request: &request,
+            private_key: "unused",
+            run_id: "99",
+            attempt: "1",
+        };
+        let output = golem_runner::writable_result(
+            "claude",
+            None,
+            false,
+            &commit_fixture("claude", &proposal),
+            b"",
+            &OutputGuard::default(),
+        )
+        .unwrap();
+        let mut guard = OutputGuard::default();
+        guard.add(token);
+        guard.add(refreshed);
+        let mut approved_reply = None;
+        assert_eq!(
+            context
+                .publish_writable(
+                    token,
+                    Ok(WritableResult {
+                        base_sha: request.head_sha.clone(),
+                        changes: Ok(fixture_changes()),
+                        output,
+                        timed_out: false,
+                    }),
+                    &guard,
+                    &mut approved_reply,
+                )
+                .await,
+            Ok(Err(reason))
+        );
+        let observed = observed.join().unwrap().unwrap();
+        assert!(observed.iter().all(|(line, _)| !line.contains("/git/")));
+        assert!(observed[1].1["body"].as_str().unwrap().contains(reason));
+        assert_eq!(observed[2].1["conclusion"], "failure");
+        assert!(
+            observed
+                .iter()
+                .all(|(_, body)| guard.check(&body.to_string()).is_ok())
+        );
+        assert!(approved_reply.is_none());
+    }
 }
 
 #[tokio::test]
@@ -877,6 +1088,7 @@ async fn publication_failure_retains_queue_claim_even_when_blocked_feedback_succ
                     text: "Made change".into(),
                     model: "observed-model".into(),
                     disposition: Some(golem_runner::AgentDisposition::Completed),
+                    commit_message: None,
                 },
                 timed_out: true,
             }),
@@ -1020,6 +1232,7 @@ async fn typed_report_requires_confirmed_target_reply_and_check_for_session_exce
                         text: report.into(),
                         model: "fixture-model".into(),
                         disposition: Some(golem_runner::AgentDisposition::Completed),
+                        commit_message: None,
                     },
                     timed_out: false,
                 }),
@@ -1075,6 +1288,7 @@ fn event_feedback_result(request: &DispatchV1, blocked: bool) -> WritableResult 
             } else {
                 golem_runner::AgentDisposition::Completed
             }),
+            commit_message: None,
         },
         timed_out: false,
     }
@@ -1234,6 +1448,7 @@ async fn uncertain_or_mismatched_event_feedback_fails_closed_but_blocked_checks_
                                 text: "answer".into(),
                                 model: "observed-model".into(),
                                 disposition: Some(golem_runner::AgentDisposition::Completed),
+                                commit_message: None,
                             },
                             timed_out: false,
                         }),
@@ -1309,6 +1524,7 @@ async fn event_comment_fetch_failure_after_initial_validation_reports_without_qu
                 text: "answer".into(),
                 model: "observed-model".into(),
                 disposition: Some(golem_runner::AgentDisposition::Completed),
+                commit_message: None,
             },
             timed_out: false,
         })),
@@ -1399,6 +1615,7 @@ async fn deleted_and_other_author_edited_comments_preserve_event_execution_witho
                             text: "Event processed without code changes.".into(),
                             model: "observed-model".into(),
                             disposition: Some(golem_runner::AgentDisposition::Completed),
+                            commit_message: None,
                         },
                         timed_out: false,
                     }),
@@ -1751,8 +1968,6 @@ fn writable_prompt_uses_pinned_definition_and_house_rules_not_continuation_confi
         "Pinned rules sentinel",
         "writable repository snapshot",
         "never modify .golems/, workflows, or harness configuration (CLAUDE.md, AGENTS.md, .claude/, .codex/, .pi/, .agents/, .mcp.json)",
-        "Edit files only; the trusted host verifies your changes, creates the commit, pushes the branch and opens or updates the pull request after you exit.",
-        "those requests alone are not grounds to report blocked",
         "<trigger-instructions>\nAppend instructed nonce nonce-123 to result.txt and commit.\n</trigger-instructions>",
         base_sha.as_str(),
     ] {

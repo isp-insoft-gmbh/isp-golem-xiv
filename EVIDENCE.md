@@ -36,6 +36,14 @@ Two `ci` runs of commit `2ff1fa3` on different Blacksmith machines (run 45377744
 
 New dated proofs go here, newest first.
 
+### 2026-12-07: Agent-written commit messages
+
+`runner/src/tests.rs` feeds synthetic Claude, Codex and Pi result records through the writable result parser and host publication path to a GitHub HTTP fixture.
+The fixture checks the exact Git commit message, including whitespace, optional body and trailers, and distinguishes the initial PR title from the commit text.
+Missing, blank, oversized, unsafe and credential-bearing proposals block before Git requests and do not enter replies, check payloads or session excerpts.
+The fixtures register synthetic refreshed and publication credentials after parsing; `runner/src/github_tests.rs` also covers a legacy PR update with no title edit and rejects spoofed titles and ownership markers quoted in report text.
+No provider or target repository was used.
+
 ### 2026-12-07: Compact Golems issue rollout
 
 [#113](https://github.com/isp-insoft-gmbh/isp-golem-xiv/pull/113) merged at `0c1d4086542d566f28953926ef68bd9270a34375`; trunk CI `47809307889` and deploy `47809307932` passed, and `/health` returned that SHA.

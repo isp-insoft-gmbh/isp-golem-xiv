@@ -507,15 +507,30 @@ pub enum AgentDisposition {
 pub(crate) struct WritableAnswer {
     pub(crate) disposition: AgentDisposition,
     pub(crate) message: String,
+    pub(crate) commit_message: Option<CommitMessage>,
 }
 
-pub const WRITABLE_RESULT_SCHEMA: &str = r#"{"type":"object","properties":{"disposition":{"type":"string","enum":["completed","blocked"],"description":"Use blocked if policy, permissions or another obstacle prevented fulfilling the task; otherwise completed, including ordinary answers or nothing to do."},"message":{"type":"string","minLength":1,"maxLength":48000}},"required":["disposition","message"],"additionalProperties":false}"#;
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CommitMessage {
+    pub subject: String,
+    pub body: Option<String>,
+}
+
+impl std::fmt::Debug for CommitMessage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("CommitMessage([withheld])")
+    }
+}
+
+pub const WRITABLE_RESULT_SCHEMA: &str = include_str!("../codex-result-schema.json");
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct AgentOutput {
     pub text: String,
     pub model: String,
     pub disposition: Option<AgentDisposition>,
+    pub commit_message: Option<CommitMessage>,
 }
 
 /// # Errors
@@ -665,6 +680,7 @@ pub fn partial_agent_result(
         } else {
             models.into_iter().collect::<Vec<_>>().join(",")
         },
+        commit_message: None,
     })
 }
 
@@ -692,13 +708,17 @@ fn completed_agent_result(
     if result.message_type != "result" || result.subtype != "success" || result.is_error {
         return Err("harness did not complete successfully");
     }
-    let (text, disposition) = if writable {
+    let (text, disposition, commit_message) = if writable {
         let answer: WritableAnswer =
             serde_json::from_value(result.structured_output.ok_or("missing writable result")?)
                 .map_err(|_| "invalid writable result")?;
-        (answer.message, Some(answer.disposition))
+        (
+            answer.message,
+            Some(answer.disposition),
+            answer.commit_message,
+        )
     } else {
-        (result.result, None)
+        (result.result, None, None)
     };
     if text.trim().is_empty() || text.len() > 48_000 {
         return Err("empty or oversized reply");
@@ -721,6 +741,7 @@ fn completed_agent_result(
         text,
         model,
         disposition,
+        commit_message,
     })
 }
 
@@ -884,6 +905,7 @@ impl PiStream {
             text: answer.message,
             model,
             disposition: Some(answer.disposition),
+            commit_message: answer.commit_message,
         })
     }
 }
@@ -923,6 +945,7 @@ pub fn pi_partial_result(stdout: &[u8], stderr: &[u8], guard: &OutputGuard) -> R
         } else {
             model
         },
+        commit_message: None,
     })
 }
 
@@ -1555,6 +1578,7 @@ mod tests {
                 text: "the answer".into(),
                 model: "claude-opus-5-5".into(),
                 disposition: Some(AgentDisposition::Completed),
+                commit_message: None,
             }
         );
         let blocked = serde_json::json!({"disposition":"blocked","message":"cannot"});
@@ -1715,6 +1739,7 @@ mod tests {
                 text: "partial work".into(),
                 model: "claude-opus-5-5".into(),
                 disposition: None,
+                commit_message: None,
             }
         );
         let empty = partial(b"").unwrap();

@@ -9,8 +9,23 @@
     "message": {
       "type": "string",
       "description": "Your complete final answer; nothing outside this message is delivered."
+    },
+    "commit_message": {
+      "description": "Complete intended commit message for file changes, or null if not proposing changes.",
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "subject": { "type": "string" },
+            "body": { "type": ["string", "null"], "description": "Full body, including any trailers, or null." }
+          },
+          "required": ["subject", "body"],
+          "additionalProperties": false
+        },
+        { "type": "null" }
+      ]
     }
   },
-  "required": ["disposition", "message"],
+  "required": ["disposition", "message", "commit_message"],
   "additionalProperties": false
 }

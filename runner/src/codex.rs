@@ -569,6 +569,7 @@ impl Stream {
             text: answer.message,
             model,
             disposition: Some(answer.disposition),
+            commit_message: answer.commit_message,
         })
     }
 }
@@ -617,6 +618,7 @@ pub fn partial_result(
         text,
         model,
         disposition: None,
+        commit_message: None,
     })
 }
 

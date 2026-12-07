@@ -1578,14 +1578,24 @@ mod tests {
             serde_json::from_str(include_str!("../codex-result-schema.json")).unwrap();
         assert_eq!(
             schema["required"],
-            serde_json::json!(["disposition", "message"])
+            serde_json::json!(["disposition", "message", "commit_message"])
         );
         assert_eq!(schema["additionalProperties"], false);
         assert_eq!(
             schema["properties"]["disposition"]["enum"],
             serde_json::json!(["completed", "blocked"])
         );
-        assert_eq!(schema["properties"].as_object().unwrap().len(), 2);
+        let commit = &schema["properties"]["commit_message"]["anyOf"];
+        assert_eq!(commit[1]["type"], "null");
+        assert_eq!(
+            commit[0]["required"],
+            serde_json::json!(["subject", "body"])
+        );
+        assert_eq!(commit[0]["additionalProperties"], false);
+        assert_eq!(
+            commit[0]["properties"]["body"]["type"],
+            serde_json::json!(["string", "null"])
+        );
         assert!(
             !include_str!("../codex-result-schema.json").contains("Length"),
             "strict mode"

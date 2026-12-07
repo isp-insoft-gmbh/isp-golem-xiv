@@ -21,6 +21,16 @@ export default function (pi) {
           description: 'blocked if policy, permissions or another obstacle prevented fulfilling the task; otherwise completed, including ordinary answers or nothing to do.',
         },
         message: { type: 'string', minLength: 1, maxLength: 48000, description: 'Your complete final answer.' },
+        commit_message: {
+          type: 'object',
+          description: 'Complete intended commit message for file changes; omit if not proposing changes.',
+          properties: {
+            subject: { type: 'string' },
+            body: { type: ['string', 'null'], description: 'Full optional body, including any trailers.' },
+          },
+          required: ['subject'],
+          additionalProperties: false,
+        },
       },
       required: ['disposition', 'message'],
       additionalProperties: false,

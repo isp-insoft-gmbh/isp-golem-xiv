@@ -10,6 +10,11 @@ Current state for whoever continues; decisions are in [DECISIONS.md](DECISIONS.m
   On v24 a Claude Code canary on the Anthropic seat passed its full lifecycle; the documentation and refactor golems have not yet run on a current runner.
 - **Docs:** README, developer onboarding in [CONTRIBUTING.md](CONTRIBUTING.md), the introductory Confluence page [isp-golem-xiv: Golems für unsere GitHub-Repositories](https://isp-insoft.atlassian.net/wiki/spaces/RD/pages/2279178242) and its child [isp-golem-xiv: Einstieg für Entwickler](https://isp-insoft.atlassian.net/wiki/spaces/RD/pages/2277376047) are current; the current line coverage ratchet holds router 98.4%, runner 88.9%, xtask 46.6%.
 
+## Agent-written commit messages (2026-12-07)
+
+The ordinary runner takes the entire commit message from the writable harness result, with repository guidance rather than a fixed style.
+[Synthetic fixture evidence](EVIDENCE.md#2026-12-07-agent-written-commit-messages) covers publication and refusals; release, ops pin and no-seat production verification follow separately.
+
 ## Compact Golems issue (2026-12-07)
 
 The compact dashboard router deployed from [#113](https://github.com/isp-insoft-gmbh/isp-golem-xiv/pull/113).
