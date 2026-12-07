@@ -2,10 +2,10 @@
 
 Current state for whoever continues; decisions are in [DECISIONS.md](DECISIONS.md), proofs in [EVIDENCE.md](EVIDENCE.md), history in git and [history/](history/).
 
-## Where things stand (2026-12-04)
+## Where things stand (2026-12-07)
 
 - **All four slices accepted**; the last full run passed 47 of 47 gates on 2026-11-23 ([EVIDENCE.md](EVIDENCE.md#acceptance)).
-- **Live:** router deployed from `trunk` (check `/health`); ordinary runner v31 (Mise 2026.11.14) pinned at ops `72093857`; all CI and golem jobs run on Blacksmith runners.
+- **Live:** router deployed from `trunk` (check `/health`); ordinary runner v32 (Mise 2026.11.14) pinned at ops `10a27ee`; all CI and golem jobs run on Blacksmith runners.
 - **Toktrak** runs Markdown-only golems on its OpenAI Codex and Anthropic seats; its bug, performance and security golems opened pull requests #164, #165 and #175, all merged.
   On v24 a Claude Code canary on the Anthropic seat passed its full lifecycle; the documentation and refactor golems have not yet run on a current runner.
 - **Docs:** README, developer onboarding in [CONTRIBUTING.md](CONTRIBUTING.md), the introductory Confluence page [isp-golem-xiv: Golems für unsere GitHub-Repositories](https://isp-insoft.atlassian.net/wiki/spaces/RD/pages/2279178242) and its child [isp-golem-xiv: Einstieg für Entwickler](https://isp-insoft.atlassian.net/wiki/spaces/RD/pages/2277376047) are current; the current line coverage ratchet holds router 98.4%, runner 88.9%, xtask 46.6%.
@@ -13,7 +13,9 @@ Current state for whoever continues; decisions are in [DECISIONS.md](DECISIONS.m
 ## Agent-written commit messages (2026-12-07)
 
 The ordinary runner takes the entire commit message from the writable harness result, with repository guidance rather than a fixed style.
-[Synthetic fixture evidence](EVIDENCE.md#2026-12-07-agent-written-commit-messages) covers publication and refusals; release, ops pin and no-seat production verification follow separately.
+[Synthetic fixture evidence](EVIDENCE.md#2026-12-07-agent-written-commit-messages) covers publication and refusals.
+[Rollout evidence](EVIDENCE.md#2026-12-07-ordinary-runner-v32-rollout) covers the verified release, exact ops pin, image cache warming and deployed credential workflow binding.
+No seat-backed run has verified publication or a cache load on v32.
 
 ## Compact Golems issue (2026-12-07)
 
@@ -37,7 +39,9 @@ Fresh no-seat run `47458253326` passed the exact immutable identity and Docker c
 Only exact `trunk` can enter the credential environment; ops `trunk` itself is not protected, and no required reviewer is configured.
 [Activation deploy](https://github.com/isp-insoft-gmbh/isp-golem-xiv/actions/runs/47459314936/attempts/2) passed; `/health` matched `7ff5ebaf`, and live Worker settings matched the expected workflow pin and seat mapping without the decryption key.
 The v31 ordinary pin did not change the credential workflow or its v30 pin.
-The no-seat identity probe passed on ops `72093857` with the credential job skipped; the production GitHub SHA variable was updated to that exact commit with the seat mapping unchanged.
+The v32 ordinary pin again left the credential workflow and its v30 pin unchanged.
+Fresh no-seat identity probe `47830729272` passed on ops `10a27ee` with the credential job skipped; the production Worker binds that exact ops SHA.
+The GitHub production seat mapping was unchanged; the deployed Worker had the seat-mapping binding.
 No live seat run or real profile release was used to verify activation or the pin update.
 The public workflow template omits the private seat mapping.
 See [trust boundary](DECISIONS.md#2026-12-04-repository-credential-profile-trust-boundary), [execution rollout](OPERATIONS.md#credential-execution-rollout) and [local evidence](EVIDENCE.md#2026-12-04-credential-delivery-local-verification).
