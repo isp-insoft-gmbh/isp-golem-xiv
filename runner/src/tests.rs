@@ -457,7 +457,11 @@ async fn dashboard_runs_answer_the_ticker_in_the_dashboard_without_a_comment() {
     );
     assert_eq!(
         request.published.take(),
-        Some(("replied".to_owned(), "observed-model".to_owned())),
+        Some(golem_runner::CompletedCheck {
+            outcome: "replied".into(),
+            model: "observed-model".into(),
+            link: None
+        }),
         "the final check hands its outcome to the dashboard update"
     );
 }
@@ -752,6 +756,11 @@ async fn typed_blocked_results_never_publish_even_allowed_changes_or_after_timeo
 
 #[tokio::test]
 async fn timed_out_partial_changes_publish_incomplete_with_observed_model_only() {
+    let mut request = request();
+    let board = json!({
+        "number": 12, "title": router::DASHBOARD_TITLE, "user": {"login": router::BOT},
+        "body": router::dashboard_body(&request.repository, &[router::parse_golem("hello", "---\n---\nHi.")], None, &[])
+    });
     let (github, observed) = server(vec![
         (200, json!({"default_branch":"trunk"})),
         (404, json!({})),
@@ -762,11 +771,16 @@ async fn timed_out_partial_changes_publish_incomplete_with_observed_model_only()
         (201, json!({"sha":"e".repeat(40)})),
         (404, json!({})),
         (201, json!({})),
-        (201, json!({"html_url":"https://github.com/example/pull/1"})),
+        (
+            201,
+            json!({"number":43,"base":{"repo":{"id":request.repository_id,"full_name":request.repository}},"html_url":"https://else.invalid/pull/999"}),
+        ),
         (201, json!({})),
         (200, json!({})),
+        (200, json!([board])),
+        (200, board),
+        (200, json!({})),
     ]);
-    let mut request = request();
     request.version = 2;
     request.trigger = Some("mention".into());
     request.model = Some("requested-not-observed".into());
@@ -800,17 +814,28 @@ async fn timed_out_partial_changes_publish_incomplete_with_observed_model_only()
         .await
         .unwrap()
         .unwrap();
+    let completed = request.published.take().unwrap();
+    assert_eq!(
+        github
+            .update_dashboard(&request, "test-write-token", &completed, "99", &guard)
+            .await,
+        "updated"
+    );
     let observed = observed.join().unwrap().unwrap();
     let pull_body = observed[9].1["body"].as_str().unwrap();
     assert!(pull_body.contains("Run incomplete: agent wall-clock budget exhausted."));
     assert!(pull_body.contains("model: unobserved"));
     assert!(!pull_body.contains("requested-not-observed"));
-    assert!(
-        observed[10].1["body"]
-            .as_str()
-            .unwrap()
-            .contains("Pull request:")
-    );
+    assert!(observed[10].1["body"].as_str().unwrap().contains(&format!(
+        "Pull request: https://github.com/{}/pull/43",
+        request.repository
+    )));
+    let patched = observed[14].1["body"].as_str().unwrap();
+    assert!(patched.contains(&format!(
+        "[opened PR #43](https://github.com/{}/pull/43) (incomplete)",
+        request.repository
+    )));
+    assert!(!patched.contains("else.invalid"));
     let summary = observed[11].1["output"]["summary"].as_str().unwrap();
     assert!(summary.contains("outcome: incomplete"));
     assert!(summary.contains("model: unobserved"));

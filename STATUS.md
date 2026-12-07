@@ -10,6 +10,15 @@ Current state for whoever continues; decisions are in [DECISIONS.md](DECISIONS.m
   On v24 a Claude Code canary on the Anthropic seat passed its full lifecycle; the documentation and refactor golems have not yet run on a current runner.
 - **Docs:** README, developer onboarding in [CONTRIBUTING.md](CONTRIBUTING.md), the introductory Confluence page [isp-golem-xiv: Golems für unsere GitHub-Repositories](https://isp-insoft.atlassian.net/wiki/spaces/RD/pages/2279178242) and its child [isp-golem-xiv: Einstieg für Entwickler](https://isp-insoft.atlassian.net/wiki/spaces/RD/pages/2277376047) are current; the current line coverage ratchet holds router 98.4%, runner 88.9%, xtask 46.6%.
 
+## Compact Golems issue (2026-12-07)
+
+Implemented locally on `feat/compact-issue-golems`, not committed or deployed.
+The pinned issue keeps a compact run list, separates trigger and last-run details, and links only known same-repository destinations.
+The real local Worker suites, Rust tests, strict Clippy and coverage passed on WSL-native Rust 1.99.1; local GFM DOM inspection passed.
+Coverage measured router 98.7%, runner 89.2% and xtask 50.8%, all above the unchanged floors.
+The full local CI command stopped only at advisory checking enabled against the unchanged lockfile; subsequent static checks passed separately.
+See [local evidence](EVIDENCE.md#2026-12-07-compact-golems-issue-local-verification) and the [rollout order](OPERATIONS.md#release-and-verify), including the credential lane's exact ops-trunk pin.
+
 ## Repository credential profiles
 
 Management is deployed via #109 from `31bd5ac`.

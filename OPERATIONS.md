@@ -39,11 +39,14 @@ The seat page exposes only your own registered providers.
 
 Comment with `@isp-golem-xiv <name>` on the first line, followed by your instruction.
 A bare `@isp-golem-xiv` lists the repository's golems; `@isp-golem-xiv seat` shows your providers and the registration link.
-The dashboard's **Run now** box starts that golem on the member who ticks it; the App clears the box after handling it.
+Tick a **Run** box on the pinned **Golems** issue to start that golem on your seat.
+The App clears the box after handling it.
 
 Eyes acknowledge the mention; a rocket indicates dispatch.
 The `golem/<name>` check shows outcome, paying seat, harness, model, budget and private ops log link.
-The repository dashboard shows the last result per golem, not a historical ledger.
+The repository dashboard shows the last ordinary runner result per golem, not a historical ledger.
+Open **Triggers and seats** for schedules, events and unattended payers, or **Last-run details** for audit metadata and the private log.
+A blocked result with a confirmed destination opens the target check directly.
 Same-seat and same-golem runs queue rather than overlap.
 Changes that pass the golem's verification command are published on its owned branch and pull request.
 
@@ -283,6 +286,14 @@ A runner change reaches golems in this order:
 3. In the ops repository, pin `RUNNER_RELEASE_URL` and `RUNNER_SHA256` in `.github/workflows/runner.yml`, in the same commit as its Mise `version` when the release's image asserts a new Mise, since the image copies the host's Mise; merging it starts `agent-image`, which logs `golem image: built, cached` when the image key changed and otherwise finds the cached image and skips the build.
 4. Copy the live workflows `runner.yml`, `agent-image.yml` and `ci.yml`, plus `.github/actionlint.yaml` and `mise.toml`, byte for byte into `ops/` here, adjusting `tools/repair-unbound-test.mjs` so historical workflows still reconstruct.
 5. The next golem run must log `golem image: loaded from cache`.
+
+For the compact issue dashboard, deploy the compatible router before pinning the new ordinary runner.
+Existing issues adopt the compact format on the normal dashboard re-render; until then the new runner writes the legacy format without destination metadata.
+Older ordinary runners do not patch compact results; their checks and publication continue, and a later compatible run refreshes the issue.
+Do not rotate the credential runner just to change this UI: its status-only check path does not write the issue.
+Even an ordinary runner pin moves ops `trunk` and invalidates the credential lane's exact `CREDENTIAL_WORKFLOW_SHA` assumption.
+Coordinate the ops merge, exact-SHA no-seat identity probe, reviewed production pin update and Worker deploy as one rollout; plan for credential admission to be unavailable until the new pin is active.
+Do not broaden the OIDC subject or accept multiple hashes to bridge the change.
 
 After changes to promised behaviour, run `mise run accept -- --slice 4`; it spends about a dozen seat runs on fresh test repositories and deletes them unless `--keep` is given.
 Windows Worker suites run unchanged through WSL; setup and the explicit native diagnostic override are described in [DEVELOPMENT.md](DEVELOPMENT.md).

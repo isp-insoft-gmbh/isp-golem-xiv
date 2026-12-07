@@ -641,7 +641,7 @@ impl Github {
         changes: &[golem_runner::changes::Change],
         output: &AgentOutput,
         guard: &OutputGuard,
-    ) -> Result<String> {
+    ) -> Result<Option<router::RunLink>> {
         if request.version != 2 {
             return Err("invalid change publication");
         }
@@ -720,26 +720,25 @@ impl Github {
             request.fallback_line("\n")
         );
         guard.check(&body)?;
-        let published = if let Some(pull) = pull {
+        let (published, updated) = if let Some(pull) = pull {
             let number = pull
                 .get("number")
                 .and_then(Value::as_u64)
+                .and_then(std::num::NonZeroU64::new)
                 .ok_or("missing pull request number")?;
-            self.json(
-                Method::PATCH,
-                &format!("/repos/{}/pulls/{number}", request.repository),
-                token,
-                Some(json!({"body":body})),
-            )
-            .await?
+            let result = self
+                .json(
+                    Method::PATCH,
+                    &format!("/repos/{}/pulls/{number}", request.repository),
+                    token,
+                    Some(json!({"body":body})),
+                )
+                .await?;
+            (result, Some(number))
         } else {
-            self.json(Method::POST, &format!("/repos/{}/pulls", request.repository), token, Some(json!({"head":branch, "base":base, "title":format!("golem/{}", request.golem), "body":body}))).await?
+            (self.json(Method::POST, &format!("/repos/{}/pulls", request.repository), token, Some(json!({"head":branch, "base":base, "title":format!("golem/{}", request.golem), "body":body}))).await?, None)
         };
-        published
-            .get("html_url")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .ok_or("missing pull request URL")
+        Ok(published_pull(request, &published, updated))
     }
 
     async fn create_commit(
@@ -856,11 +855,21 @@ impl Github {
                 )
                 .await;
             match result {
-                Ok(_) => {
+                Ok(response) => {
                     if conclusion.is_some() {
+                        let link = (outcome == "blocked"
+                            && response.get("id").and_then(Value::as_u64)
+                                == Some(request.check_run_id))
+                        .then(|| std::num::NonZeroU64::new(request.check_run_id))
+                        .flatten()
+                        .map(router::RunLink::Check);
                         request
                             .published
-                            .replace(Some((outcome.to_owned(), model.to_owned())));
+                            .replace(Some(golem_runner::CompletedCheck {
+                                outcome: outcome.to_owned(),
+                                model: model.to_owned(),
+                                link,
+                            }));
                     }
                     return Ok(());
                 }
@@ -878,12 +887,12 @@ impl Github {
         &self,
         request: &DispatchV1,
         token: &str,
-        (outcome, model): (&str, &str),
+        completed: &golem_runner::CompletedCheck,
         run_id: &str,
         guard: &OutputGuard,
     ) -> &'static str {
         match self
-            .write_last_result(request, token, (outcome, model), run_id, guard)
+            .write_last_result(request, token, completed, run_id, guard)
             .await
         {
             Ok(true) => "updated",
@@ -896,7 +905,7 @@ impl Github {
         &self,
         request: &DispatchV1,
         token: &str,
-        (outcome, model): (&str, &str),
+        completed: &golem_runner::CompletedCheck,
         run_id: &str,
         guard: &OutputGuard,
     ) -> Result<bool> {
@@ -905,13 +914,16 @@ impl Github {
             .map_err(|_| "invalid clock")?
             .as_secs();
         let mut last = router::LastResult {
-            outcome: outcome.to_owned(),
+            outcome: completed.outcome.clone(),
             login: request.seat_login.clone(),
             provider: request.provider.clone(),
             harness: request.harness.clone(),
-            model: model.to_owned(),
+            model: completed.model.clone(),
             at: router::utc_minute(now),
             run_id: run_id.parse().map_err(|_| "invalid run identity")?,
+            destination: completed
+                .link
+                .map(|link| (request.repository.clone(), link)),
         };
         if !last.valid() {
             "unobserved".clone_into(&mut last.model);
@@ -947,7 +959,9 @@ impl Github {
             .filter(|issue| router::is_dashboard_issue(issue))
             .and_then(|issue| issue.get("body"))
             .and_then(Value::as_str)
-            .and_then(|body| router::dashboard_with_last(body, &request.golem, &last))
+            .and_then(|body| {
+                router::dashboard_with_last(body, &request.repository, &request.golem, &last)
+            })
         else {
             return Ok(false);
         };
@@ -1024,6 +1038,27 @@ fn validate_sha(sha: &str) -> Result<()> {
         return Err("invalid Git object SHA");
     }
     Ok(())
+}
+
+fn published_pull(
+    request: &DispatchV1,
+    published: &Value,
+    updated: Option<std::num::NonZeroU64>,
+) -> Option<router::RunLink> {
+    let number = std::num::NonZeroU64::new(published.get("number")?.as_u64()?)?;
+    if published.pointer("/base/repo/id")?.as_u64() != Some(request.repository_id)
+        || !published
+            .pointer("/base/repo/full_name")?
+            .as_str()?
+            .eq_ignore_ascii_case(&request.repository)
+    {
+        return None;
+    }
+    match updated {
+        Some(expected) if expected == number => Some(router::RunLink::UpdatedPull(number)),
+        Some(_) => None,
+        None => Some(router::RunLink::OpenedPull(number)),
+    }
 }
 
 fn response_sha(value: &Value) -> Result<String> {

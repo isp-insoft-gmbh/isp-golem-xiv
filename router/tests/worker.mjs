@@ -709,9 +709,8 @@ try {
   assert.equal(board.title, 'Golems');
   assert.equal(o.pins[0], board.node_id);
   for (const heading of ['Golems', 'Disabled', 'Talk to golems', 'Seats']) assert.match(board.body, new RegExp(`^## ${heading}$`, 'm'));
-  assert.match(board.body, /^- `hello`: Look around this repository/m);
-  const enabledSection = board.body.split('## Golems\n')[1].split('\n## Disabled\n')[0];
-  assert.deepEqual([...enabledSection.matchAll(/^- `([^`]+)`:/gm)].map(match => match[1]), ['hello']);
+  assert.match(board.body, /^- \[ \] Run `hello`.*\n  · Look around this repository/m);
+  assert.deepEqual([...board.body.matchAll(/^- \[ \] Run `([^`]+)`/gm)].map(match => match[1]), ['hello']);
   assert.doesNotMatch(board.body, /AGENTS|_golems\.md/);
   assert.match(board.body, /^- @member: `anthropic`$/m);
   assert.match(board.body, /^- GONE_PERSON: `openai-codex`$/m, 'seats of people who left are reported');
@@ -1044,24 +1043,45 @@ try {
 // Last results survive push re-renders; run boxes start runs like mentions, on the ticker's seat.
 async function dashboardScenarios(o, push) {
   const board = () => o.issues[0];
-  const lastMarker = '  <!-- golem-last golem=g0 outcome=replied seat=member/anthropic harness=claude model=claude-opus-5-5 at=2026-11-13T10:04Z run=4242 -->';
-  const lastLine = '  Last: replied on member/anthropic, claude, model claude-opus-5-5, 2026-11-13 10:04 UTC, [log](https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/4242)';
-  assert.match(board().body, /^  <!-- golem-last golem=g0 -->\n  Last: never run\n  - \[ \] Run `g0` now <!-- golem-run golem=g0 -->$/m);
-  // What a runner writes after a run; a forged result for another golem is not carried over.
-  board().body = board().body.replace('  <!-- golem-last golem=g0 -->\n  Last: never run', `${lastMarker}\n${lastLine}`)
-    .replace('  <!-- golem-last golem=g1 -->', '  <!-- golem-last golem=g1 outcome=pwned seat=member/anthropic harness=claude model=m at=2026-11-13T10:04Z run=1 -->');
+  const marker = board().body.split('\n')[0];
+  const audit = 'seat=member/anthropic harness=claude model=claude-opus-5-5 at=2026-11-13T10:04Z run=4242';
+  assert.match(board().body, /^- \[ \] Run `g0` <!-- golem-run golem=g0 -->$/m);
+  const boardNumber = board().number;
+  // Seed the previous runner's actual shape with CRLF and a stale tick.
+  const legacy = [
+    marker, '', '## Golems', '', '- `g0`: Task.',
+    `  <!-- golem-last golem=g0 outcome=replied ${audit} -->`,
+    '  Last: replied on member/anthropic, claude, model claude-opus-5-5, 2026-11-13 10:04 UTC, [log](https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/4242)',
+    '  - [x] Run `g0` now <!-- golem-run golem=g0 -->',
+    '- `g1`: Task.', `  <!-- golem-last golem=g1 outcome=pwned ${audit} -->`,
+    '  Last: bogus', '  - [ ] Run `g1` now <!-- golem-run golem=g1 -->', '',
+  ].join('\r\n');
+  board().body = legacy;
   o.golems = new Map([['_golems.md', 'Rules.'], ['g0.md', '---\n---\nTask.'], ['g1.md', '---\n---\nTask.'], ['hello.md', '---\n---\nSay hello.']]);
   const patches = o.patches;
   assert.equal((await deliver('v2-dashboard-rerender', push, true, false, 'push')).status, 200);
   await eventually(() => o.patches === patches + 1, 'dashboard re-rendered after .golems/ change');
-  assert.ok(board().body.includes(`${lastMarker}\n${lastLine}\n  - [ ] Run \`g0\` now`), 'push re-render preserves the last result');
-  assert.ok(board().body.includes('  <!-- golem-last golem=g1 -->\n  Last: never run\n'), 'invalid results are not carried over');
+  assert.equal(board().number, boardNumber, 'migration edits the same pinned issue');
+  assert.ok(board().body.includes(`Last run: replied <!-- golem-last-v2 golem=g0 outcome=replied ${audit} -->`));
+  assert.ok(board().body.includes('Last run: never run <!-- golem-last-v2 golem=g1 -->'), 'invalid results are not carried over');
+  assert.ok(board().body.includes('[private log](https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/4242)'));
   assert.ok(!board().body.includes('`pusher`'));
   const edited = (sender, from, to) => ({action:'edited', sender, repository:{id:150, full_name:onboardRepo}, installation:{id:153964219}, issue:{number:board().number, title:'Golems', user:{login:'isp-golem-xiv[bot]'}, body:to}, changes:{body:{from}}});
   const member = {id:42, login:'member', type:'User'};
-  const tickBox = (body, golem) => body.replace(`  - [ ] Run \`${golem}\` now`, `  - [x] Run \`${golem}\` now`);
+  const tickBox = (body, golem) => body.replace(`- [ ] Run \`${golem}\``, `- [x] Run \`${golem}\``);
   const runs = () => state.queue.filter(r => r.repository === onboardRepo && r.trigger === 'dashboard');
-  const clean = board().body;
+  const sameTarget = `Last run: [updated PR #164](https://github.com/${onboardRepo}/pull/164)`;
+  board().body = board().body
+    .replace(/Last run: replied <!-- golem-last-v2 golem=g0 .* -->/, `Last run: [stale](https://else.invalid) <!-- golem-last-v2 golem=g0 outcome=changed ${audit} updated=${onboardRepo}#164 -->`)
+    .replace('golem-last-v2 golem=g1 -->', `golem-last-v2 golem=g1 outcome=blocked ${audit} check=isp-insoft-gmbh/other#23 -->`);
+  assert.equal((await deliver('v2-dashboard-carry', push, true, false, 'push')).status, 200);
+  await eventually(() => o.patches === patches + 2, 'compact result carried forward');
+  assert.ok(board().body.includes(sameTarget));
+  assert.ok(board().body.includes('Last run: blocked <!-- golem-last-v2 golem=g1'));
+  assert.doesNotMatch(board().body, /else\.invalid|other#23|\/runs\/23\)/);
+  assert.equal((await deliver('v2-dashboard-migration-edit', edited(member, legacy, tickBox(board().body, 'g1')), true, false, 'issues')).status, 200);
+  assert.equal(runs().length, 0, 'migration is not a tick');
+  const clean = board().body.replaceAll('\n', '\r\n');
   // A person ticks a box: GitHub stores the ticked body, then delivers the edit.
   const ticked = tickBox(clean, 'hello');
   board().body = ticked;

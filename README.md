@@ -73,14 +73,14 @@ Golems can also run on a schedule (`schedule: daily`) or on repository events (`
 
 - Eyes on your comment mean the App read it; a rocket means the run started.
 - The `golem/<name>` check shows the outcome, whose seat paid, the harness and model, and a link to the private log.
-- **Golems**, a pinned issue in each repository, lists its golems, their last results and a **Run now** box per golem.
+- **Golems**, a pinned issue in each repository, shows a **Run** box, purpose and last result for each golem you can start there.
 - When something stops a run, the check says why on a `reason:` line; [OPERATIONS.md](OPERATIONS.md) explains each reason.
 
 ## Who pays
 
 | Run started by | Paid by |
 |---|---|
-| your mention or **Run now** | you; without a seat the App tells you how to register one |
+| your mention or a **Run** box | you; without a seat the App tells you how to register one |
 | a schedule, a bot, or CI | the golem's `owner` |
 | an event caused by a member | that member if they have a seat, otherwise the `owner` |
 

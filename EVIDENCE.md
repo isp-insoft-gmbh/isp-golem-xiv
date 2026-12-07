@@ -36,6 +36,35 @@ Two `ci` runs of commit `2ff1fa3` on different Blacksmith machines (run 45377744
 
 New dated proofs go here, newest first.
 
+### 2026-12-07: Compact Golems issue local verification
+
+The pinned Linux workspace test pass inside `cargo run --locked -p x -- ci` ran 226 tests with no failures, including 43 policy tests; the same three opt-in tests remained ignored.
+The source snapshot was byte-compared with the working tree on WSL-native ext4.
+The run confirmed Rust and Cargo 1.99.1, Clippy 0.1.99, LLVM 23.1.1 and cargo-llvm-cov 0.9.2.
+Native and WASM Clippy passed with warnings denied after splitting the policy test without dropping its invalid-result cases, improving empty-list assertions, and shortening the runner's publication function.
+[`router/tests/policy.rs`](router/tests/policy.rs) and its reviewed snapshots cover opened and updated PRs, blocked checks, absent or invalid destinations, literal purpose markup, private seat roster visibility, legacy audit migration and CRLF tick/reset.
+The runner's HTTP-fixture tests cover real response fields (PR number plus target repo ID/name; confirmed check ID), reject cross-repository or missing metadata, and carry a confirmed partial publication through the dashboard PATCH without reusing its response URL.
+`mise run test-worker` exited 0 with the built WASM Worker and real Miniflare SQLite coordinator under WSL, with GitHub mocked.
+The Worker test migrates the same issue, carries a same-target link, rejects a cross-target marker, admits and resets exactly one CRLF human tick, and ignores migration and bot edits.
+The credential workflow remains check-only; the Worker refuses a stale credential checkbox without creating a reservation or check.
+
+Rendered the actual Rust snapshots with GitHub's open-source GFM engine via `cmarkgfm 2025.10.22` and inspected Chromium's local DOM and a mixed-fixture screenshot.
+Before the literal-purpose fix, the focused fixture produced one nested list and dropped the leading hyphen from its visible text.
+After the fix, the same task-list item held exactly one checkbox, zero nested lists, literal `- Review dependencies`, and `Last run`.
+The mixed fixture had five task controls, none under Disabled, two native closed disclosures, and three primary links: opened PR, updated PR and blocked check.
+This does not verify GitHub's live issue checkbox interaction or webhook fields.
+
+The enforcing coverage gate passed: router 98.7% against 98.4%, runner 89.2% against 88.9%, xtask 50.8% against 46.6%.
+The earlier runner measurements (88.5% on the working tree and 88.4% on clean base `310dd8f`) and `map_unwrap_or` lint failures used off-pin Rust 1.100.1, so they are not results for the pinned gate.
+The earlier Windows LLVM profile merge lacked zlib support and yielded no coverage measurement.
+
+With advisory checking enabled, the full local CI command exited 1 after successful coverage, packaging, Worker runtime and dependency source/license/ban checks.
+Cargo Deny reported four advisories against the unchanged lockfile: RUSTSEC-2026-0620, RUSTSEC-2026-0602, RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
+The existing workflow enforces advisories on lockfile-changing pull requests and scheduled runs.
+Remaining dependency-use, workflow, spelling, Markdown and Nu checks passed separately with the necessary Git context in the scratch copy.
+No advisory ignores, contract changes, threshold changes, test exclusions, or workflow pin changes were added.
+No live issue, deployment, release, or seat run was used.
+
 ### 2026-12-05: Credential workflow installation and pre-admission mapping
 
 [Runner v30 integrity](evidence/native-v30-integrity-20261204.json) ties the pinned binary digest to release source `dec004635caadef3c1f7c7463cdca15ce0fcb104`.

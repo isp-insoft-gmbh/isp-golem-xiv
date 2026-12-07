@@ -1,0 +1,64 @@
+---
+source: router/tests/policy.rs
+expression: body
+---
+<!-- isp-golem-xiv kind=dashboard -->
+Golems in this repository, kept current by isp-golem-xiv.
+
+## Golems
+
+Tick a **Run** box to start that golem on your seat.
+
+- [ ] Run `docs` <!-- golem-run golem=docs -->
+  · Check docs for stale examples and broken links. ·
+  Last run: [opened PR #164](https://github.com/isp-insoft-gmbh/isp-golem-xiv-test-fixture/pull/164) <!-- golem-last-v2 golem=docs outcome=changed seat=member/anthropic harness=claude model=observed-model at=2026-11-13T10:04Z run=4242 opened=isp-insoft-gmbh/isp-golem-xiv-test-fixture#164 -->
+- [ ] Run `performance` <!-- golem-run golem=performance -->
+  · Trim repeated work on the hot path. ·
+  Last run: [updated PR #165](https://github.com/isp-insoft-gmbh/isp-golem-xiv-test-fixture/pull/165) <!-- golem-last-v2 golem=performance outcome=changed seat=member/anthropic harness=claude model=observed-model at=2026-11-13T10:04Z run=4242 updated=isp-insoft-gmbh/isp-golem-xiv-test-fixture#165 -->
+- [ ] Run `security` <!-- golem-run golem=security -->
+  · Flag risky dependency changes. ·
+  Last run: [blocked: see check](https://github.com/isp-insoft-gmbh/isp-golem-xiv-test-fixture/runs/74639) <!-- golem-last-v2 golem=security outcome=blocked seat=member/anthropic harness=claude model=observed-model at=2026-11-13T10:04Z run=4242 check=isp-insoft-gmbh/isp-golem-xiv-test-fixture#74639 -->
+- [ ] Run `refactor` <!-- golem-run golem=refactor -->
+  · - Review dependencies ·
+  Last run: changed <!-- golem-last-v2 golem=refactor outcome=changed seat=member/anthropic harness=claude model=observed-model at=2026-11-13T10:04Z run=4243 -->
+- [ ] Run `hello` <!-- golem-run golem=hello -->
+  · Report what you see, including &#60;code&#62; &#38; &#91;links&#93;(https&#58;//else.invalid) &#64;nobody. ·
+  Last run: never run <!-- golem-last-v2 golem=hello -->
+
+<details>
+<summary>Triggers and seats</summary>
+
+- `docs`: mention. Pays: whoever starts it.
+- `performance`: mention; on mon, thu. Pays: whoever starts it; unattended runs @maintainer.
+- `security`: mention; events `pull_request.opened`. Pays: whoever starts it; unattended runs @maintainer.
+- `refactor`: mention. Pays: whoever starts it.
+- `hello`: mention. Pays: whoever starts it.
+
+</details>
+
+<details>
+<summary>Last-run details</summary>
+
+- `docs`: changed on member/anthropic, claude, model `observed-model`, 2026-11-13 10:04 UTC, [private log](https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/4242)
+- `performance`: changed on member/anthropic, claude, model `observed-model`, 2026-11-13 10:04 UTC, [private log](https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/4242)
+- `security`: blocked on member/anthropic, claude, model `observed-model`, 2026-11-13 10:04 UTC, [private log](https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/4242)
+- `refactor`: changed on member/anthropic, claude, model `observed-model`, 2026-11-13 10:04 UTC, [private log](https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/4243)
+- `hello`: never run
+
+</details>
+
+## Disabled
+
+- `credential`: repository credential execution is unavailable
+- `broken`: owner required with triggers or schedule; invalid schedule
+
+## Talk to golems
+
+- `@isp-golem-xiv`: list the golems here and the seat and model each would use for you
+- `@isp-golem-xiv <golem> [instructions]`: run a golem here
+- `@isp-golem-xiv stop`: stop the golem run started here
+- `@isp-golem-xiv seat`: show your seats and link to registration
+
+## Seats
+
+Check your own seat with `@isp-golem-xiv seat`; register one at https://isp-golem-xiv.isp-insoft-gmbh.workers.dev/seats.
