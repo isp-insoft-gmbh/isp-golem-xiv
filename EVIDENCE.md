@@ -24,6 +24,11 @@ The live `mise run accept -- --slice 4 --keep` on deployed `87d2024` (trunk CI 4
 
 ## Current runner
 
+Runner v32 is pinned in ops `10a27ee` with Mise 2026.11.14.
+See the [rollout evidence](#2026-12-07-ordinary-runner-v32-rollout) and [integrity record](evidence/native-v32-integrity-20261207.json).
+
+### Earlier runner evidence
+
 Runner v24 is pinned in ops `0caa920e` with Mise 2026.11.14; its [integrity record](evidence/native-v24-integrity-20261124.json) checks the asset against GitHub's digest, the sidecar and `SHA256SUMS` and finds the embedded image assertion for Mise 2026.11.14 once.
 On it, a Claude Code canary on the Anthropic seat (ops run 45399130383) passed preparation, agent, verification and all five lifecycle markers, and replied with its nonce; on v23, the scheduled `security` golem (ops run 45297866550) published Toktrak pull request #175, and a Pi-on-Codex canary (ops run 45358172251) replied with its nonce.
 The dated detail of these runs is in the log.
@@ -36,12 +41,33 @@ Two `ci` runs of commit `2ff1fa3` on different Blacksmith machines (run 45377744
 
 New dated proofs go here, newest first.
 
+### 2026-12-07: Ordinary runner v32 rollout
+
+[#115](https://github.com/isp-insoft-gmbh/isp-golem-xiv/pull/115) passed hosted CI `47824535782` on reviewed head `dce44ff5f7283bbb1bd1e50f076e31e31b6179c9` and merged at `b0fc1833e3037f27d5fd4031e03e1a9ebf6ff5f5`.
+Trunk CI `47825693484` and deploy `47825693682` passed on that exact source, and `/health` returned its SHA.
+The [v32 integrity record](evidence/native-v32-integrity-20261207.json) ties release run `47828029080`, the tag, the asset, the digest, and the unchanged embedded Mise version to that source.
+
+Private ops #52 changed only the URL and digest of the ordinary runner.
+Exact reviewed head `25022612be401f0a29b1788a3534884dfc85db0d` passed CI `47829728942`; the merged tree at `10a27ee7c6c1489af877b1ab8b9ff73559e2ce97` matched that head.
+The credential workflow blob `7685f1cc3063854827f821e13652ae3f83eff817` and its v30 pin were unchanged.
+Ops trunk CI `47830622151` and image workflow `47830622174` passed on the exact new ops trunk SHA.
+The image workflow verified the binary checksum, logged `golem image: built, cached` and saved its December cache key.
+All five public mirror files were compared byte for byte with that ops tree; the credential workflow was not mirrored.
+
+No-seat identity probe `47830729272` passed Docker and the immutable Actions identity on the exact ops commit, attempt one.
+The credential job was skipped, and the probe log says no credential was requested.
+Only the production environment variable `CREDENTIAL_WORKFLOW_SHA` changed; readback confirmed the full new ops SHA and unchanged seat mapping.
+[Deploy attempt 2](https://github.com/isp-insoft-gmbh/isp-golem-xiv/actions/runs/47825693682/attempts/2) succeeded; `/health` matched the source, and Worker settings confirmed the exact new ops binding, seat mapping present, and no decryption key binding.
+No golem run, profile release, live publication, or v32 cache load was exercised.
+
 ### 2026-12-07: Agent-written commit messages
 
 `runner/src/tests.rs` feeds synthetic Claude, Codex and Pi result records through the writable result parser and host publication path to a GitHub HTTP fixture.
 The fixture checks the exact Git commit message, including whitespace, optional body and trailers, and distinguishes the initial PR title from the commit text.
 Missing, blank, oversized, unsafe and credential-bearing proposals block before Git requests and do not enter replies, check payloads or session excerpts.
 The fixtures register synthetic refreshed and publication credentials after parsing; `runner/src/github_tests.rs` also covers a legacy PR update with no title edit and rejects spoofed titles and ownership markers quoted in report text.
+The pinned native Linux gate used Cargo and rustc 1.99.1 and exited zero with advisories disabled under the unchanged-lockfile policy.
+It passed 228 instrumented workspace tests, including the updated Codex schema test, with the three existing opt-in tests still ignored.
 No provider or target repository was used.
 
 ### 2026-12-07: Compact Golems issue rollout
