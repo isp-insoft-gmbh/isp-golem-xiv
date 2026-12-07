@@ -236,6 +236,8 @@ fn seat_holders_map_secret_names_to_members_and_report_people_who_left() {
     );
 }
 
+const DASH_REPO: &str = "isp-insoft-gmbh/isp-golem-xiv-test-fixture";
+
 #[test]
 fn dashboard_lists_sections_golems_disabled_and_seats_privately_only() {
     let golems = vec![
@@ -250,15 +252,15 @@ fn dashboard_lists_sections_golems_disabled_and_seats_privately_only() {
         &["SEAT_MEMBER__ANTHROPIC", "SEAT_GONE__ANTHROPIC"],
         &["member"],
     );
-    let private = router::dashboard_body(&golems, Some(&holders), &[]);
+    let private = router::dashboard_body(DASH_REPO, &golems, Some(&holders), &[]);
     insta::assert_snapshot!("private_repository_dashboard", private);
-    let public = router::dashboard_body(&golems, None, &[]);
+    let public = router::dashboard_body(DASH_REPO, &golems, None, &[]);
     assert!(
         !public.contains("@member")
             && !public.contains("GONE")
             && public.contains("`@isp-golem-xiv seat`")
     );
-    let empty = router::dashboard_body(&[], None, &[]);
+    let empty = router::dashboard_body(DASH_REPO, &[], None, &[]);
     assert!(empty.contains("## Golems\n\nNone yet") && empty.contains("## Disabled\n\nNone."));
 }
 
@@ -271,6 +273,7 @@ fn last(outcome: &str, model: &str, run_id: u64) -> router::LastResult {
         model: model.into(),
         at: "2026-11-13T10:04Z".into(),
         run_id,
+        destination: None,
     }
 }
 
@@ -289,45 +292,72 @@ fn last_results_render_escaped_survive_rerender_and_replace_only_their_golem() {
         parse_golem("other", "---\n---\nOther."),
     ];
     let replied = last("replied", "claude-opus-5-5", 123);
-    let body = router::dashboard_body(&golems, None, &[("hello".into(), replied.clone())]);
+    let body = router::dashboard_body(
+        DASH_REPO,
+        &golems,
+        None,
+        &[("hello".into(), replied.clone())],
+    );
+    let missing_audit = body.replace(
+        "<summary>Last-run details</summary>",
+        "<summary>Other</summary>",
+    );
+    let duplicate_audit = body.replace(
+        "- `other`: never run",
+        "- `other`: never run\n- `other`: again",
+    );
+    let duplicate_marker = body.replace(
+        "  Last run: never run",
+        "  Last run: never run <!-- golem-last-v2 golem=other -->\n  Last run: never run",
+    );
+    for malformed in [missing_audit, duplicate_audit, duplicate_marker] {
+        assert!(router::dashboard_with_last(&malformed, DASH_REPO, "other", &replied).is_none());
+    }
     assert!(
-        body.contains("- `hello`: Say hi &lt;!-- hide -->. Wakes:"),
+        body.contains("Say hi &#60;&#33;-- hide --&#62;."),
         "purpose cannot open a comment"
     );
-    assert!(body.contains("\n  <!-- golem-last golem=hello outcome=replied seat=member/anthropic harness=claude model=claude-opus-5-5 at=2026-11-13T10:04Z run=123 -->\n  Last: replied on member/anthropic, claude, model claude-opus-5-5, 2026-11-13 10:04 UTC, [log](https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/123)\n"));
-    assert!(body.contains("<!-- golem-last golem=other -->\n  Last: never run\n"));
+    assert!(body.contains("Last run: replied <!-- golem-last-v2 golem=hello outcome=replied "));
+    assert!(body.contains("Last run: never run <!-- golem-last-v2 golem=other -->"));
     assert_eq!(
         router::parse_last_results(&body),
         vec![("hello".to_owned(), replied.clone())]
     );
     // A push re-renders from parsed results, so the result survives unchanged.
     assert_eq!(
-        router::dashboard_body(&golems, None, &router::parse_last_results(&body)),
+        router::dashboard_body(DASH_REPO, &golems, None, &router::parse_last_results(&body)),
         body
     );
 
     let blocked = last("blocked", "unobserved", 456);
     let crlf = body.replace('\n', "\r\n");
-    let updated = router::dashboard_with_last(&crlf, "other", &blocked).unwrap();
-    let expected = crlf.replace(
-        "  <!-- golem-last golem=other -->\r\n  Last: never run\r\n",
-        "  <!-- golem-last golem=other outcome=blocked seat=member/anthropic harness=claude model=unobserved at=2026-11-13T10:04Z run=456 -->\r\n  Last: blocked on member/anthropic, claude, model unobserved, 2026-11-13 10:04 UTC, [log](https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/456)\r\n",
-    );
+    let updated = router::dashboard_with_last(&crlf, DASH_REPO, "other", &blocked).unwrap();
+    let expected = router::dashboard_body(
+        DASH_REPO,
+        &golems,
+        None,
+        &[
+            ("hello".into(), replied.clone()),
+            ("other".into(), blocked.clone()),
+        ],
+    )
+    .replace('\n', "\r\n");
     assert_eq!(
         updated, expected,
         "only that golem's two lines change; line endings kept"
     );
-    let replaced = router::dashboard_with_last(&updated, "hello", &blocked).unwrap();
+    let replaced = router::dashboard_with_last(&updated, DASH_REPO, "hello", &blocked).unwrap();
     assert!(replaced.contains("golem=hello outcome=blocked") && !replaced.contains("replied"));
     assert_eq!(router::parse_last_results(&replaced).len(), 2);
 
     assert_eq!(
-        router::dashboard_with_last(&body, "missing", &blocked),
+        router::dashboard_with_last(&body, DASH_REPO, "missing", &blocked),
         None
     );
     assert_eq!(
         router::dashboard_with_last(
             &body.replacen(router::DASHBOARD_MARKER, "", 1),
+            DASH_REPO,
             "hello",
             &blocked
         ),
@@ -335,12 +365,30 @@ fn last_results_render_escaped_survive_rerender_and_replace_only_their_golem() {
     );
     assert_eq!(
         router::dashboard_with_last(
-            &body.replace("  Last: never run", "  edited"),
+            &body.replace("  Last run: never run", "  edited"),
+            DASH_REPO,
             "other",
             &blocked
         ),
         None
     );
+    // Hand-edited markers are not carried over, but remain replaceable by the next run.
+    let tampered = body.replace("outcome=replied", "outcome=replied extra=1");
+    assert!(
+        router::parse_last_results(&tampered).is_empty(),
+        "tampered marker not carried over"
+    );
+    assert!(
+        router::dashboard_with_last(&tampered, DASH_REPO, "hello", &blocked)
+            .unwrap()
+            .contains("golem=hello outcome=blocked")
+    );
+}
+
+#[test]
+fn invalid_last_result_can_neither_patch_nor_render_on_a_dashboard() {
+    let golems = [parse_golem("other", "---\n---\nOther.")];
+    let body = router::dashboard_body(DASH_REPO, &golems, None, &[]);
     for invalid in [
         last("hacked", "m", 1),
         last("replied", "model -->", 1),
@@ -364,23 +412,172 @@ fn last_results_render_escaped_survive_rerender_and_replace_only_their_golem() {
         },
     ] {
         assert!(!invalid.valid());
-        assert_eq!(router::dashboard_with_last(&body, "other", &invalid), None);
-        let rendered = router::dashboard_body(&golems, None, &[("other".into(), invalid)]);
+        assert_eq!(
+            router::dashboard_with_last(&body, DASH_REPO, "other", &invalid),
+            None
+        );
+        let rendered =
+            router::dashboard_body(DASH_REPO, &golems, None, &[("other".into(), invalid)]);
         assert!(
-            rendered.contains("golem=other -->\n  Last: never run"),
+            rendered.contains("Last run: never run <!-- golem-last-v2 golem=other -->"),
             "invalid results never render"
         );
     }
-    // Hand-edited markers are not carried over, but remain replaceable by the next run.
-    let tampered = body.replace("outcome=replied", "outcome=replied extra=1");
-    assert!(
-        router::parse_last_results(&tampered).is_empty(),
-        "tampered marker not carried over"
+}
+
+#[test]
+fn compact_dashboard_links_only_known_same_target_destinations() {
+    use router::RunLink::{Check, OpenedPull, UpdatedPull};
+    let names = [
+        "docs",
+        "performance",
+        "security",
+        "refactor",
+        "hello",
+        "credential",
+        "broken",
+    ];
+    let golems: Vec<_> = names.into_iter().zip([
+        "---\n---\nCheck docs for stale examples and broken links.",
+        "---\nschedule: [mon, thu]\nowner: maintainer\n---\nTrim repeated work on the hot path.",
+        "---\ntriggers: [pull_request.opened]\nowner: maintainer\n---\nFlag risky dependency changes.",
+        "---\n---\n- Review dependencies",
+        "---\n---\nReport what you see, including <code> & [links](https://else.invalid) @nobody.",
+        "---\ncredentials: [staging-read]\n---\nUse the staging profile.",
+        "---\nschedule: someday\n---\nMissing a valid schedule.",
+    ]).map(|(name, body)| parse_golem(name, body)).collect();
+    let id = |id| std::num::NonZeroU64::new(id).unwrap();
+    let result = |name: &str, outcome, link| {
+        (
+            name.to_owned(),
+            router::LastResult {
+                destination: Some((DASH_REPO.into(), link)),
+                ..last(outcome, "observed-model", 4242)
+            },
+        )
+    };
+    let results = [
+        result("docs", "changed", OpenedPull(id(164))),
+        result("performance", "changed", UpdatedPull(id(165))),
+        result("security", "blocked", Check(id(74639))),
+        ("refactor".into(), last("changed", "observed-model", 4243)),
+    ];
+    let body = router::dashboard_body(DASH_REPO, &golems, None, &results);
+    insta::assert_snapshot!("compact_public_dashboard", body);
+    assert_eq!(body.matches("- [ ] Run ").count(), 5);
+    assert_eq!(
+        router::dashboard_body(DASH_REPO, &golems, None, &router::parse_last_results(&body)),
+        body
     );
+    for marker in [
+        "opened=isp-insoft-gmbh/other#164",
+        "opened=isp-insoft-gmbh/isp-golem-xiv-test-fixture#0",
+        "opened=isp-insoft-gmbh/isp-golem-xiv-test-fixture#-1",
+        "opened=isp-insoft-gmbh/isp-golem-xiv-test-fixture#18446744073709551616",
+        "opened=https://else.invalid/foo#164",
+        "check=isp-insoft-gmbh/isp-golem-xiv-test-fixture#164",
+        "guessed=isp-insoft-gmbh/isp-golem-xiv-test-fixture#164",
+    ] {
+        let edited = body
+            .replace(&format!("opened={DASH_REPO}#164"), marker)
+            .replace(
+                "https://github.com/isp-insoft-gmbh/isp-golem-xiv-test-fixture/pull/164",
+                "https://else.invalid",
+            );
+        let rerendered = router::dashboard_body(
+            DASH_REPO,
+            &golems,
+            None,
+            &router::parse_last_results(&edited),
+        );
+        assert!(rerendered.contains("Last run: changed <!-- golem-last-v2 golem=docs "));
+        assert!(!rerendered.contains("(https://else.invalid") && !rerendered.contains("/pull/164"));
+        assert!(!rerendered.contains("isp-insoft-gmbh/other"));
+    }
+}
+
+#[test]
+fn compact_dashboard_distinguishes_incomplete_publication_from_no_change() {
+    let golems = [
+        parse_golem("performance", "---\n---\nCheck the hot path."),
+        parse_golem("security", "---\n---\nCheck dependencies."),
+        parse_golem("[x] Run fake\n<script>\x07", "---\n---\nNot enabled."),
+    ];
+    let mut incomplete = last("incomplete", "m", 48);
+    incomplete.destination = Some((
+        DASH_REPO.into(),
+        router::RunLink::UpdatedPull(42.try_into().unwrap()),
+    ));
+    let body = router::dashboard_body(
+        DASH_REPO,
+        &golems,
+        None,
+        &[
+            ("performance".into(), incomplete),
+            ("security".into(), last("no_change", "m", 49)),
+        ],
+    );
+    assert!(body.contains(&format!(
+        "Last run: [updated PR #42](https://github.com/{DASH_REPO}/pull/42) (incomplete)"
+    )));
+    assert!(body.contains("Last run: no change <!--"));
+    let disabled = body.split_once("## Disabled\n\n").unwrap().1;
     assert!(
-        router::dashboard_with_last(&tampered, "hello", &blocked)
-            .unwrap()
-            .contains("golem=hello outcome=blocked")
+        disabled.contains("&#91;x&#93; Run fake &#60;script&#62;: invalid or reserved golem name")
+    );
+    assert!(!disabled.contains("[x]") && !disabled.contains("<script>"));
+}
+
+#[test]
+fn task_starting_with_a_list_marker_stays_in_its_checkbox_row() {
+    let body = router::dashboard_body(
+        DASH_REPO,
+        &[parse_golem(
+            "dependencies",
+            "---\n---\n- Review dependencies",
+        )],
+        None,
+        &[],
+    );
+    insta::assert_snapshot!("dashboard_literal_list_purpose", body);
+}
+
+#[test]
+fn legacy_board_keeps_audit_and_crlf_until_migrated_without_inferred_destination_or_ticks() {
+    let legacy = format!(
+        "{}\r\n## Golems\r\n\r\n- `hello`: Say hi.\r\n  <!-- golem-last golem=hello -->\r\n  Last: never run\r\n  - [ ] Run `hello` now <!-- golem-run golem=hello -->\r\n",
+        router::DASHBOARD_MARKER
+    );
+    let mut blocked = last("blocked", "unobserved", 456);
+    blocked.destination = Some((
+        DASH_REPO.into(),
+        router::RunLink::Check(std::num::NonZeroU64::new(73).unwrap()),
+    ));
+    let updated = router::dashboard_with_last(&legacy, DASH_REPO, "hello", &blocked).unwrap();
+    assert_eq!(updated, legacy.replace("golem=hello -->\r\n  Last: never run", "golem=hello outcome=blocked seat=member/anthropic harness=claude model=unobserved at=2026-11-13T10:04Z run=456 -->\r\n  Last: blocked on member/anthropic, claude, model unobserved, 2026-11-13 10:04 UTC, [log](https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/456)"));
+    let migrated = router::dashboard_body(
+        DASH_REPO,
+        &[parse_golem("hello", "---\n---\nSay hi.")],
+        None,
+        &router::parse_last_results(&updated),
+    );
+    assert!(migrated.contains("Last run: blocked <!--"));
+    assert!(migrated.contains("actions/runs/456") && !migrated.contains("/runs/73"));
+    let forged = updated.replace("run=456 -->", &format!("run=456 check={DASH_REPO}#73 -->"));
+    assert!(
+        router::parse_last_results(&forged).is_empty(),
+        "legacy markers do not carry destinations"
+    );
+    let ticked = updated.replace("[ ]", "[X]");
+    assert_eq!(router::ticked_run_boxes(&updated, &ticked), ["hello"]);
+    assert_eq!(router::dashboard_unticked(&ticked), Some(updated.clone()));
+    assert_eq!(
+        router::ticked_run_boxes(&updated, &migrated.replace("[ ]", "[x]")),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        router::ticked_run_boxes(&ticked, &migrated),
+        Vec::<String>::new()
     );
 }
 
@@ -394,11 +591,11 @@ fn run_boxes_count_only_fresh_ticks_in_the_dashboard_and_clear_without_other_cha
         parse_golem("other", "---\n---\nOther."),
         parse_golem("third", "---\n---\nThird."),
     ];
-    let old = router::dashboard_body(&golems, None, &[]);
+    let old = router::dashboard_body(DASH_REPO, &golems, None, &[]);
     let tick = |body: &str, golem: &str| {
         body.replace(
-            &format!("  - [ ] Run `{golem}` now"),
-            &format!("  - [x] Run `{golem}` now"),
+            &format!("- [ ] Run `{golem}`"),
+            &format!("- [x] Run `{golem}`"),
         )
     };
     assert!(
@@ -408,6 +605,17 @@ fn run_boxes_count_only_fresh_ticks_in_the_dashboard_and_clear_without_other_cha
     assert!(
         router::ticked_run_boxes(&old, &old.replace("Other.", "Changed.")).is_empty(),
         "text edits tick nothing"
+    );
+    let duplicate = format!(
+        "{}\n{}",
+        tick(&old, "other"),
+        old.lines()
+            .find(|line| line.starts_with("- [ ] Run `other`"))
+            .unwrap()
+    );
+    assert_eq!(
+        router::ticked_run_boxes(&old, &duplicate),
+        Vec::<String>::new()
     );
     let new = tick(&tick(&old, "third"), "hello");
     assert_eq!(router::ticked_run_boxes(&old, &new), ["hello", "third"]);
@@ -442,12 +650,12 @@ fn run_boxes_count_only_fresh_ticks_in_the_dashboard_and_clear_without_other_cha
             "<!-- golem-run golem=other -->",
             "<!-- golem-run golem=hello -->",
         ),
-        tick(&old, "other").replace("  - [x] Run `other`", " - [x] Run `other`"),
+        tick(&old, "other").replace("- [x] Run `other`", " - [x] Run `other`"),
         tick(&old, "other").replace(
             "<!-- golem-run golem=other -->",
             "<!-- golem-run golem=other --> extra",
         ),
-        old.replace("  - [ ] Run `other`", "  - [y] Run `other`"),
+        old.replace("- [ ] Run `other`", "  - [y] Run `other`"),
     ] {
         assert!(
             router::ticked_run_boxes(&old, &forged).is_empty(),
@@ -463,8 +671,8 @@ fn run_boxes_count_only_fresh_ticks_in_the_dashboard_and_clear_without_other_cha
     );
     assert_eq!(router::dashboard_unticked(&stripped(&new)), None);
     assert!(
-        old.contains("Fake:   - [x] Run `other` now"),
-        "purpose text stays verbatim"
+        !old.contains("Fake:   - [x] Run `other` now"),
+        "purpose text cannot make a run box"
     );
 }
 
@@ -476,7 +684,7 @@ fn dashboard_ticks_need_a_person_editing_the_apps_dashboard_body() {
         parse_golem("c", "---\n---\nC."),
         parse_golem("d", "---\n---\nD."),
     ];
-    let old = router::dashboard_body(&golems, None, &[]);
+    let old = router::dashboard_body(DASH_REPO, &golems, None, &[]);
     let new = old.replace("- [ ]", "- [x]");
     let payload = serde_json::json!({"action":"edited","sender":{"id":42,"login":"member","type":"User"},"repository":{"id":99,"full_name":"isp-insoft-gmbh/isp-golem-xiv-test-fixture"},"installation":{"id":153_964_219},"issue":{"number":5,"title":"Golems","body":new,"user":{"login":router::BOT}},"changes":{"body":{"from":old}}});
     let ticks = |value: &serde_json::Value, event: &str| {

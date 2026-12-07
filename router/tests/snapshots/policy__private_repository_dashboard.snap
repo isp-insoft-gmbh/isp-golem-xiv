@@ -7,14 +7,30 @@ Golems in this repository, kept current by isp-golem-xiv.
 
 ## Golems
 
-- `hello`: Report what you see. Wakes: mention. Pays: whoever starts it. Start: comment `@isp-golem-xiv hello` or tick its run box.
-  <!-- golem-last golem=hello -->
-  Last: never run
-  - [ ] Run `hello` now <!-- golem-run golem=hello -->
-- `nightly`: Tidy. Wakes: mention; events `issues.opened`; daily. Pays: whoever starts it; unattended runs @lead. Start: comment `@isp-golem-xiv nightly` or tick its run box.
-  <!-- golem-last golem=nightly -->
-  Last: never run
-  - [ ] Run `nightly` now <!-- golem-run golem=nightly -->
+Tick a **Run** box to start that golem on your seat.
+
+- [ ] Run `hello` <!-- golem-run golem=hello -->
+  · Report what you see. ·
+  Last run: never run <!-- golem-last-v2 golem=hello -->
+- [ ] Run `nightly` <!-- golem-run golem=nightly -->
+  · Tidy. ·
+  Last run: never run <!-- golem-last-v2 golem=nightly -->
+
+<details>
+<summary>Triggers and seats</summary>
+
+- `hello`: mention. Pays: whoever starts it.
+- `nightly`: mention; events `issues.opened`; daily. Pays: whoever starts it; unattended runs @lead.
+
+</details>
+
+<details>
+<summary>Last-run details</summary>
+
+- `hello`: never run
+- `nightly`: never run
+
+</details>
 
 ## Disabled
 

@@ -357,7 +357,10 @@ async fn publishing_uses_git_objects_nonforce_ref_and_reuses_owned_pull() {
         (201, json!({"sha":new_sha})),
         (200, reference(&sha)),
         (200, json!({})),
-        (200, json!({"html_url":"https://github.com/example/pull/1"})),
+        (
+            200,
+            json!({"number":1,"base":{"repo":{"id":request.repository_id,"full_name":request.repository}},"html_url":"https://else.invalid/1"}),
+        ),
     ]);
     let changes = [
         golem_runner::changes::Change {
@@ -386,7 +389,7 @@ async fn publishing_uses_git_objects_nonforce_ref_and_reuses_owned_pull() {
         model: "observed-model".into(),
         disposition: Some(golem_runner::AgentDisposition::Completed),
     };
-    github
+    let link = github
         .publish_changes(
             &request,
             "write-token",
@@ -398,6 +401,10 @@ async fn publishing_uses_git_objects_nonforce_ref_and_reuses_owned_pull() {
         .await
         .unwrap();
     let seen = seen.join().unwrap();
+    assert_eq!(
+        link,
+        Some(router::RunLink::UpdatedPull(1.try_into().unwrap()))
+    );
     assert_eq!(seen[4].1["content"], "AP8=");
     // A link is a blob holding its target, published with Git's symlink mode.
     assert_eq!(seen[5].1["content"], "ZmlsZQ==");
@@ -442,9 +449,12 @@ async fn first_publication_creates_ref_and_pull_but_default_branch_is_never_writ
         (201, json!({"sha":"e".repeat(40)})),
         (404, json!({})),
         (201, json!({})),
-        (201, json!({"html_url":"https://github.com/example/pull/1"})),
+        (
+            201,
+            json!({"number":43,"base":{"repo":{"id":request.repository_id,"full_name":request.repository}}}),
+        ),
     ]);
-    github
+    let link = github
         .publish_changes(
             &request,
             "token",
@@ -456,6 +466,10 @@ async fn first_publication_creates_ref_and_pull_but_default_branch_is_never_writ
         .await
         .unwrap();
     let seen = seen.join().unwrap();
+    assert_eq!(
+        link,
+        Some(router::RunLink::OpenedPull(43.try_into().unwrap()))
+    );
     assert_eq!(seen[8].1["ref"], "refs/heads/golems/hello");
     assert!(seen[8].0.starts_with("POST "));
     assert_eq!(seen[9].1["base"], "trunk");
@@ -689,7 +703,20 @@ fn dashboard(body: &str) -> Value {
 }
 
 fn dashboard_body() -> String {
-    router::dashboard_body(&[router::parse_golem("hello", "---\n---\nHi.")], None, &[])
+    router::dashboard_body(
+        &request().repository,
+        &[router::parse_golem("hello", "---\n---\nHi.")],
+        None,
+        &[],
+    )
+}
+
+fn completed(outcome: &str, model: &str) -> golem_runner::CompletedCheck {
+    golem_runner::CompletedCheck {
+        outcome: outcome.into(),
+        model: model.into(),
+        link: None,
+    }
 }
 
 #[tokio::test]
@@ -706,7 +733,7 @@ async fn dashboard_last_result_rereads_the_apps_dashboard_and_patches_only_its_g
         .update_dashboard(
             &request,
             "publish-token",
-            ("replied", "claude-opus-5-5"),
+            &completed("replied", "claude-opus-5-5"),
             "4242",
             &OutputGuard::default(),
         )
@@ -751,18 +778,16 @@ async fn dashboard_last_result_rereads_the_apps_dashboard_and_patches_only_its_g
             4242
         )
     );
-    assert!(
-        patched.contains(
-            "[log](https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/4242)"
-        )
-    );
+    assert!(patched.contains(
+        "[private log](https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/4242)"
+    ));
     assert_eq!(
         patched
             .lines()
-            .filter(|line| !line.contains("golem-last") && !line.starts_with("  Last: "))
+            .filter(|line| !line.contains("golem-last") && !line.starts_with("- `hello`: "))
             .collect::<Vec<_>>(),
         body.lines()
-            .filter(|line| !line.contains("golem-last") && !line.starts_with("  Last: "))
+            .filter(|line| !line.contains("golem-last") && !line.starts_with("- `hello`: "))
             .collect::<Vec<_>>(),
         "everything else stays"
     );
@@ -777,7 +802,7 @@ async fn dashboard_last_result_rereads_the_apps_dashboard_and_patches_only_its_g
             .update_dashboard(
                 &request,
                 "token",
-                ("blocked", "model with spaces"),
+                &completed("blocked", "model with spaces"),
                 "7",
                 &OutputGuard::default()
             )
@@ -810,7 +835,10 @@ async fn dashboard_last_result_is_best_effort_not_found_or_failed() {
         (
             vec![
                 (200, json!([dashboard(&body)])),
-                (200, dashboard(&body.replace("golem-last golem=hello", "x"))),
+                (
+                    200,
+                    dashboard(&body.replace("golem-last-v2 golem=hello", "x")),
+                ),
             ],
             "not found",
             2,
@@ -843,7 +871,7 @@ async fn dashboard_last_result_is_best_effort_not_found_or_failed() {
         let (github, seen) = server(responses);
         assert_eq!(
             github
-                .update_dashboard(&request, "token", ("changed", "m"), "1", &guard)
+                .update_dashboard(&request, "token", &completed("changed", "m"), "1", &guard)
                 .await,
             expected
         );
@@ -852,7 +880,13 @@ async fn dashboard_last_result_is_best_effort_not_found_or_failed() {
     let (github, seen) = server(vec![]);
     assert_eq!(
         github
-            .update_dashboard(&request, "token", ("changed", "m"), "not-a-run", &guard)
+            .update_dashboard(
+                &request,
+                "token",
+                &completed("changed", "m"),
+                "not-a-run",
+                &guard
+            )
             .await,
         "failed",
         "invalid inputs never reach GitHub"
@@ -897,6 +931,67 @@ async fn github_feedback(request: &DispatchV1) -> bool {
     feedback
 }
 
+#[test]
+fn response_metadata_never_supplies_a_guessed_or_cross_repository_pull_link() {
+    let request = request();
+    for response in [
+        json!({"html_url":format!("https://github.com/{}/pull/34", request.repository)}),
+        json!({"number":0,"base":{"repo":{"id":request.repository_id,"full_name":request.repository}}}),
+        json!({"number":3,"base":{"repo":{"id":request.repository_id,"full_name":"isp-insoft-gmbh/other"}}}),
+        json!({"number":3,"base":{"repo":{"id":987,"full_name":request.repository}}}),
+    ] {
+        assert_eq!(published_pull(&request, &response, None), None);
+    }
+    let valid = json!({"number":3,"base":{"repo":{"id":request.repository_id,"full_name":request.repository}}});
+    assert_eq!(published_pull(&request, &valid, 4.try_into().ok()), None);
+}
+
+#[tokio::test]
+async fn blocked_dashboard_result_links_the_confirmed_check_not_the_workflow() {
+    let request = request();
+    let body = dashboard_body();
+    let guard = OutputGuard::default();
+    for confirmed in [false, true] {
+        let response_id = if confirmed {
+            request.check_run_id
+        } else {
+            9999
+        };
+        let (github, seen) = server(vec![
+            (
+                200,
+                json!({"id":response_id,"html_url":"https://else.invalid/check"}),
+            ),
+            (200, json!([dashboard(&body)])),
+            (200, dashboard(&body)),
+            (200, json!({})),
+        ]);
+        github
+            .check(&request, "token", "blocked", "m", "4242", &guard)
+            .await
+            .unwrap();
+        let completed = request.published.take().unwrap();
+        assert_eq!(
+            github
+                .update_dashboard(&request, "token", &completed, "4242", &guard)
+                .await,
+            "updated"
+        );
+        let observed = seen.join().unwrap();
+        let rendered = observed[3].1["body"].as_str().unwrap();
+        let summary = rendered
+            .lines()
+            .find(|line| line.starts_with("  Last run:"))
+            .unwrap();
+        let url = format!(
+            "https://github.com/{}/runs/{}",
+            request.repository, request.check_run_id
+        );
+        assert_eq!(summary.contains(&url), confirmed);
+        assert!(!summary.contains("4242)") && !rendered.contains("else.invalid"));
+    }
+}
+
 #[tokio::test]
 async fn only_final_check_updates_record_the_published_outcome() {
     let request = request();
@@ -928,9 +1023,6 @@ async fn only_final_check_updates_record_the_published_outcome() {
         .check(&request, "token", "blocked", "m", "1", &guard)
         .await
         .unwrap();
-    assert_eq!(
-        request.published.take(),
-        Some(("blocked".to_owned(), "m".to_owned()))
-    );
+    assert_eq!(request.published.take(), Some(completed("blocked", "m")));
     assert_eq!(seen.join().unwrap().len(), 5);
 }

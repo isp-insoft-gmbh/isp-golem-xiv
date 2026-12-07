@@ -1,0 +1,43 @@
+---
+source: router/tests/policy.rs
+expression: body
+---
+<!-- isp-golem-xiv kind=dashboard -->
+Golems in this repository, kept current by isp-golem-xiv.
+
+## Golems
+
+Tick a **Run** box to start that golem on your seat.
+
+- [ ] Run `dependencies` <!-- golem-run golem=dependencies -->
+  · - Review dependencies ·
+  Last run: never run <!-- golem-last-v2 golem=dependencies -->
+
+<details>
+<summary>Triggers and seats</summary>
+
+- `dependencies`: mention. Pays: whoever starts it.
+
+</details>
+
+<details>
+<summary>Last-run details</summary>
+
+- `dependencies`: never run
+
+</details>
+
+## Disabled
+
+None.
+
+## Talk to golems
+
+- `@isp-golem-xiv`: list the golems here and the seat and model each would use for you
+- `@isp-golem-xiv <golem> [instructions]`: run a golem here
+- `@isp-golem-xiv stop`: stop the golem run started here
+- `@isp-golem-xiv seat`: show your seats and link to registration
+
+## Seats
+
+Check your own seat with `@isp-golem-xiv seat`; register one at https://isp-golem-xiv.isp-insoft-gmbh.workers.dev/seats.

@@ -81,7 +81,14 @@ pub struct DispatchV1 {
     pub seat_note: std::cell::Cell<Option<&'static str>>,
     /// Final outcome and model of the last completed check update; set by the runner.
     #[serde(skip)]
-    pub published: std::cell::RefCell<Option<(String, String)>>,
+    pub published: std::cell::RefCell<Option<CompletedCheck>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct CompletedCheck {
+    pub outcome: String,
+    pub model: String,
+    pub link: Option<router::RunLink>,
 }
 
 fn identifier(value: &str, maximum: usize) -> bool {

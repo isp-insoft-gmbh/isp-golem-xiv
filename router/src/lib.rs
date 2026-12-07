@@ -719,10 +719,37 @@ pub const OUTCOMES: [&str; 6] = [
     "blocked",
     "stopped",
 ];
-const LAST_PREFIX: &str = "  <!-- golem-last golem=";
-const LAST_LINE: &str = "  Last: ";
+const LEGACY_LAST: &str = "  <!-- golem-last golem=";
+const COMPACT_LAST: &str = " <!-- golem-last-v2 golem=";
+const COMPACT_SUMMARY: &str = "  Last run: ";
+const AUDIT_SUMMARY: &str = "<summary>Last-run details</summary>";
 
-/// A golem's last run as the dashboard shows it; every field is validated before rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunLink {
+    OpenedPull(std::num::NonZeroU64),
+    UpdatedPull(std::num::NonZeroU64),
+    Check(std::num::NonZeroU64),
+}
+
+impl RunLink {
+    fn fields(self) -> (&'static str, &'static str, std::num::NonZeroU64) {
+        match self {
+            Self::OpenedPull(id) => ("opened", "pull", id),
+            Self::UpdatedPull(id) => ("updated", "pull", id),
+            Self::Check(id) => ("check", "runs", id),
+        }
+    }
+
+    /// Build a GitHub URL without copying a response or issue body URL.
+    #[must_use]
+    pub fn url(self, repository: &str) -> Option<String> {
+        let (_, path, id) = self.fields();
+        valid_repository(repository).then(|| format!("https://github.com/{repository}/{path}/{id}"))
+    }
+}
+
+/// A dashboard result. The repository is carried with the destination so a copied marker
+/// cannot link to another repository when the board is rendered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LastResult {
     pub outcome: String,
@@ -732,8 +759,9 @@ pub struct LastResult {
     pub model: String,
     /// UTC minute as `YYYY-MM-DDTHH:MMZ`, see [`utc_minute`].
     pub at: String,
-    /// Ops Actions run id; the only link the dashboard renders.
+    /// Private ops Actions run id, not a check id.
     pub run_id: u64,
+    pub destination: Option<(String, RunLink)>,
 }
 
 fn model_token(model: &str) -> bool {
@@ -790,72 +818,144 @@ impl LastResult {
     }
 }
 
-/// Hidden marker and visible line of a golem's last result; invalid results render as never run.
-fn last_lines(golem: &str, last: Option<&LastResult>) -> [String; 2] {
-    match last.filter(|last| last.valid()) {
-        Some(last) => [
-            format!(
-                "{LAST_PREFIX}{golem} outcome={} seat={}/{} harness={} model={} at={} run={} -->",
-                last.outcome,
-                last.login,
-                last.provider,
-                last.harness,
-                last.model,
-                last.at,
-                last.run_id
-            ),
-            format!(
-                "{LAST_LINE}{} on {}/{}, {}, model {}, {} {} UTC, [log](https://github.com/{OPS}/actions/runs/{})",
-                last.outcome,
-                last.login,
-                last.provider,
-                last.harness,
-                last.model,
-                last.at.get(..10).unwrap_or_default(),
-                last.at.get(11..16).unwrap_or_default(),
-                last.run_id
-            ),
-        ],
-        None => [
-            format!("{LAST_PREFIX}{golem} -->"),
-            format!("{LAST_LINE}never run"),
-        ],
+fn last_marker(prefix: &str, golem: &str, last: Option<&LastResult>, repository: &str) -> String {
+    let Some(last) = last else {
+        return format!("{prefix}{golem} -->");
+    };
+    let destination = last_link(last, repository)
+        .filter(|_| prefix == COMPACT_LAST)
+        .map_or_else(String::new, |link| {
+            let (kind, _, id) = link.fields();
+            format!(" {kind}={repository}#{id}")
+        });
+    format!(
+        "{prefix}{golem} outcome={} seat={}/{} harness={} model={} at={} run={}{destination} -->",
+        last.outcome, last.login, last.provider, last.harness, last.model, last.at, last.run_id
+    )
+}
+
+fn last_link(last: &LastResult, repository: &str) -> Option<RunLink> {
+    let (target, link) = last.destination.as_ref()?;
+    (target == repository
+        && valid_repository(repository)
+        && match link {
+            RunLink::OpenedPull(_) | RunLink::UpdatedPull(_) => {
+                matches!(last.outcome.as_str(), "changed" | "incomplete")
+            }
+            RunLink::Check(_) => last.outcome == "blocked",
+        })
+    .then_some(*link)
+}
+
+fn last_summary(last: Option<&LastResult>, repository: &str) -> String {
+    let Some(last) = last else {
+        return "never run".into();
+    };
+    let outcome = match last.outcome.as_str() {
+        "no_change" => "no change",
+        other => other,
+    };
+    match last_link(last, repository).and_then(|link| Some((link, link.url(repository)?))) {
+        Some((RunLink::OpenedPull(id), url)) => format!(
+            "[opened PR #{id}]({url}){}",
+            if outcome == "incomplete" {
+                " (incomplete)"
+            } else {
+                ""
+            }
+        ),
+        Some((RunLink::UpdatedPull(id), url)) => format!(
+            "[updated PR #{id}]({url}){}",
+            if outcome == "incomplete" {
+                " (incomplete)"
+            } else {
+                ""
+            }
+        ),
+        Some((RunLink::Check(_), url)) => format!("[blocked: see check]({url})"),
+        None => outcome.into(),
     }
 }
 
-/// A last-result marker line: its golem, and its result when present and valid.
-fn parse_last(line: &str) -> Option<(&str, Option<LastResult>)> {
-    let rest = line.strip_prefix(LAST_PREFIX)?.strip_suffix(" -->")?;
-    let mut parts = rest.split(' ');
-    let golem = parts.next().filter(|golem| valid_golem_name(golem))?;
-    let fields: Vec<&str> = parts.collect();
-    if fields.is_empty() {
-        return Some((golem, None));
-    }
-    Some((golem, last_fields(&fields).filter(LastResult::valid)))
+fn last_audit(last: Option<&LastResult>, compact: bool) -> String {
+    let Some(last) = last else {
+        return "never run".into();
+    };
+    let (model, log) = if compact {
+        (format!("`{}`", last.model), "private log")
+    } else {
+        (last.model.clone(), "log")
+    };
+    format!(
+        "{} on {}/{}, {}, model {model}, {} {} UTC, [{log}](https://github.com/{OPS}/actions/runs/{})",
+        last.outcome,
+        last.login,
+        last.provider,
+        last.harness,
+        last.at.get(..10).unwrap_or_default(),
+        last.at.get(11..16).unwrap_or_default(),
+        last.run_id
+    )
 }
 
-fn last_fields(fields: &[&str]) -> Option<LastResult> {
-    let [outcome, seat, harness, model, at, run] = fields else {
+/// Marker cache, not audit authority. Never reuse issue-supplied Markdown.
+fn parse_last(line: &str) -> Option<(&str, &str, Option<LastResult>)> {
+    let (prefix, rest) = if let Some(summary) = line.strip_prefix(COMPACT_SUMMARY) {
+        (COMPACT_LAST, summary.rsplit_once(COMPACT_LAST)?.1)
+    } else {
+        (LEGACY_LAST, line.strip_prefix(LEGACY_LAST)?)
+    };
+    let rest = rest.strip_suffix(" -->")?;
+    let (golem, fields) = rest.split_once(' ').unwrap_or((rest, ""));
+    if !valid_golem_name(golem) {
         return None;
+    }
+    Some((
+        golem,
+        prefix,
+        last_fields(fields, prefix == COMPACT_LAST).filter(LastResult::valid),
+    ))
+}
+
+fn last_fields(fields: &str, compact: bool) -> Option<LastResult> {
+    let mut fields = fields.split(' ');
+    let outcome = fields.next()?.strip_prefix("outcome=")?;
+    let (login, provider) = fields.next()?.strip_prefix("seat=")?.split_once('/')?;
+    let harness = fields.next()?.strip_prefix("harness=")?;
+    let model = fields.next()?.strip_prefix("model=")?;
+    let at = fields.next()?.strip_prefix("at=")?;
+    let run_id = fields.next()?.strip_prefix("run=")?.parse().ok()?;
+    let destination = match (fields.next(), fields.next()) {
+        (None, None) => None,
+        (Some(field), None) if compact => parse_last_link(field),
+        _ => return None,
     };
-    let value = |field: &str, key: &str| {
-        field
-            .strip_prefix(key)?
-            .strip_prefix('=')
-            .map(str::to_owned)
-    };
-    let seat = value(seat, "seat")?;
-    let (login, provider) = seat.split_once('/')?;
     Some(LastResult {
-        outcome: value(outcome, "outcome")?,
-        login: login.to_owned(),
-        provider: provider.to_owned(),
-        harness: value(harness, "harness")?,
-        model: value(model, "model")?,
-        at: value(at, "at")?,
-        run_id: value(run, "run")?.parse().ok()?,
+        outcome: outcome.into(),
+        login: login.into(),
+        provider: provider.into(),
+        harness: harness.into(),
+        model: model.into(),
+        at: at.into(),
+        run_id,
+        destination,
     })
+}
+
+fn parse_last_link(field: &str) -> Option<(String, RunLink)> {
+    let (kind, target) = field.split_once('=')?;
+    let (repository, id) = target.split_once('#')?;
+    if !valid_repository(repository) || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let id = id.parse().ok()?;
+    let link = match kind {
+        "opened" => RunLink::OpenedPull(id),
+        "updated" => RunLink::UpdatedPull(id),
+        "check" => RunLink::Check(id),
+        _ => return None,
+    };
+    Some((repository.into(), link))
 }
 
 /// Valid last results carried by an existing dashboard's markers, first per golem.
@@ -866,7 +966,7 @@ pub fn parse_last_results(body: &str) -> Vec<(String, LastResult)> {
         return results;
     }
     for line in body.lines() {
-        if let Some((golem, Some(last))) = parse_last(line)
+        if let Some((golem, _, Some(last))) = parse_last(line)
             && !results.iter().any(|(name, _)| name == golem)
         {
             results.push((golem.to_owned(), last));
@@ -875,84 +975,120 @@ pub fn parse_last_results(body: &str) -> Vec<(String, LastResult)> {
     results
 }
 
-/// Replace exactly `golem`'s marker and last-result line, keeping every other byte;
-/// `None` without a dashboard, that golem's marker, or a valid result.
+/// Patch only a golem's result and audit lines, retaining the board's format and line endings.
 #[must_use]
-pub fn dashboard_with_last(body: &str, golem: &str, last: &LastResult) -> Option<String> {
+pub fn dashboard_with_last(
+    body: &str,
+    repository: &str,
+    golem: &str,
+    last: &LastResult,
+) -> Option<String> {
     if !body.starts_with(DASHBOARD_MARKER) || !valid_golem_name(golem) || !last.valid() {
         return None;
     }
-    let lines: Vec<&str> = body.split('\n').collect();
-    let index = lines.iter().position(|line| {
-        parse_last(line.trim_end_matches('\r')).is_some_and(|(name, _)| name == golem)
-    })?;
-    lines
-        .get(index + 1)
-        .filter(|line| line.starts_with(LAST_LINE))?;
-    let [marker, visible] = last_lines(golem, Some(last));
-    Some(
-        lines
-            .iter()
-            .enumerate()
-            .map(|(position, line)| {
-                let ending = if line.ends_with('\r') { "\r" } else { "" };
-                if position == index {
-                    format!("{marker}{ending}")
-                } else if position == index + 1 {
-                    format!("{visible}{ending}")
-                } else {
-                    (*line).to_owned()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
+    let mut lines: Vec<String> = body.split('\n').map(str::to_owned).collect();
+    let mut markers = lines.iter().enumerate().filter_map(|(index, line)| {
+        let (name, prefix, _) = parse_last(line.trim_end_matches('\r'))?;
+        (name == golem).then_some((index, prefix))
+    });
+    let (index, prefix) = markers.next()?;
+    if markers.next().is_some() {
+        return None;
+    }
+    let marker = last_marker(prefix, golem, Some(last), repository);
+    if prefix == COMPACT_LAST {
+        let audit = lines.get_mut(audit_line_index(body, golem)?)?;
+        replace_line(audit, audit_line(golem, Some(last)));
+        replace_line(
+            lines.get_mut(index)?,
+            format!(
+                "{COMPACT_SUMMARY}{}{marker}",
+                last_summary(Some(last), repository)
+            ),
+        );
+    } else {
+        // Old routers must be able to carry the original marker forward.
+        let visible = lines
+            .get_mut(index + 1)
+            .filter(|line| line.starts_with("  Last: "))?;
+        replace_line(
+            visible,
+            format!("  Last: {}", last_audit(Some(last), false)),
+        );
+        replace_line(lines.get_mut(index)?, marker);
+    }
+    Some(lines.join("\n"))
 }
 
-fn run_box(golem: &str, ticked: bool) -> String {
-    format!(
-        "  - [{}] Run `{golem}` now <!-- golem-run golem={golem} -->",
-        if ticked { 'x' } else { ' ' }
-    )
+fn replace_line(line: &mut String, mut text: String) {
+    if line.ends_with('\r') {
+        text.push('\r');
+    }
+    *line = text;
 }
 
-/// A run box line exactly as rendered, ticked or not.
-fn parse_run_box(line: &str) -> Option<(&str, bool)> {
-    let rest = line.strip_prefix("  - [")?;
+fn audit_line_index(body: &str, golem: &str) -> Option<usize> {
+    let label = format!("- `{golem}`: ");
+    let mut matches = body
+        .lines()
+        .enumerate()
+        .skip_while(|(_, line)| *line != AUDIT_SUMMARY)
+        .take_while(|(_, line)| *line != "</details>")
+        .filter_map(|(index, line)| line.starts_with(&label).then_some(index));
+    let index = matches.next()?;
+    matches.next().is_none().then_some(index)
+}
+
+fn run_box(golem: &str) -> String {
+    format!("- [ ] Run `{golem}` <!-- golem-run golem={golem} -->")
+}
+
+/// Recognize both layouts, but only count transitions within the same layout.
+fn parse_run_box(line: &str) -> Option<(&str, bool, bool)> {
+    let (legacy, rest) = line
+        .strip_prefix("  ")
+        .map_or((false, line), |rest| (true, rest));
+    let rest = rest.strip_prefix("- [")?;
     let ticked = match rest.get(..1)? {
         " " => false,
         "x" | "X" => true,
         _ => return None,
     };
     let (golem, rest) = rest.get(1..)?.strip_prefix("] Run `")?.split_once('`')?;
-    (valid_golem_name(golem) && rest == format!(" now <!-- golem-run golem={golem} -->"))
-        .then_some((golem, ticked))
+    let suffix = if legacy {
+        rest.strip_prefix(" now")?
+    } else {
+        rest
+    };
+    (valid_golem_name(golem) && suffix == format!(" <!-- golem-run golem={golem} -->"))
+        .then_some((golem, ticked, legacy))
 }
 
-fn first_box(body: &str, golem: &str) -> Option<bool> {
-    body.lines()
+fn unique_box(body: &str, golem: &str) -> Option<(bool, bool)> {
+    let mut boxes = body
+        .lines()
         .filter_map(parse_run_box)
-        .find(|(name, _)| *name == golem)
-        .map(|(_, ticked)| ticked)
+        .filter(|(name, _, _)| *name == golem);
+    let (_, ticked, legacy) = boxes.next()?;
+    boxes.next().is_none().then_some((ticked, legacy))
 }
 
 /// Golems whose run box changed from unticked to ticked between two dashboard bodies,
 /// in the new body's order; any other edit is ignored.
 #[must_use]
 pub fn ticked_run_boxes(old: &str, new: &str) -> Vec<String> {
-    let mut ticked: Vec<String> = Vec::new();
     if !old.starts_with(DASHBOARD_MARKER) || !new.starts_with(DASHBOARD_MARKER) {
-        return ticked;
+        return Vec::new();
     }
-    for (golem, _) in new.lines().filter_map(parse_run_box) {
-        if !ticked.iter().any(|name| name == golem)
-            && first_box(new, golem) == Some(true)
-            && first_box(old, golem) == Some(false)
-        {
-            ticked.push(golem.to_owned());
-        }
-    }
-    ticked
+    new.lines()
+        .filter_map(parse_run_box)
+        .filter(|&(golem, ticked, legacy)| {
+            ticked
+                && unique_box(new, golem) == Some((true, legacy))
+                && unique_box(old, golem) == Some((false, legacy))
+        })
+        .map(|(golem, _, _)| golem.to_owned())
+        .collect()
 }
 
 /// The dashboard with every ticked run box cleared, everything else kept; `None` if none was ticked.
@@ -965,13 +1101,11 @@ pub fn dashboard_unticked(body: &str) -> Option<String> {
     let text = body
         .split('\n')
         .map(|line| {
-            let content = line.trim_end_matches('\r');
-            match parse_run_box(content) {
-                Some((golem, true)) => {
-                    changed = true;
-                    run_box(golem, false) + line.get(content.len()..).unwrap_or_default()
-                }
-                _ => line.to_owned(),
+            if let Some((_, true, _)) = parse_run_box(line.trim_end_matches('\r')) {
+                changed = true;
+                line.replacen(['x', 'X'], " ", 1)
+            } else {
+                line.to_owned()
             }
         })
         .collect::<Vec<_>>()
@@ -1016,36 +1150,101 @@ pub fn dashboard_refusal(login: &str, reason: &str, golems: &[String]) -> String
     )
 }
 
-/// An enabled golem's dashboard entry: summary, last-result marker and line, run box.
-fn golem_lines(golem: &Golem, results: &[(String, LastResult)]) -> [String; 4] {
-    let pays = golem.frontmatter.owner.as_deref().map_or_else(
-        || "whoever starts it".to_owned(),
-        |owner| format!("whoever starts it; unattended runs @{owner}"),
-    );
-    let previous = results
-        .iter()
-        .find(|(name, _)| *name == golem.name)
-        .map(|(_, last)| last);
-    let [marker, visible] = last_lines(&golem.name, previous);
-    [
-        // An unescaped `<!--` in a purpose would hide the markers and run box below it.
-        format!(
-            "- `{}`: {} Wakes: {}. Pays: {pays}. Start: comment `@isp-golem-xiv {}` or tick its run box.",
-            golem.name,
-            golem.purpose.replace('<', "&lt;"),
-            wakes(&golem.frontmatter),
-            golem.name
-        ),
-        marker,
-        visible,
-        run_box(&golem.name, false),
-    ]
+fn dashboard_text(text: &str) -> String {
+    text.trim()
+        .chars()
+        .map(|c| match c {
+            '\r' | '\n' => " ".into(),
+            c if c.is_control() => String::new(),
+            // Entity escapes also stop task text from supplying autolinks or mentions.
+            '&' | '<' | '>' | '@' | ':' | '[' | ']' | '`' | '*' | '_' | '~' | '\\' | '!' | '#' => {
+                format!("&#{};", u32::from(c))
+            }
+            _ => c.to_string(),
+        })
+        .collect::<String>()
+        .replace("www.", "www&#46;")
 }
 
-/// The pinned dashboard issue; `holders` is `None` in public repositories, `last` carries
-/// results parsed from the current dashboard so re-rendering preserves them.
+fn audit_line(golem: &str, last: Option<&LastResult>) -> String {
+    format!("- `{golem}`: {}", last_audit(last, true))
+}
+
+fn dashboard_rows(
+    lines: &mut Vec<String>,
+    repository: &str,
+    golems: &[Golem],
+    results: &[(String, LastResult)],
+) {
+    let available: Vec<_> = golems.iter().filter(|g| g.errors.is_empty()).collect();
+    let previous = |golem: &Golem| {
+        results
+            .iter()
+            .find(|(name, _)| *name == golem.name)
+            .map(|(_, last)| last)
+            .filter(|last| last.valid())
+    };
+    if available.is_empty() {
+        lines.push("None yet; add one to `.golems/`.".into());
+    } else {
+        lines.extend([
+            "Tick a **Run** box to start that golem on your seat.".into(),
+            String::new(),
+        ]);
+    }
+    for golem in &available {
+        let last = previous(golem);
+        lines.extend([
+            run_box(&golem.name),
+            // A fixed prefix keeps a Markdown list marker in the purpose literal.
+            format!("  · {} ·", dashboard_text(&golem.purpose)),
+            format!(
+                "{COMPACT_SUMMARY}{}{}",
+                last_summary(last, repository),
+                last_marker(COMPACT_LAST, &golem.name, last, repository)
+            ),
+        ]);
+    }
+
+    if !available.is_empty() {
+        lines.extend([
+            String::new(),
+            "<details>".into(),
+            "<summary>Triggers and seats</summary>".into(),
+            String::new(),
+        ]);
+        for golem in &available {
+            let wakes = wakes(&golem.frontmatter);
+            let unattended = golem
+                .frontmatter
+                .owner
+                .as_ref()
+                .map_or_else(String::new, |owner| format!("; unattended runs @{owner}"));
+            lines.push(format!(
+                "- `{}`: {wakes}. Pays: whoever starts it{unattended}.",
+                golem.name
+            ));
+        }
+        lines.extend([String::new(), "</details>".into()]);
+        lines.extend([
+            String::new(),
+            "<details>".into(),
+            AUDIT_SUMMARY.into(),
+            String::new(),
+        ]);
+        lines.extend(
+            available
+                .iter()
+                .map(|golem| audit_line(&golem.name, previous(golem))),
+        );
+        lines.extend([String::new(), "</details>".into()]);
+    }
+}
+
+/// The pinned issue. Only the trusted target repository is used to construct result links.
 #[must_use]
 pub fn dashboard_body(
+    repository: &str,
     golems: &[Golem],
     holders: Option<&SeatHolders>,
     results: &[(String, LastResult)],
@@ -1057,20 +1256,21 @@ pub fn dashboard_body(
         "## Golems".to_owned(),
         String::new(),
     ];
-    let enabled: Vec<_> = golems.iter().filter(|g| g.errors.is_empty()).collect();
-    if enabled.is_empty() {
-        lines.push("None yet; add one to `.golems/`.".into());
-    }
-    for golem in enabled {
-        lines.extend(golem_lines(golem, results));
-    }
+    dashboard_rows(&mut lines, repository, golems, results);
+
     lines.extend([String::new(), "## Disabled".to_owned(), String::new()]);
-    let disabled: Vec<_> = golems.iter().filter(|g| !g.errors.is_empty()).collect();
-    if disabled.is_empty() {
+    let mut disabled = golems.iter().filter(|g| !g.errors.is_empty()).peekable();
+    if disabled.peek().is_none() {
         lines.push("None.".into());
     }
     for golem in disabled {
-        lines.push(format!("- `{}`: {}", golem.name, golem.errors.join("; ")));
+        let name = if valid_golem_name(&golem.name) {
+            format!("`{}`", golem.name)
+        } else {
+            dashboard_text(&golem.name)
+        };
+        let reason = dashboard_text(&golem.errors.join("; "));
+        lines.push(format!("- {name}: {reason}"));
     }
     lines.extend([
         String::new(),

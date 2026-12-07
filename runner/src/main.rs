@@ -461,16 +461,10 @@ impl RunContext<'_> {
             }
             let token = token?;
             // Only after a final check; never alters the outcome or queue completion.
-            if let Some((final_outcome, model)) = self.request.published.take() {
+            if let Some(completed) = self.request.published.take() {
                 let status = self
                     .github
-                    .update_dashboard(
-                        self.request,
-                        &token,
-                        (&final_outcome, &model),
-                        self.run_id,
-                        guard,
-                    )
+                    .update_dashboard(self.request, &token, &completed, self.run_id, guard)
                     .await;
                 println!("golem dashboard: {status}");
             }
@@ -769,6 +763,7 @@ impl RunContext<'_> {
         };
         let mut text = result.output.text.clone();
         let outcome = writable_outcome(result.timed_out, changes.is_empty(), feedback);
+        let mut published_pull = None;
         if !changes.is_empty() {
             println!("golem phase: publication");
             match self
@@ -783,10 +778,7 @@ impl RunContext<'_> {
                 )
                 .await
             {
-                Ok(url) => {
-                    text.push_str("\n\nPull request: ");
-                    text.push_str(&url);
-                }
+                Ok(link) => published_pull = link,
                 Err(error) => {
                     let _reported = self
                         .report_blocked(token, error, None, model, guard, approved_reply)
@@ -795,6 +787,9 @@ impl RunContext<'_> {
                     return Err(error);
                 }
             }
+        }
+        if let Some(url) = published_pull.and_then(|link| link.url(&self.request.repository)) {
+            text.extend(["\n\nPull request: ", url.as_str()]);
         }
         let reply = if feedback {
             self.github.reply(self.request, token, &text, guard).await
@@ -813,6 +808,11 @@ impl RunContext<'_> {
                 guard,
             )
             .await;
+        if check.is_ok()
+            && let Some(completed) = self.request.published.borrow_mut().as_mut()
+        {
+            completed.link = published_pull;
+        }
         reply?;
         check?;
         if feedback && !result.timed_out {

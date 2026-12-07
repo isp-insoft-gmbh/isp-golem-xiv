@@ -1100,7 +1100,7 @@ async fn update_dashboard(
             .and_then(Value::as_str)
             .unwrap_or_default(),
     );
-    let body = crate::dashboard_body(golems, holders.as_ref(), &last);
+    let body = crate::dashboard_body(repository, golems, holders.as_ref(), &last);
     if let Some(issue) = existing {
         if issue.get("body").and_then(Value::as_str) == Some(body.as_str()) {
             return Ok(());

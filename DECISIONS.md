@@ -232,10 +232,11 @@ Log: 2026-11-11 "Onboarding and dashboard on push"
 
 ### Each golem's last result lives in a validated marker
 
-A hidden marker holds `outcome`, `seat=<login>/<provider>`, `harness`, `model`, `at` and the ops run id, validated on render and parse; the visible `Last:` line derives from it.
-Invalid or hand-edited markers render as "never run", re-renders keep valid ones, and purposes escape `<` so they cannot open an HTML comment.
+A hidden marker holds validated audit fields and can carry a typed, same-target PR number or check ID for the visible result.
+Legacy markers preserve the audit but cannot supply a destination.
+Markers are an editable display cache, not outcome authority; visible Markdown is rebuilt rather than copied from markers or old result text.
 
-Log: 2026-11-13 "Dashboard last result and run boxes"
+Log: 2026-12-07 "Compact Golems issue"; 2026-11-13 "Dashboard last result and run boxes"
 
 ### The runner updates the dashboard after a run
 
@@ -683,7 +684,8 @@ Log: 2026-11-12 "Harnesses run the repository's own configuration"
 ### Dashboard gaps
 
 Concurrent first pushes could create two dashboards; coordinator-only outcomes and the disabled v1 protocol do not update it, and coordinator-written stopped or blocked summaries lack the fallback line.
-Whether a web-interface tick delivers `changes.body.from`, and whether nested task-list boxes stay clickable, needs a live tick.
+The compact issue uses top-level task-list boxes.
+Actual GitHub issue click handling and delivery of `changes.body.from` still need a separately approved live tick.
 
 Log: 2026-11-11 "Onboarding and dashboard on push"; 2026-11-13 "Dashboard last result and run boxes"; 2026-11-11 "Seat fallback runs on a `pi` harness"
 
@@ -710,6 +712,14 @@ Log: 2026-11-20 "One definition per scan bound; ignored outputs never publish"
 ## Log
 
 New dated entries go here, newest first.
+
+### 2026-12-07: Compact Golems issue
+
+Keep the existing pinned Markdown issue with one top-level run box per dashboard-startable golem.
+Collapse triggers, schedules and unattended payers together, and put the existing last-run audit in its own disclosure.
+Show a fixed GitHub URL for a recorded same-target PR or blocked check, never a guessed historical destination or agent-provided URL.
+Accept legacy boxes and result markers, but never start a run from a layout conversion.
+Keep the credential workflow's check-only publication boundary and exact ops-trunk OIDC pin.
 
 ### 2026-12-05: Credential environment authorizes unattended jobs without reviewers
 

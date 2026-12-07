@@ -201,10 +201,17 @@ When `.golems/` lands, `isp-golem-xiv` opens and pins the issue **Golems** and k
 
 | Section | Content |
 |---|---|
-| Golems | purpose, when it wakes, who pays, last outcome with the seat and model used, a run box for golems people may start |
-| Disabled | golems with invalid frontmatter and the reason |
+| Golems | one **Run** box per golem you can start here, a short purpose, and the last result |
+| Disabled | golems that cannot start here, with the reason and no run box |
 | Talk to golems | the mention commands |
 | Seats | in private repositories: people who registered a seat and their providers, plus seats of people who left the organization; in public repositories only how to check your own seat |
+
+Tick a **Run** box to start that golem on your own seat.
+Open **Triggers and seats** for event triggers, schedules and who pays for unattended runs.
+**Last run** links to the pull request actually opened or updated, or to the target check for a blocked run, when that destination is known.
+A result without a known destination is plain text; historical results are not backfilled.
+Open **Last-run details** for the last ordinary runner result's paying seat, harness, model, UTC time and private log link.
+Credential-backed golems appear under **Disabled** for issue-based runs; their separate workflow records status in the target check only.
 
 ### Mentions
 

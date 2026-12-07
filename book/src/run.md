@@ -9,7 +9,8 @@ Which columns are included when I export an empty list?
 
 A bare `@isp-golem-xiv` lists the golems available in the repository.
 `@isp-golem-xiv seat` shows your providers and the registration link.
-You can also tick **Run now** for a golem in the pinned **Golems** issue; the App clears the box after handling it.
+Tick a **Run** box in the pinned **Golems** issue to start that golem on your seat.
+The App clears the box after handling it.
 
 ## Follow a run
 
@@ -17,6 +18,9 @@ Eyes mean the App saw the mention; a rocket means it dispatched the run.
 Runs on the same seat or for the same golem in the same repository wait rather than overlap.
 The `golem/<name>` check shows who pays, which harness and model ran, the budget, and the outcome.
 A golem can reply in the thread or publish verified changes on its own branch and pull request.
+On the pinned issue, **Last run** links to the actual pull request opened or updated, or the target check for a blocked run, when known.
+Open **Triggers and seats** for schedules, events and unattended payers.
+Open **Last-run details** for the paying seat, harness, model, UTC time and private log link.
 
 To request cancellation, comment `@isp-golem-xiv stop` in the run's thread.
 The runner handles the stop after preparation; an acknowledgement does not mean the run has ended.

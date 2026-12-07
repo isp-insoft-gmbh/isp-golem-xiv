@@ -18,11 +18,11 @@ Register a fresh one if it expires or is revoked; the dashboard cannot warn befo
 
 | Trigger | Seat holder |
 | --- | --- |
-| Mention or **Run now** by an organization member | That member; without a seat the run is refused. |
+| Mention or a **Run** box ticked by an organization member | That member; without a seat the run is refused. |
 | Event caused by an organization member | That member if they have a seat, otherwise the golem's owner. |
 | Schedule, bot, or CI | The golem's owner. |
 
-Only organization members can hold seats or start a golem by mention or **Run now**.
+Only organization members can hold seats or start a golem by mention or a **Run** box.
 You are responsible for using your subscription within its provider's terms.
 
 ## Which provider runs
