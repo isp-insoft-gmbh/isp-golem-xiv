@@ -36,6 +36,24 @@ Two `ci` runs of commit `2ff1fa3` on different Blacksmith machines (run 45377744
 
 New dated proofs go here, newest first.
 
+### 2026-12-07: Compact Golems issue rollout
+
+[#113](https://github.com/isp-insoft-gmbh/isp-golem-xiv/pull/113) merged at `0c1d4086542d566f28953926ef68bd9270a34375`; trunk CI `47809307889` and deploy `47809307932` passed, and `/health` returned that SHA.
+The [v31 integrity record](evidence/native-v31-integrity-20261207.json) ties release run `47811543638` and the downloaded binary's digest to that source.
+
+Private ops #51 changed only the ordinary pin in `.github/workflows/runner.yml`; exact PR head `67fd78fda18d0e3d32feac27dc2f2e8e61706ea4` passed CI `47813091442` and had no unresolved reviews.
+The prior ops trunk matched the approved credential SHA `45ae46b2b2522cd48ed4a665e52f061ed48ea89c`.
+The merged tree at `72093857fd4534685a217cb3575a519ea27f9ee5` matched the reviewed PR tree; the credential workflow blob `7685f1cc3063854827f821e13652ae3f83eff817` and its v30 pin were unchanged.
+Ops trunk CI `47813686743` and image workflow `47813686871` passed on that exact SHA.
+The image workflow verified the binary checksum, reported `golem image: built, cached` and saved the cache key for December 2026.
+That proves cache warming, not a live v31 golem loading the cache.
+
+Identity probe `47814171909` passed on the exact new ops trunk SHA, attempt 1; Docker and the immutable Actions identity passed, and the credential job was skipped.
+The probe logged that no credential was requested.
+Only the production GitHub variable `CREDENTIAL_WORKFLOW_SHA` was changed, from the old approved commit to the new ops trunk SHA; readback confirmed the SHA and unchanged seat mapping.
+All five public ops mirror files were compared byte for byte with that ops tree; the credential workflow is not part of the mirror.
+No target issue was edited and no seat was used; a live checkbox delivery, v31 run and credential release were not tested.
+
 ### 2026-12-07: Compact Golems issue local verification
 
 The pinned Linux workspace test pass inside `cargo run --locked -p x -- ci` ran 226 tests with no failures, including 43 policy tests; the same three opt-in tests remained ignored.

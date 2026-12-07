@@ -5,14 +5,17 @@ Current state for whoever continues; decisions are in [DECISIONS.md](DECISIONS.m
 ## Where things stand (2026-12-04)
 
 - **All four slices accepted**; the last full run passed 47 of 47 gates on 2026-11-23 ([EVIDENCE.md](EVIDENCE.md#acceptance)).
-- **Live:** router deployed from `trunk` (check `/health`); runner v29 (SHA-256 `30c49aac60d599fd52e03c9739e33ea4b5d17ef2c5ce06a75f1a157d71d26b4e`, Mise 2026.11.14) pinned in ops `trunk` `1906aff`; all CI and golem jobs run on Blacksmith runners.
+- **Live:** router deployed from `trunk` (check `/health`); ordinary runner v31 (Mise 2026.11.14) pinned at ops `72093857`; all CI and golem jobs run on Blacksmith runners.
 - **Toktrak** runs Markdown-only golems on its OpenAI Codex and Anthropic seats; its bug, performance and security golems opened pull requests #164, #165 and #175, all merged.
   On v24 a Claude Code canary on the Anthropic seat passed its full lifecycle; the documentation and refactor golems have not yet run on a current runner.
 - **Docs:** README, developer onboarding in [CONTRIBUTING.md](CONTRIBUTING.md), the introductory Confluence page [isp-golem-xiv: Golems für unsere GitHub-Repositories](https://isp-insoft.atlassian.net/wiki/spaces/RD/pages/2279178242) and its child [isp-golem-xiv: Einstieg für Entwickler](https://isp-insoft.atlassian.net/wiki/spaces/RD/pages/2277376047) are current; the current line coverage ratchet holds router 98.4%, runner 88.9%, xtask 46.6%.
 
 ## Compact Golems issue (2026-12-07)
 
-Implemented locally on `feat/compact-issue-golems`, not committed or deployed.
+The compact dashboard router deployed from [#113](https://github.com/isp-insoft-gmbh/isp-golem-xiv/pull/113).
+The private ops pin for the ordinary runner is v31; trunk CI and image cache warming succeeded on the same ops commit.
+An existing pinned issue adopts the layout on its next normal repository-upkeep push; the rollout does not rewrite issues proactively.
+The next seat-backed run still needs to demonstrate a v31 cache load and a real dashboard result update.
 The pinned issue keeps a compact run list, separates trigger and last-run details, and links only known same-repository destinations.
 The real local Worker suites, Rust tests, strict Clippy and coverage passed on WSL-native Rust 1.99.1; local GFM DOM inspection passed.
 Coverage measured router 98.7%, runner 89.2% and xtask 50.8%, all above the unchanged floors.
@@ -28,7 +31,9 @@ Private ops #48 installed the separate workflow, #49 exposed a subject mismatch,
 Fresh no-seat run `47458253326` passed the exact immutable identity and Docker checks; the credential job was skipped.
 Only exact `trunk` can enter the credential environment; ops `trunk` itself is not protected, and no required reviewer is configured.
 [Activation deploy](https://github.com/isp-insoft-gmbh/isp-golem-xiv/actions/runs/47459314936/attempts/2) passed; `/health` matched `7ff5ebaf`, and live Worker settings matched the expected workflow pin and seat mapping without the decryption key.
-No live seat run or real profile release was used to verify activation.
+The v31 ordinary pin did not change the credential workflow or its v30 pin.
+The no-seat identity probe passed on ops `72093857` with the credential job skipped; the production GitHub SHA variable was updated to that exact commit with the seat mapping unchanged.
+No live seat run or real profile release was used to verify activation or the pin update.
 The public workflow template omits the private seat mapping.
 See [trust boundary](DECISIONS.md#2026-12-04-repository-credential-profile-trust-boundary), [execution rollout](OPERATIONS.md#credential-execution-rollout) and [local evidence](EVIDENCE.md#2026-12-04-credential-delivery-local-verification).
 
