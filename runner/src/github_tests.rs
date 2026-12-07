@@ -88,7 +88,7 @@ fn reference(sha: &str) -> Value {
 }
 
 fn pull(request: &DispatchV1, sha: &str) -> Value {
-    json!({"number":1, "body":Github::ownership_marker(request), "user":{"login":"isp-golem-xiv[bot]"}, "head":{"ref":"golems/hello", "sha":sha, "repo":{"id":123}}})
+    json!({"number":1, "title":"golem/hello", "body":Github::ownership_marker(request), "user":{"login":"isp-golem-xiv[bot]"}, "head":{"ref":"golems/hello", "sha":sha, "repo":{"id":123}}})
 }
 
 #[tokio::test]
@@ -108,7 +108,16 @@ async fn snapshot_selects_only_an_owned_real_branch_and_preserves_dispatch_head(
     );
     assert_eq!(request.head_sha, "a".repeat(40));
     assert_eq!(seen.join().unwrap().len(), 2);
+    let mut spoofed = pull(&request, &sha);
+    spoofed["body"] = json!(format!(
+        "A report includes someone else's marker.\n{}",
+        Github::ownership_marker(&request)
+    ));
+    let mut unowned = pull(&request, &sha);
+    unowned["user"]["login"] = json!("someone-else");
     for responses in [
+        vec![(200, reference(&sha)), (200, json!([spoofed]))],
+        vec![(200, reference(&sha)), (200, json!([unowned]))],
         vec![(200, reference("bad"))],
         vec![(200, reference(&sha)), (200, json!([]))],
         vec![
@@ -388,14 +397,20 @@ async fn publishing_uses_git_objects_nonforce_ref_and_reuses_owned_pull() {
         text: "implemented".into(),
         model: "observed-model".into(),
         disposition: Some(golem_runner::AgentDisposition::Completed),
+        commit_message: Some(golem_runner::CommitMessage {
+            subject: "Update fixture".into(),
+            body: None,
+        }),
     };
+    let publication =
+        ChangePublication::new(&request, &output, false, &OutputGuard::default()).unwrap();
     let link = github
         .publish_changes(
             &request,
             "write-token",
             &sha,
             &changes,
-            &output,
+            &publication,
             &OutputGuard::default(),
         )
         .await
@@ -413,8 +428,10 @@ async fn publishing_uses_git_objects_nonforce_ref_and_reuses_owned_pull() {
     assert_eq!(seen[6].1["tree"][1]["sha"], "f".repeat(40));
     assert!(seen[6].1["tree"][2]["sha"].is_null());
     assert_eq!(seen[7].1["parents"], json!([sha]));
+    assert_eq!(seen[7].1["message"], "Update fixture");
     assert_eq!(seen[9].1["force"], false);
     assert!(seen[10].0.starts_with("PATCH "));
+    assert!(seen[10].1.get("title").is_none());
     assert!(
         seen[10].1["body"]
             .as_str()
@@ -430,7 +447,13 @@ async fn first_publication_creates_ref_and_pull_but_default_branch_is_never_writ
         text: "implemented".into(),
         model: "observed".into(),
         disposition: Some(golem_runner::AgentDisposition::Completed),
+        commit_message: Some(golem_runner::CommitMessage {
+            subject: "Update fixture".into(),
+            body: None,
+        }),
     };
+    let publication =
+        ChangePublication::new(&request, &output, false, &OutputGuard::default()).unwrap();
     let changes = [golem_runner::changes::Change {
         path: "file".into(),
         file: Some(golem_runner::changes::FileState {
@@ -460,7 +483,7 @@ async fn first_publication_creates_ref_and_pull_but_default_branch_is_never_writ
             "token",
             &request.head_sha,
             &changes,
-            &output,
+            &publication,
             &OutputGuard::default(),
         )
         .await
@@ -482,7 +505,7 @@ async fn first_publication_creates_ref_and_pull_but_default_branch_is_never_writ
                 "token",
                 &request.head_sha,
                 &changes,
-                &output,
+                &publication,
                 &OutputGuard::default()
             )
             .await
@@ -501,7 +524,12 @@ async fn forbidden_edits_and_handled_secrets_never_reach_network() {
         text: "safe".into(),
         model: "observed".into(),
         disposition: Some(golem_runner::AgentDisposition::Completed),
+        commit_message: Some(golem_runner::CommitMessage {
+            subject: "Update fixture".into(),
+            body: None,
+        }),
     };
+    let publication = ChangePublication::new(&request, &output, false, &guard).unwrap();
     for (path, bytes) in [
         (".golems/task.md", b"safe".to_vec()),
         ("src/file", b"handled-private-value".to_vec()),
@@ -521,7 +549,7 @@ async fn forbidden_edits_and_handled_secrets_never_reach_network() {
                     "token",
                     &request.head_sha,
                     &changes,
-                    &output,
+                    &publication,
                     &guard
                 )
                 .await

@@ -549,7 +549,8 @@ fn codex_result_is_the_last_typed_agent_message_of_one_completed_turn() {
         AgentOutput {
             text: "the answer".into(),
             model: "default".into(),
-            disposition: Some(crate::AgentDisposition::Completed)
+            disposition: Some(crate::AgentDisposition::Completed),
+            commit_message: None,
         }
     );
     let mut hints = turn(&[answer("completed", "final")]);
@@ -743,7 +744,8 @@ fn codex_timeout_keeps_partial_text_and_judges_finished_turns_fully() {
         AgentOutput {
             text: "partial work".into(),
             model: "gpt-5.5".into(),
-            disposition: None
+            disposition: None,
+            commit_message: None,
         }
     );
     let typed = stream(&turn(&[answer("completed", "typed so far")])[..4]);

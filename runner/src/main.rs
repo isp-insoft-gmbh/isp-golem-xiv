@@ -734,7 +734,7 @@ impl RunContext<'_> {
             }
         };
         let model = result.output.model.as_str();
-        let changes = match result.changes {
+        let changes = match &result.changes {
             Ok(changes) => changes,
             Err(error) => {
                 return self
@@ -765,27 +765,12 @@ impl RunContext<'_> {
         let outcome = writable_outcome(result.timed_out, changes.is_empty(), feedback);
         let mut published_pull = None;
         if !changes.is_empty() {
-            println!("golem phase: publication");
             match self
-                .github
-                .publish_changes(
-                    self.request,
-                    token,
-                    &result.base_sha,
-                    &changes,
-                    &result.output,
-                    guard,
-                )
-                .await
+                .publish_changed(token, &result, changes, guard, approved_reply)
+                .await?
             {
                 Ok(link) => published_pull = link,
-                Err(error) => {
-                    let _reported = self
-                        .report_blocked(token, error, None, model, guard, approved_reply)
-                        .await?;
-                    // Publication may have partially succeeded; retain ownership for repair.
-                    return Err(error);
-                }
+                Err(error) => return Ok(Err(error)),
             }
         }
         if let Some(url) = published_pull.and_then(|link| link.url(&self.request.repository)) {
@@ -820,6 +805,53 @@ impl RunContext<'_> {
                 session::ApprovedReply::from_published(&result.output.text, false, guard);
         }
         Ok(Ok(()))
+    }
+
+    // Outer error retains ownership if the publication or its feedback may be incomplete.
+    async fn publish_changed(
+        &self,
+        token: &str,
+        result: &WritableResult,
+        changes: &[golem_runner::changes::Change],
+        guard: &OutputGuard,
+        approved_reply: &mut Option<session::ApprovedReply>,
+    ) -> Result<Result<Option<router::RunLink>>> {
+        println!("golem phase: publication");
+        let model = &result.output.model;
+        let publication = match github::ChangePublication::new(
+            self.request,
+            &result.output,
+            result.timed_out,
+            guard,
+        ) {
+            Ok(publication) => publication,
+            Err(error) => {
+                let _reported = self
+                    .report_blocked(token, error, None, model, guard, approved_reply)
+                    .await?;
+                return Ok(Err(error));
+            }
+        };
+        match self
+            .github
+            .publish_changes(
+                self.request,
+                token,
+                &result.base_sha,
+                changes,
+                &publication,
+                guard,
+            )
+            .await
+        {
+            Ok(link) => Ok(Ok(link)),
+            Err(error) => {
+                let _reported = self
+                    .report_blocked(token, error, None, model, guard, approved_reply)
+                    .await?;
+                Err(error)
+            }
+        }
     }
 
     /// `explanation` is the golem's own reason, already guarded like any reply text.

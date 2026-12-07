@@ -166,6 +166,8 @@ The credential is encrypted in the browser; the router stores it without ever se
 
 A run checks out the target, prepares its toolchain, gives the agent the house rules, the golem's task, and the triggering context, and lets it work within `timeout`.
 The result is judged by what is observable, not by what the agent claims.
+For ordinary writable runs, ask for a commit as you would in a local session.
+The golem prepares the changes and the full commit message according to repository guidance; the trusted runner verifies and publishes them without giving the agent GitHub credentials.
 
 | Outcome | Meaning | Visible as |
 |---|---|---|

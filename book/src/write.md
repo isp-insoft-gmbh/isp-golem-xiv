@@ -54,5 +54,7 @@ Events caused by the App itself do not trigger golems.
 | `runner` | Accepted but does not select a runner. |
 
 Choose a verification command that checks the result without changing the workspace.
+Ask the golem to commit normally; it prepares the message with the repository's skills and rules, and the runner handles publication.
+Put any golem-specific commit guidance in the golem's task or house rules; the runner does not add a prefix or trailers.
 Golems cannot publish changes to their own definitions, workflows, or harness configuration.
 See the [interface specification](https://github.com/isp-insoft-gmbh/isp-golem-xiv/blob/trunk/SPEC.md#the-golems-interface) for the full field list.
