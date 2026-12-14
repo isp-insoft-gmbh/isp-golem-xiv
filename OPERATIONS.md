@@ -49,6 +49,12 @@ Open **Triggers and seats** for schedules, events and unattended payers, or **La
 A blocked result with a confirmed destination opens the target check directly.
 Same-seat and same-golem runs queue rather than overlap.
 Changes that pass the golem's verification command are published on its owned branch and pull request.
+A new signed close or merge event can retire that branch; no cleanup job sweeps historical PRs.
+The PR must still be the latest matching bot-owned close, the branch must be uniquely assigned in the default-branch definitions, and the closing tip must be a verified bot commit.
+The router checks for open PRs using the branch as head or base, and never targets a protected, default or onboarding branch or the ops repository.
+Git checks the expected closing commit during deletion; the router never retries with an unconditional delete.
+PR metadata is a preflight check, not part of Git's ref transaction: do not reopen or start another PR on the unchanged branch while cleanup is running.
+If cleanup reports a refusal or uncertain result, inspect the branch tip and PRs before reusing the name; do not blindly delete a historical branch to unblock a run.
 
 A run first prepares the agent image: usually it loads a cached image within about a minute, but after a change to the image sources or the pinned Mise, at a UTC month boundary, or once the cache was evicted (the eviction policy of the Blacksmith cache is not verified), the first run builds it, which takes about three minutes.
 The ops `agent-image` workflow fills that cache on a miss after any trunk change to `runner.yml` or `agent-image.yml`, daily at 00:05 UTC, and when started by hand before an important run.
