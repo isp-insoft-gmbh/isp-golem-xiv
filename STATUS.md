@@ -2,7 +2,8 @@
 
 ## Fixed golem branch names (2026-12-14)
 
-Close-event cleanup is implemented in the router with local Worker and Git protocol evidence.
+Close-event cleanup deployed from #121; trunk CI, deploy logs and `/health` matched `073dcdb`.
+The Worker and Git fixtures verified cleanup, including preservation of a concurrent commit; deletion from an actual hosted PR close has not yet been observed.
 The existing Toktrak documentation branch was inspected, not changed; there is no historical sweep.
 See [cleanup evidence](EVIDENCE.md#2026-12-14-fixed-name-branch-cleanup).
 

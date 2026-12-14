@@ -477,3 +477,6 @@ The built Worker fixture signs a close event, serves synthetic PR, definition an
 Refusals cover moved or protected refs, human tips, competing open PRs and shared branch assignments.
 A separate local bare Git fixture runs real `git receive-pack`: an update between advertisement and push survives, an already moved branch receives no push, and the exact unchanged ref is deleted.
 These are not proof of a hosted GitHub deletion; no historical target branch was deleted for verification.
+[Trunk CI](https://github.com/isp-insoft-gmbh/isp-golem-xiv/actions/runs/49358084453) and [production deploy](https://github.com/isp-insoft-gmbh/isp-golem-xiv/actions/runs/49358084714) succeeded on `073dcdbe839f73818af300c38e26a08161dd403d`.
+The deploy logged that exact Worker SHA at 18:34:40 UTC and `/health` returned the same SHA.
+A read-only check after rollout found Toktrak's historical `golem/documentation` still at `70cfadf95ff38817c8e96881e1b25296cb49a3fc`.
