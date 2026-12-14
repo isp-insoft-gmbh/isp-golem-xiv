@@ -1,5 +1,11 @@
 # Status
 
+## Cloudflare Free budget (2026-12-14)
+
+The coordinator exhausted the shared DO write quota on Dec 11; DO duration also exceeded the busy-day target on Dec 11–13.
+The projection change has local regression coverage, not seven days of production evidence.
+See [baseline and follow-up](EVIDENCE.md#2026-12-14-cloudflare-free-baseline).
+
 Current state for whoever continues; decisions are in [DECISIONS.md](DECISIONS.md), proofs in [EVIDENCE.md](EVIDENCE.md), history in git and [history/](history/).
 
 ## Where things stand (2026-12-07)

@@ -108,7 +108,7 @@ async function verifyCredentialOidc(jwt, request, run, repository) {
   } catch { throw new Failure(503, 'oidc_jwks_key'); }
 }
 
-// GitHub is authoritative. The local SQL projection is replaced after every read/write.
+// GitHub is authoritative. SQL is a rebuildable projection of the validated journal.
 // Serialize external I/O explicitly: DO input gates alone do not serialize fetch awaits.
 export class Coordinator {
   constructor(ctx, env) {
@@ -152,10 +152,19 @@ export class Coordinator {
     if (typeof this.token !== 'string' || this.token.length > 4096) throw new Failure(503);
   }
   project() {
+    if (this.projectedSha === this.sha) return;
+    const sql = this.ctx.storage.sql;
     this.ctx.storage.transactionSync(() => {
-      this.ctx.storage.sql.exec('DELETE FROM queue_projection');
-      for (const row of this.queue.records) this.ctx.storage.sql.exec('INSERT INTO queue_projection VALUES (?, ?)', row.id, JSON.stringify(row));
+      const existing = new Map(sql.exec('SELECT id, record FROM queue_projection').toArray().map(row => [row.id, row.record]));
+      for (const row of this.queue.records) {
+        const record = JSON.stringify(row);
+        if (!existing.has(row.id)) sql.exec('INSERT INTO queue_projection VALUES (?, ?)', row.id, record);
+        else if (existing.get(row.id) !== record) sql.exec('UPDATE queue_projection SET record = ? WHERE id = ?', record, row.id);
+        existing.delete(row.id);
+      }
+      for (const id of existing.keys()) sql.exec('DELETE FROM queue_projection WHERE id = ?', id);
     });
+    this.projectedSha = this.sha;
   }
   async load(operational = true) {
     let file = await this.api(`${indexPath}?ref=golem-state`, 'GET', undefined, true);
@@ -444,7 +453,7 @@ export class Coordinator {
     await this.save();
   }
   async advance() {
-    if (!this.queue.records.some(r => r.state === 'pending' || r.state === 'reserved')) return;
+    if (!this.queue.records.some(dispatchEligible)) return;
     if (await this.legacyActive()) return;
     let dispatched = 0;
     const count = this.queue.records.length;

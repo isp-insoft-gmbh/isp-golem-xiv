@@ -400,3 +400,19 @@ The kernel counter recorded all 160; Docker inspection and events missed 30.
 [Verified v29](evidence/native-v29-integrity-20261204.json) is pinned by [ops PR #47](https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/pull/47).
 [Image warmup](https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/47314275162) logged `golem image: built, cached`.
 No seat run was started to verify recording.
+
+## 2026-12-14: Cloudflare Free baseline
+
+Cloudflare account GraphQL, UTC Dec 11: `durableObjectsPeriodicGroups` reported 101,396 rows written, 4 read and 2,303 GB-s for the coordinator; no other namespace appeared.
+`durableObjectsInvocationsAdaptiveGroups` reported 1,891 requests and 446 errors; SQL storage peaked at 28,672 bytes.
+On Dec 12/13 writes were 48,837/47,589 and duration was 2,399/2,419 GB-s, over 18% of the [13,000 GB-s daily allowance](https://developers.cloudflare.com/durable-objects/platform/pricing/).
+`workersInvocationsAdaptive` reported 9,774 router invocations on Dec 11 (8,334 fetch, 1,440 cron), p99 CPU 47.6 ms, zero reported invocation errors; totals were 5,120 and 5,495 on Dec 12 and 13.
+The [Workers Free limits](https://developers.cloudflare.com/workers/platform/pricing/) are 100,000 requests/day and 10 ms CPU per invocation; percentiles are diagnostic, not daily CPU consumption.
+D1 analytics and storage for the session DB showed 68 rows read, 12 written and 36,864 bytes peak against [5M reads/day, 100k writes/day and 5 GB storage](https://developers.cloudflare.com/d1/platform/pricing/).
+On Dec 14 the authoritative queue had one dispatching, six pending and one terminal record; the preceding days are not verified idle days.
+
+The 32-row SQLite fixture spans ten synthetic repository resources: refreshing an unchanged projection formerly mutated 64 rows, now zero on warm and cold objects; a transition or retirement changes one.
+A blocked seat previously polled Actions from `advance`; now only dispatch-eligible work pays for that legacy-run check.
+These are local counters, not billed savings or a whole-system ten-repository load test.
+After rollout compare hourly `sum.rowsWritten` and `sum.duration`, then seven complete UTC days by namespace, script and database against the shared-account budget.
+Correlate with completed runs, webhook volume and queue occupancy before estimating marginal cost; investigate sustained DO duration and fetch traffic before onboarding broadly.
