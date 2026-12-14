@@ -1,5 +1,8 @@
 //! A signed close event is a lease on one commit, not permission to delete a branch name.
-use super::*;
+use super::{
+    Env, EventDelivery, EventWork, Github, Golem, JsFuture, Method, OPS, ORGANIZATION, Result,
+    Value, delete_leased_branch, failure, json, string, valid_sha,
+};
 
 pub(super) struct Closure {
     number: u64,
@@ -11,17 +14,17 @@ pub(super) struct Closure {
 
 impl Closure {
     fn from_pull(pull: &Value, repository_id: u64) -> Option<Self> {
-        let number = pull["number"].as_u64().filter(|n| *n > 0)?;
+        let number = pull.get("number")?.as_u64().filter(|n| *n > 0)?;
         let branch = pull.pointer("/head/ref")?.as_str()?;
         let head = pull.pointer("/head/sha")?.as_str()?;
-        let closed_at = pull["closed_at"].as_str()?;
-        let marker = pull["body"].as_str()?.lines().next()?;
+        let closed_at = pull.get("closed_at")?.as_str()?;
+        let marker = pull.get("body")?.as_str()?.lines().next()?;
         let golem = marker
             .strip_prefix(&format!(
                 "<!-- isp-golem-xiv repository={repository_id} golem="
             ))?
             .strip_suffix(" -->")?;
-        (pull["state"] == "closed"
+        (pull.get("state")? == "closed"
             && !closed_at.is_empty()
             && closed_at.len() <= 40
             && pull.pointer("/user/login")?.as_str()? == crate::BOT
@@ -42,8 +45,8 @@ impl Closure {
 
     pub(super) fn from_event(bytes: &[u8], delivery: &EventDelivery) -> Option<Self> {
         let event: Value = serde_json::from_slice(bytes).ok()?;
-        let candidate = Self::from_pull(&event["pull_request"], delivery.repository.id)?;
-        (event["number"].as_u64()? == candidate.number).then_some(candidate)
+        let candidate = Self::from_pull(event.get("pull_request")?, delivery.repository.id)?;
+        (event.get("number")?.as_u64()? == candidate.number).then_some(candidate)
     }
 
     pub(super) fn assigned(&self, golems: &[Golem]) -> bool {
@@ -54,12 +57,40 @@ impl Closure {
             && owners.next().is_none()
     }
 
-    pub(super) async fn report(
+    pub(super) async fn finish(
         &self,
+        env: &Env,
         github: &Github,
-        repository: &str,
-        status: &str,
-    ) -> Result<()> {
+        work: &EventWork,
+        info: &Value,
+        assigned: bool,
+    ) {
+        let repository = &work.delivery.repository.full_name;
+        let status = if assigned {
+            self.retire(env, github, repository, info)
+                .await
+                .unwrap_or("cleanup unconfirmed; inspect the branch and its open PRs")
+        } else {
+            "branch not uniquely assigned to this golem"
+        };
+        worker::console_log!(
+            "golem branch close: delivery={}; {}",
+            work.delivery_id,
+            status
+        );
+        if !matches!(
+            status,
+            "retired" | "branch already absent" | "close no longer current"
+        ) && self.report(github, repository, status).await.is_err()
+        {
+            worker::console_error!(
+                "golem branch close comment unavailable; delivery={}",
+                work.delivery_id
+            );
+        }
+    }
+
+    async fn report(&self, github: &Github, repository: &str, status: &str) -> Result<()> {
         let body = format!(
             "Branch cleanup for `{}`: {status}. Expected closing commit: `{}`. Inspect the branch before reusing its name.",
             self.branch, self.head
@@ -80,8 +111,9 @@ impl Closure {
         repository: &str,
         info: &Value,
     ) -> Result<&'static str> {
-        let id = info["id"]
-            .as_u64()
+        let id = info
+            .get("id")
+            .and_then(Value::as_u64)
             .ok_or_else(|| failure("missing repository identity"))?;
         if repository == OPS
             || self.branch == crate::ONBOARDING_BRANCH
@@ -103,8 +135,8 @@ impl Closure {
             return Ok("branch already absent");
         }
         if status != 200
-            || branch["name"] != self.branch
-            || branch["protected"] != false
+            || branch.get("name").and_then(Value::as_str) != Some(&self.branch)
+            || branch.get("protected").and_then(Value::as_bool) != Some(false)
             || branch.pointer("/commit/sha").and_then(Value::as_str) != Some(&self.head)
         {
             return Ok("branch protected, moved or unreadable");
@@ -125,7 +157,7 @@ impl Closure {
         let current = pulls
             .as_array()
             .filter(|p| p.len() == 1)
-            .and_then(|p| Self::from_pull(&p[0], id));
+            .and_then(|p| Self::from_pull(p.first()?, id));
         if !current.is_some_and(|p| {
             p.number == self.number
                 && p.branch == self.branch

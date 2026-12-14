@@ -1676,30 +1676,7 @@ async fn process(
         Some(persist_new_work(&github, &work).await?)
     };
     if let Some(closure) = closure {
-        let repository = &work.delivery.repository.full_name;
-        let status = if assigned {
-            closure
-                .retire(&env, &github, repository, &info)
-                .await
-                .unwrap_or("cleanup unconfirmed; inspect the branch and its open PRs")
-        } else {
-            "branch not uniquely assigned to this golem"
-        };
-        worker::console_log!(
-            "golem branch close: delivery={}; {}",
-            work.delivery_id,
-            status
-        );
-        if !matches!(
-            status,
-            "retired" | "branch already absent" | "close no longer current"
-        ) && closure.report(&github, repository, status).await.is_err()
-        {
-            worker::console_error!(
-                "golem branch close comment unavailable; delivery={}",
-                work.delivery_id
-            );
-        }
+        closure.finish(&env, &github, &work, &info, assigned).await;
     }
     if let Some(sha) = sha {
         drive_event_work(&env, &github, work, sha).await
