@@ -446,3 +446,27 @@ A matching signed comment event now reaches admission without an extra maintenan
 The empty-journal alarm test went from two re-arms to zero; uncertain reads still schedule recovery, and active ticks arm it before reconciliation.
 The response test exercises the 512 KiB ceiling, split UTF-8, slow-body abort and deadline cleanup after success or failure.
 After deployment compare matched windows for a canary and an ownership-valid non-canary, plus seven UTC daily totals; an empty synthetic queue is not evidence that production is idle.
+
+## 2026-12-14: Production coordinator maintenance
+
+[Trunk CI](https://github.com/isp-insoft-gmbh/isp-golem-xiv/actions/runs/49303411821), [deploy](https://github.com/isp-insoft-gmbh/isp-golem-xiv/actions/runs/49303411911) and `/health` matched `6eabf07c3c734af9bb30108fa66501c2c561a6cb`.
+The prior documentation terminal row acquired a retirement receipt before the first new admission.
+The [canary](https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/49307029181) replied in 106 seconds and retired before the perf trigger.
+The [perf run](https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/49309093925) passed branch ownership preflight against [Toktrak #196](https://github.com/isp-insoft-gmbh/toktrak/pull/196), bound, then reported `blocked` because its existing host discovery conflicted with sandbox access restrictions.
+Its audit records 141 seconds; both runs have blob retirement receipts and neither remains in the queue.
+The remaining journal held one dispatching and six pending requests; quiet means no new test run, not an empty queue.
+
+| UTC window (exclusive end) | Coordinator row writes | GB-s | Subrequests |
+| --- | ---: | ---: | ---: |
+| 14:05–14:10, pre-deploy | 0 | 7.33 | 36 |
+| 14:12–14:17, after deploy and before canary | 1 | 0.94 | 22 |
+| 14:17–14:20, canary execution | 6 | 2.37 | 36 |
+| 14:22–14:27, quiet after canary retirement | 0 | 0.40 | 14 |
+| 14:27–14:31, perf execution (blocked) | 6 | 3.22 | 45 |
+| 14:32–14:37, quiet after perf retirement | 0 | 0.34 | 12 |
+
+These are account analytics filtered to the coordinator namespace, not per-run billing or an isolated benchmark.
+In the 15 minutes from 14:12, Worker analytics reported 77 fetch and 15 cron invocations with zero invocation errors; median cron CPU was 25.35 ms.
+D1 reported 14 rows read and eight written in the same interval.
+The samples verify reduced coordinator duration and maintenance retirement, not a successful perf benchmark, a Worker CPU improvement or compliance with the daily budget.
+Compare seven complete post-deploy UTC days starting Dec 15 against the shared-account targets.
