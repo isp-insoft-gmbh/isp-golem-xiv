@@ -31,6 +31,13 @@ extern "C" {
     fn deadline_promise(deadline: &JsValue) -> worker::js_sys::Promise;
     #[wasm_bindgen(js_name = cancelDeadline)]
     fn cancel_deadline(deadline: &JsValue);
+    #[wasm_bindgen(js_name = deleteLeasedBranch)]
+    fn delete_leased_branch(
+        repository: &str,
+        branch: &str,
+        head: &str,
+        token: &str,
+    ) -> worker::js_sys::Promise;
     #[wasm_bindgen(js_name = writeSession)]
     fn write_session(env: &Env, body: &str) -> worker::js_sys::Promise;
     #[wasm_bindgen(js_name = readSession)]
@@ -42,6 +49,7 @@ extern "C" {
 }
 
 mod admin;
+mod branches;
 mod profiles;
 mod registration;
 
@@ -204,6 +212,10 @@ impl Github {
     }
 
     async fn installation(env: &Env) -> Result<Self> {
+        Self::installation_with(env, json!({})).await
+    }
+
+    async fn installation_with(env: &Env, restrictions: Value) -> Result<Self> {
         let private_key = env.secret("APP_PRIVATE_KEY")?.to_string();
         let jwt = JsFuture::from(app_jwt(&private_key))
             .await
@@ -212,7 +224,7 @@ impl Github {
             .ok_or_else(|| failure("App JWT signing failed"))?;
         let app = Self::new(jwt);
         let value = app
-            .post("/app/installations/153964219/access_tokens", json!({}))
+            .post("/app/installations/153964219/access_tokens", restrictions)
             .await?;
         let token = string(&value, "token")?.to_owned();
         let github = Self::new(token);
@@ -1567,6 +1579,12 @@ async fn resume_dashboard(github: &Github, work: &mut EventWork) -> Result<()> {
     Ok(())
 }
 
+enum EventAction {
+    Dashboard(Vec<String>),
+    Closed(branches::Closure),
+    Ordinary,
+}
+
 async fn process(
     env: Env,
     event: String,
@@ -1574,7 +1592,7 @@ async fn process(
     mention: Option<Delivery>,
     delivery_id: String,
     digest: String,
-    ticks: Vec<String>,
+    action: EventAction,
 ) -> Result<()> {
     let github = Github::installation(&env).await?;
     if !protocol_v2(&github).await? {
@@ -1622,11 +1640,16 @@ async fn process(
         )
         .await;
     }
-    if !ticks.is_empty() {
+    if let EventAction::Dashboard(ticks) = action {
         return process_dashboard(&env, &github, delivery, ticks, delivery_id, &info).await;
     }
     let (head, golems) =
         index_with_upkeep(&github, &event, &delivery, repository, &info, &delivery_id).await?;
+    let closure = match action {
+        EventAction::Closed(closure) => Some(closure),
+        _ => None,
+    };
+    let assigned = closure.as_ref().is_some_and(|c| c.assigned(&golems));
     let selected: Vec<_> = golems
         .into_iter()
         .filter(|golem| {
@@ -1635,9 +1658,6 @@ async fn process(
         })
         .map(|golem| golem.name)
         .collect();
-    if selected.is_empty() {
-        return Ok(());
-    }
     // The branch was confirmed before the claim. Persist the continuation before admission;
     // another coordinator tick here would reconcile unrelated runs for every matching webhook.
     let work = EventWork {
@@ -1650,8 +1670,42 @@ async fn process(
         next: 0,
         prepared: None,
     };
-    let sha = persist_new_work(&github, &work).await?;
-    drive_event_work(&env, &github, work, sha).await
+    let sha = if work.golems.is_empty() {
+        None
+    } else {
+        Some(persist_new_work(&github, &work).await?)
+    };
+    if let Some(closure) = closure {
+        let repository = &work.delivery.repository.full_name;
+        let status = if assigned {
+            closure
+                .retire(&env, &github, repository, &info)
+                .await
+                .unwrap_or("cleanup unconfirmed; inspect the branch and its open PRs")
+        } else {
+            "branch not uniquely assigned to this golem"
+        };
+        worker::console_log!(
+            "golem branch close: delivery={}; {}",
+            work.delivery_id,
+            status
+        );
+        if !matches!(
+            status,
+            "retired" | "branch already absent" | "close no longer current"
+        ) && closure.report(&github, repository, status).await.is_err()
+        {
+            worker::console_error!(
+                "golem branch close comment unavailable; delivery={}",
+                work.delivery_id
+            );
+        }
+    }
+    if let Some(sha) = sha {
+        drive_event_work(&env, &github, work, sha).await
+    } else {
+        Ok(())
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -2728,9 +2782,17 @@ async fn webhook(mut request: Request, env: Env, ctx: Context) -> Result<Respons
     }
     let ticks = crate::dashboard_ticks(&event, &delivery, &bytes);
     let mention_request = mention.is_some() || !ticks.is_empty();
+    let action = if !ticks.is_empty() {
+        EventAction::Dashboard(ticks)
+    } else if event == "pull_request" && delivery.action == "closed" {
+        branches::Closure::from_event(&bytes, &delivery)
+            .map_or(EventAction::Ordinary, EventAction::Closed)
+    } else {
+        EventAction::Ordinary
+    };
     ctx.wait_until(async move {
         // waitUntil has a 30-second post-response lifetime; cap our work below it.
-        if let Err(error) = bounded(process(env, event, delivery, mention, delivery_id.clone(), digest, ticks), 27_000).await {
+        if let Err(error) = bounded(process(env, event, delivery, mention, delivery_id.clone(), digest, action), 27_000).await {
             worker::console_error!("webhook processing failed; delivery={}; error={}; claim may be retained; investigate before replay", delivery_id, error_label(&error));
         }
     });

@@ -470,3 +470,10 @@ In the 15 minutes from 14:12, Worker analytics reported 77 fetch and 15 cron inv
 D1 reported 14 rows read and eight written in the same interval.
 The samples verify reduced coordinator duration and maintenance retirement, not a successful perf benchmark, a Worker CPU improvement or compliance with the daily budget.
 Compare seven complete post-deploy UTC days starting Dec 15 against the shared-account targets.
+
+## 2026-12-14: Fixed-name branch cleanup
+
+The built Worker fixture signs a close event, serves synthetic PR, definition and branch evidence, checks the repository ID and contents-only write token request, and verifies the exact Git delete packet.
+Refusals cover moved or protected refs, human tips, competing open PRs and shared branch assignments.
+A separate local bare Git fixture runs real `git receive-pack`: an update between advertisement and push survives, an already moved branch receives no push, and the exact unchanged ref is deleted.
+These are not proof of a hosted GitHub deletion; no historical target branch was deleted for verification.

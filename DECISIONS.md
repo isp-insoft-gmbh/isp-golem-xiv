@@ -919,3 +919,10 @@ Oliver asked to remove the cruft before 1.0 and chose what goes; git history kee
 
 Read cgroup v2 `oom_kill` before the entrypoint exits; use Docker inspection as fallback.
 Report a kill observed during a failed run, not necessarily its cause.
+
+### 2026-12-14: Keep one branch name per golem
+
+Oliver chose a stable name to avoid accumulating per-run branches in target repositories.
+Branch cleanup belongs to Golems, not to the agent or a repo-wide auto-delete setting.
+Closing the golem PR ends the work cycle; a later run can reuse the name, not silently continue rejected work.
+The signed closing SHA is a deletion precondition, not a hint to delete whatever tip is present later.

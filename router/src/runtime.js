@@ -34,6 +34,61 @@ export async function appJwt(pem) {
   return `${message}.${b64url(new Uint8Array(signature))}`;
 }
 
+// Git smart HTTP is used only for compare-and-delete: REST DELETE ref has no expected-old-OID field.
+export async function deleteLeasedBranch(repository, branch, expected, token) {
+  if (!/^isp-insoft-gmbh\/[A-Za-z0-9_.-]{1,100}$/.test(repository) || ['.', '..'].includes(repository.split('/')[1])
+    || !/^[A-Za-z0-9/_.-]{1,200}$/.test(branch) || branch.includes('..')
+    || branch.split('/').some(s => !s || s.startsWith('.') || s.endsWith('.') || s.endsWith('.lock'))
+    || !/^[a-f0-9]{40}$/.test(expected) || /^0+$/.test(expected)) throw new Error('invalid branch lease');
+  const ref = `refs/heads/${branch}`;
+  const pkt = text => (text.length + 4).toString(16).padStart(4,'0') + text; // Commands are ASCII.
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  async function request(path, type, body, limit) {
+    const response = await fetch(`https://github.com/${repository}.git/${path}`, {method:body ? 'POST' : 'GET', redirect:'manual', signal:controller.signal,
+      headers:{Authorization:`Basic ${btoa(`x-access-token:${token}`)}`, Accept:`application/x-git-receive-pack-${type}`, 'User-Agent':'isp-golem-xiv', ...(body ? {'Content-Type':'application/x-git-receive-pack-request'} : {})}, body});
+    if (response.status !== 200 || response.headers.get('content-type') !== `application/x-git-receive-pack-${type}` || !response.body) {
+      await response.body?.cancel(); throw new Error('git service unavailable');
+    }
+    const reader = response.body.getReader();
+    const chunks = []; let size = 0;
+    try {
+      for (let count = 0; count < 4096; count++) {
+        const {value,done} = await reader.read();
+        if (done) {
+          const bytes = new Uint8Array(size); let offset = 0;
+          for (const chunk of chunks) { bytes.set(chunk,offset); offset += chunk.length; }
+          return bytes;
+        }
+        size += value.length;
+        if (size > limit) break;
+        chunks.push(value);
+      }
+      throw new Error('git response limit');
+    } finally { await reader.cancel(); }
+  }
+  try {
+    const advertised = await request('info/refs?service=git-receive-pack','advertisement',undefined,524288);
+    const decode = new TextDecoder(); const lines = [];
+    for (let at=0; at<advertised.length;) {
+      const header = decode.decode(advertised.subarray(at,at+4));
+      if (!/^[0-9a-f]{4}$/.test(header)) throw new Error('invalid git packet');
+      const length = parseInt(header,16); at+=4;
+      if (length === 0) { lines.push(null); continue; }
+      if (length < 4 || at+length-4 > advertised.length) throw new Error('invalid git packet');
+      lines.push(decode.decode(advertised.subarray(at,at+length-4)).replace(/\n$/,'')); at+=length-4;
+    }
+    if (lines[0] !== '# service=git-receive-pack' || lines[1] !== null || lines.at(-1) !== null || typeof lines[2] !== 'string') throw new Error('invalid git advertisement');
+    const [first,features] = lines[2].split('\0');
+    if (!features?.split(' ').includes('delete-refs') || !features.split(' ').includes('report-status')) throw new Error('git lease unavailable');
+    lines[2] = first;
+    if (!lines.slice(2,-1).includes(`${expected} ${ref}`)) return false;
+    const result = await request('git-receive-pack','result',pkt(`${expected} ${'0'.repeat(40)} ${ref}\0report-status\n`)+'0000',8192);
+    if (decode.decode(result) !== pkt('unpack ok\n')+pkt(`ok ${ref}\n`)+'0000') throw new Error('git lease rejected');
+    return true;
+  } finally { clearTimeout(timer); }
+}
+
 // Fixed activity labels plus an optional excerpt of an already-published typed reply.
 const sessionEvents = new Set([
   'started', 'assistant', 'turn_started', 'turn_finished', 'harness_error', 'turn_limit',

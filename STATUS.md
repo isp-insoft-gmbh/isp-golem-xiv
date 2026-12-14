@@ -1,5 +1,11 @@
 # Status
 
+## Fixed golem branch names (2026-12-14)
+
+Close-event cleanup is implemented in the router with local Worker and Git protocol evidence.
+The existing Toktrak documentation branch was inspected, not changed; there is no historical sweep.
+See [cleanup evidence](EVIDENCE.md#2026-12-14-fixed-name-branch-cleanup).
+
 ## Cloudflare Free budget (2026-12-14)
 
 The coordinator exhausted the shared DO write quota on Dec 11; DO duration also exceeded the busy-day target on Dec 11–13.
