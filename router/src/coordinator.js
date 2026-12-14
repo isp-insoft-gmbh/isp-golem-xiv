@@ -64,10 +64,17 @@ async function bounded(response, limit) {
   try {
     for (let count = 0; count < limit; count++) {
       const {value, done} = await reader.read();
-      if (done) return new TextDecoder('utf-8', {fatal: true}).decode(Uint8Array.from(chunks));
+      if (done) {
+        const decoder = new TextDecoder('utf-8', {fatal: true});
+        if (chunks.length === 1) return decoder.decode(chunks[0]);
+        const bytes = new Uint8Array(size);
+        let offset = 0;
+        for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+        return decoder.decode(bytes);
+      }
       size += value.length;
       if (size > limit) throw new Failure(413);
-      for (const byte of value) chunks.push(byte);
+      if (value.length) chunks.push(value);
     }
     throw new Failure(413);
   } finally { await reader.cancel(); }
@@ -132,15 +139,19 @@ export class Coordinator {
   async api(path, method = 'GET', body, missing = false, jwt = false, expectedStatus = null) {
     if (++this.calls > 45 || Date.now() >= this.deadline) throw new Failure(503, 'upstream');
     const credentialDispatch = path === `${ops}/actions/workflows/credential-runner.yml/dispatches`;
-    const response = await fetch(`https://api.github.com${path}`, {
-      method, redirect: 'manual', signal: AbortSignal.timeout(Math.max(1, Math.min(10000, this.deadline - Date.now()))),
-      headers: {Authorization: `Bearer ${jwt ? this.jwt : this.token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': credentialDispatch ? '2026-03-10' : '2022-11-28', 'User-Agent': 'isp-golem-xiv', 'Content-Type': 'application/json'},
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-    if (response.status === 404 && missing) { await response.body?.cancel(); return null; }
-    if (!response.ok || (expectedStatus !== null && response.status !== expectedStatus) || (path.endsWith('/dispatches') && response.status !== (credentialDispatch ? 200 : 204))) { await response.body?.cancel(); throw new Failure(response.status === 409 || response.status === 422 ? 409 : 503, 'upstream', response.status); }
-    if (response.status === 204) return null;
-    return JSON.parse(await bounded(response, 524288));
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.max(1, Math.min(10000, this.deadline - Date.now())));
+    try {
+      const response = await fetch(`https://api.github.com${path}`, {
+        method, redirect: 'manual', signal: controller.signal,
+        headers: {Authorization: `Bearer ${jwt ? this.jwt : this.token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': credentialDispatch ? '2026-03-10' : '2022-11-28', 'User-Agent': 'isp-golem-xiv', 'Content-Type': 'application/json'},
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      if (response.status === 404 && missing) { await response.body?.cancel(); return null; }
+      if (!response.ok || (expectedStatus !== null && response.status !== expectedStatus) || (path.endsWith('/dispatches') && response.status !== (credentialDispatch ? 200 : 204))) { await response.body?.cancel(); throw new Failure(response.status === 409 || response.status === 422 ? 409 : 503, 'upstream', response.status); }
+      if (response.status === 204) return null;
+      return JSON.parse(await bounded(response, 524288));
+    } finally { clearTimeout(timer); }
   }
   async connect() {
     this.calls = 0;
@@ -299,6 +310,18 @@ export class Coordinator {
     await this.save();
     return row;
   }
+  async ensureReceipt(row) {
+    const path = `${ops}/git/ref/tags/golem-terminal/${row.id}`;
+    const expected = await blobSha(receiptText(row));
+    const prior = await this.api(path, 'GET', undefined, true);
+    if (!prior) {
+      const blob = await this.api(`${ops}/git/blobs`, 'POST', {content: receiptText(row), encoding: 'utf-8'});
+      if (blob?.sha !== expected) throw new Failure(503, 'receipt_blob');
+      await this.api(`${ops}/git/refs`, 'POST', {ref: `refs/tags/golem-terminal/${row.id}`, sha: expected});
+    } else if (!(prior.object?.type === 'blob' && prior.object.sha === expected) && !(prior.object?.type === 'tag' && prior.object.sha === row.tag)) {
+      throw new Failure(409, 'receipt_conflict');
+    }
+  }
   async enqueue(request) {
     this.validate(request);
     if (request.version === 3) return this.enqueueCredential(request);
@@ -324,19 +347,8 @@ export class Coordinator {
     // receipt defers that retirement; it must never refuse the new request, which no caller retries.
     const receipted = [];
     for (const row of retired) {
-      const path = `${ops}/git/ref/tags/golem-terminal/${row.id}`;
-      try {
-        const expected = await blobSha(receiptText(row));
-        const prior = await this.api(path, 'GET', undefined, true);
-        if (!prior) {
-          const blob = await this.api(`${ops}/git/blobs`, 'POST', {content: receiptText(row), encoding: 'utf-8'});
-          if (blob?.sha !== expected) throw new Failure(503, 'receipt_blob');
-          await this.api(`${ops}/git/refs`, 'POST', {ref: `refs/tags/golem-terminal/${row.id}`, sha: expected});
-        } else if (!(prior.object?.type === 'blob' && prior.object.sha === expected) && !(prior.object?.type === 'tag' && prior.object.sha === row.tag)) {
-          throw new Failure(409, 'receipt_conflict');
-        }
-        receipted.push(row);
-      } catch (error) { deferred('receipt', error); }
+      try { await this.ensureReceipt(row); receipted.push(row); }
+      catch (error) { deferred('receipt', error); }
     }
     if (receipted.length) {
       this.queue.records = this.queue.records.filter(r => !receipted.includes(r));
@@ -729,7 +741,7 @@ export class Coordinator {
       auditSha = await this.publishAdminAudit(row, audit);
     }
     await this.aliasAdminAudit(row, auditSha);
-    return true;
+    return prior ? 'validated' : 'published';
   }
   async publishAdminAudit(row, audit) {
     const name = `golem-admin/${row.id}`;
@@ -755,10 +767,12 @@ export class Coordinator {
     if (!rows.length) return;
     const start = Number.isSafeInteger(this.queue.cursor) ? this.queue.cursor % rows.length : 0;
     let checked = 0;
+    let retired = null;
     // An audit uses at most ten ordinary calls with immutable request reads reused.
     // Leave the closing save + five legacy listings + reserve retries + seven intent calls.
     // A resource-blocked successor needs reconciliation, not dispatch headroom yet.
-    const maintenanceLimit = rows.some((row, i) => dispatchEligible(row, i, rows)) ? 14 : 30;
+    const dispatchWaiting = rows.some(dispatchEligible);
+    const maintenanceLimit = dispatchWaiting ? 14 : 30;
     for (let offset = 0; offset < rows.length && checked < 4; offset++) {
       if (this.calls > maintenanceLimit) break;
       const position = (start + offset) % rows.length;
@@ -791,7 +805,10 @@ export class Coordinator {
           continue;
         }
         if (row.state === 'terminal') {
-          await this.adminAudit(row);
+          if (await this.adminAudit(row) === 'validated' && !retired && !dispatchWaiting && this.calls + 3 + saveCallsMax <= 45) {
+            await this.ensureReceipt(row);
+            retired = row;
+          }
           continue;
         }
         if (!row.dispatched) {
@@ -817,6 +834,8 @@ export class Coordinator {
         }
       } catch { /* Unknown execution or failed check repair retains ownership; scan other resources. */ }
     }
+    // Keep scan positions stable and commit removal only after the immutable receipt exists.
+    if (retired) this.queue.records = this.queue.records.filter(candidate => candidate !== retired);
     await this.saveChanged();
   }
   nextRequests(records, verified) {
@@ -932,12 +951,19 @@ export class Coordinator {
     await this.save(); // Actor and transition share the same authoritative CAS commit.
     return {request: this.publicQueueRow(row), audit, journal_sha: this.sha};
   }
+  arm() { return this.ctx.storage.setAlarm(Date.now() + 60000); }
   async operate(body) {
     if (['queue_view', 'queue_preview', 'queue_confirm'].includes(body?.action)) return this.operator(body);
     if (!body || !['enqueue', 'bind', 'complete', 'stop', 'tick', 'credential_release'].includes(body.action)) throw new Failure(400);
-    await this.ctx.storage.setAlarm(Date.now() + 60000);
-    await this.connect();
-    await this.load();
+    const tick = body.action === 'tick';
+    if (!tick) await this.arm(); // Durable recovery precedes admission and callbacks.
+    try { await this.connect(); await this.load(); }
+    catch (error) { if (tick) await this.arm(); throw error; }
+    if (tick) {
+      // Cron keeps checking GitHub. Do not perpetuate another wakeup for a known empty journal.
+      if (this.queue.records.length) { await this.arm(); await this.reconcile(); await this.advance(); }
+      return {state: 'ok'};
+    }
     if (body.action === 'credential_release') return this.releaseCredential(body);
     if (body.action === 'enqueue') {
       const row = await this.enqueue(body.request);
@@ -946,7 +972,6 @@ export class Coordinator {
     }
     if (body.action === 'bind' || body.action === 'complete') return this.callback(body);
     if (body.action === 'stop') return this.stop(body);
-    if (body.action === 'tick') { await this.reconcile(); await this.advance(); return {state: 'ok'}; }
     throw new Failure(400);
   }
   // Read only the persisted projection: no GitHub traffic, alarms, or queue transitions.
@@ -979,6 +1004,6 @@ export class Coordinator {
   }
   async alarm() {
     try { await this.serial(() => this.operate({action: 'tick'})); }
-    finally { await this.ctx.storage.setAlarm(Date.now() + 60000); }
+    catch (error) { await this.arm(); throw error; } // Includes failure to enter the serial queue.
   }
 }

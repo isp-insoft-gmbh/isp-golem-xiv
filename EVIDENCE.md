@@ -416,3 +416,33 @@ A blocked seat previously polled Actions from `advance`; now only dispatch-eligi
 These are local counters, not billed savings or a whole-system ten-repository load test.
 After rollout compare hourly `sum.rowsWritten` and `sum.duration`, then seven complete UTC days by namespace, script and database against the shared-account budget.
 Correlate with completed runs, webhook volume and queue occupancy before estimating marginal cost; investigate sustained DO duration and fetch traffic before onboarding broadly.
+
+## 2026-12-14: Coordinator maintenance and event fanout
+
+Baseline on [deployed #117](https://github.com/isp-insoft-gmbh/isp-golem-xiv/actions/runs/49259836407): [Toktrak canary](https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/49278954320) replied in 114 seconds.
+Its terminal row stayed after the audit, with no retirement receipt until another admission.
+The [Toktrak documentation run](https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/49280814619) bound and reached a terminal audit but stopped before agent execution: `existing branch has no ownership proof`.
+No branch was changed or guard bypassed to make the experiment pass.
+For a successful non-canary comparison, the [earlier performance run](https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/48908689714) completed on Dec 12, before the projection fix.
+
+| UTC window (exclusive end) | Coordinator row writes | GB-s | Subrequests |
+| --- | ---: | ---: | ---: |
+| Dec 14 11:41–11:46, before canary | 0 | 7.45 | 42 |
+| Dec 14 11:46–11:49, canary | 7 | 8.80 | 49 |
+| Dec 14 11:52–11:57, before documentation | 0 | 7.65 | 48 |
+| Dec 14 11:57–11:59, blocked documentation | 7 | 7.24 | 47 |
+| Dec 14 11:59–12:01, after documentation | 0 | 3.40 | 23 |
+| Dec 12 00:46–00:50, before performance | 432 | 8.78 | 78 |
+| Dec 12 00:50–00:54, performance | 405 | 11.92 | 85 |
+| Dec 12 00:54–00:58, after performance | 120 | 6.94 | 60 |
+
+These are namespace totals during each window, not per-run charges or measurements of the new maintenance code.
+On Dec 13 the Worker recorded 4,061 fetch and 1,434 cron invocations with zero invocation errors; median CPU was 1.73 ms for fetch and 13.57 ms for cron.
+The D1 session cache recorded just 75 rows read and 12 written that day; hourly indexed expiration and retention stay unchanged.
+
+Local `mise run test-worker` passed all 120 coordinator scenarios and the built Worker suites.
+A full 32-run queue across ten repositories and three seats drained across a restart with one dispatch, audit and retirement receipt per request, within 45 upstream calls per operation.
+A matching signed comment event now reaches admission without an extra maintenance tick when the journal exists.
+The empty-journal alarm test went from two re-arms to zero; uncertain reads still schedule recovery, and active ticks arm it before reconciliation.
+The response test exercises the 512 KiB ceiling, split UTF-8, slow-body abort and deadline cleanup after success or failure.
+After deployment compare matched windows for a canary and an ownership-valid non-canary, plus seven UTC daily totals; an empty synthetic queue is not evidence that production is idle.

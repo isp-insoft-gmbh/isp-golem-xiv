@@ -1638,12 +1638,8 @@ async fn process(
     if selected.is_empty() {
         return Ok(());
     }
-    // A persistent continuation precedes bounded candidate processing. No matching golem
-    // is discarded merely because this delivery exhausted its HTTP budget.
-    let tick = coordinate_budgeted(&env, &github, "tick", json!({})).await?;
-    if !(200..300).contains(&tick.status_code()) {
-        return Err(failure("event journal initialization failed"));
-    }
+    // The branch was confirmed before the claim. Persist the continuation before admission;
+    // another coordinator tick here would reconcile unrelated runs for every matching webhook.
     let work = EventWork {
         version: 2,
         head,

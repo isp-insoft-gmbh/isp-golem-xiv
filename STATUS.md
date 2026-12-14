@@ -3,7 +3,8 @@
 ## Cloudflare Free budget (2026-12-14)
 
 The coordinator exhausted the shared DO write quota on Dec 11; DO duration also exceeded the busy-day target on Dec 11–13.
-The projection change has local regression coverage, not seven days of production evidence.
+The projection change deployed from #117; the live Toktrak canary used seven coordinator row writes over its three-minute window.
+Coordinator maintenance and webhook fanout changes have passed the Worker suite, including a 32-run, ten-repository queue drain; production duration savings are not yet verified.
 See [baseline and follow-up](EVIDENCE.md#2026-12-14-cloudflare-free-baseline).
 
 Current state for whoever continues; decisions are in [DECISIONS.md](DECISIONS.md), proofs in [EVIDENCE.md](EVIDENCE.md), history in git and [history/](history/).

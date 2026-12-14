@@ -1220,6 +1220,38 @@ await scenario('terminal retirement reclaims capacity without replaying old requ
   assert.equal(f.dispatches.length, 34);
 });
 
+await scenario('32 runs across ten repositories and three seats drain without another admission', async f => {
+  f.enforceCallBudget = true;
+  f.runs.set(1, {id: 1, status: 'queued'});
+  const requests = Array.from({length: 32}, (_, i) => {
+    const name = `${repository}-${i % 10}`;
+    const id = 100 + i % 10;
+    f.repositories.set(name, {status:200, body:{id, full_name:name}});
+    return request(`member${i % 3}`, 'scale', {repository:name, repository_id:id, check_run_id:500 + i});
+  });
+  for (const req of requests) await f.enqueue(req);
+  assert.equal(f.queue().records.length, 32);
+  f.runs.delete(1);
+  const completed = new Set();
+  for (let tick = 0; tick < 100 && f.queue().records.length; tick++) {
+    if (tick === 3) await f.restart();
+    await f.call('tick');
+    for (const req of requests) {
+      if (f.row(req.delivery_id)?.state !== 'dispatching') continue;
+      assert.ok(!completed.has(req.delivery_id));
+      await f.bind(req, 5000 + req.check_run_id); await f.complete(req);
+      completed.add(req.delivery_id);
+    }
+  }
+  assert.equal(completed.size, 32);
+  assert.equal(f.dispatches.length, 32);
+  assert.equal(f.queue().records.length, 0);
+  for (const req of requests) {
+    assert.ok(f.refs.has(`refs/tags/golem-admin/${req.delivery_id}`));
+    assert.ok(f.refs.has(`refs/tags/golem-terminal/${req.delivery_id}`));
+  }
+});
+
 await scenario('bounded fair reconciliation reaches fifth run behind four unknown owners', async f => {
   const requests = Array.from({length: 5}, (_, i) => request(`seat${i}`, `golem${i}`, {check_run_id: 10 + i}));
   for (let i = 0; i < requests.length; i++) { await f.enqueue(requests[i]); await f.bind(requests[i], 1000 + i); }
@@ -1342,20 +1374,26 @@ await scenario('committed lost reservation, bind, terminal and retirement respon
   assert.equal(f.dispatches.length, 2, 'same-seat successors are still pending');
 });
 
-await scenario('idle ticks with a terminal row rewrite no journal', async f => {
+await scenario('maintenance retires audited work without another admission', async f => {
   const req = request(); await f.enqueue(req); await f.bind(req); await f.complete(req);
-  await f.call('tick'); // Publishes the immutable audit; may persist the scan cursor.
+  const tag = f.row(req.delivery_id).tag;
+  await f.call('tick'); // Publish the audit.
+  await f.restart(); await f.call('tick'); // Validate it before issuing the receipt.
+  assert.equal(f.row(req.delivery_id), undefined);
+  assert.equal(f.refs.get(`refs/tags/golem-terminal/${req.delivery_id}`), receipt(tag));
+  assert.ok(f.refs.has(`refs/tags/golem-admin/${req.delivery_id}`));
   const before = f.puts.length;
-  await f.call('tick'); await f.call('tick');
-  assert.equal(f.row(req.delivery_id).state, 'terminal', 'only an admission retires terminal rows');
-  assert.equal(f.puts.length, before, 'an unchanged journal is not rewritten');
+  await f.restart(); await f.call('tick'); await f.enqueue(req);
+  assert.equal(f.puts.length, before, 'idle maintenance and duplicate delivery write no journal');
+  assert.equal(f.dispatches.length, 1);
 });
 
 await scenario('conflicting retirement receipt keeps the row and still admits', async f => {
   const a = request(); await f.enqueue(a); await f.bind(a); await f.complete(a);
-  await f.call('tick');
-  // A receipt naming a different request tag is an integrity anomaly: never retire through it.
+  // Neither maintenance nor admission may replace a receipt naming a different request tag.
   f.refs.set(`refs/tags/golem-terminal/${a.delivery_id}`, 'f'.repeat(40));
+  await f.call('tick');
+  assert.equal(f.row(a.delivery_id).state, 'terminal');
   const b = request(); await f.enqueue(b);
   assert.equal(f.row(a.delivery_id).state, 'terminal', 'row stays while its receipt conflicts');
   assert.ok(f.row(b.delivery_id), 'the new request is admitted');

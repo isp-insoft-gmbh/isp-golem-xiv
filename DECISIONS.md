@@ -5,6 +5,8 @@
 Target at most 5% of each shared Free allowance across all Golems repositories on a normal day, 10% on a busy day.
 Measure storage against retained capacity and per-invocation CPU separately, not against a fictional daily CPU pool.
 Treat these as operating targets, not permission to drop work, loosen credential checks or purchase a plan.
+Keep cron discovery on its existing cadence; suppress the fallback alarm only after reading an empty authoritative journal.
+When no dispatch needs the budget, maintenance can retire one ordinary terminal row after validating its existing audit and establishing the same durable receipt used during admission.
 
 Decisions in force, by topic; each names the log entry it comes from.
 The dated history up to 2026-11-24 is in [history/decisions-log.md](history/decisions-log.md); new decisions get a dated entry under "Log" at the end of this file.
