@@ -6,7 +6,6 @@ Target at most 5% of each shared Free allowance across all Golems repositories o
 Measure storage against retained capacity and per-invocation CPU separately, not against a fictional daily CPU pool.
 Treat these as operating targets, not permission to drop work, loosen credential checks or purchase a plan.
 
-
 Decisions in force, by topic; each names the log entry it comes from.
 The dated history up to 2026-11-24 is in [history/decisions-log.md](history/decisions-log.md); new decisions get a dated entry under "Log" at the end of this file.
 
