@@ -966,8 +966,10 @@ try {
   const commentBody = 'ping event-nonce\r\n  preserve indentation and 🦀\n';
   const commentEvent = payload('member',commentBody);
   const beforeCommentEvent = state.queue.length;
+  const ticksBeforeEvent = state.internal.filter(call => call.action === 'tick').length;
   assert.equal((await deliver('v2-comment-context',commentEvent)).status,200);
   await eventually(() => state.queue.length === beforeCommentEvent + 1,'signed comment event admission');
+  assert.equal(state.internal.filter(call => call.action === 'tick').length,ticksBeforeEvent,'existing journal needs no maintenance tick for event fanout');
   const commentRequest = state.queue.at(-1);
   assert.equal(commentRequest.trigger,'event');
   assert.equal(commentRequest.golem,'echo');

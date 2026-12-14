@@ -35,4 +35,23 @@ coordinator.queue = {records: [records[0], {...records[1], resource: 'another-re
 records[0].seat = 'member';
 coordinator.api = () => assert.fail('blocked queue should not poll Actions for legacy runs');
 await coordinator.advance();
+
+// The minute cron still reads the authority; the fallback alarm is for known or uncertain work.
+let alarms = 0;
+ctx.storage.setAlarm = async () => { alarms++; };
+coordinator.connect = async () => {};
+coordinator.load = async () => { coordinator.queue = {records: []}; };
+await coordinator.alarm();
+assert.equal(alarms, 0, 'a confirmed empty journal must not perpetuate an alarm');
+coordinator.load = async () => { coordinator.queue = {records: [records[0]]}; };
+coordinator.reconcile = async () => { assert.equal(alarms, 1, 'arm recovery before working'); };
+await coordinator.alarm();
+assert.equal(alarms, 1, 'one fallback per active alarm');
+coordinator.load = async () => { throw new Error('journal unavailable'); };
+await assert.rejects(coordinator.operate({action:'tick'}), /journal unavailable/);
+assert.ok(alarms > 1, 'unknown is not empty');
+const beforeBusy = alarms;
+coordinator.waiters = 16;
+await assert.rejects(coordinator.alarm());
+assert.equal(alarms, beforeBusy + 1, 'a busy serial queue cannot lose the fallback');
 db.close();
