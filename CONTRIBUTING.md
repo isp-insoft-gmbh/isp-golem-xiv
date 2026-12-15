@@ -30,6 +30,7 @@ Router changes deploy from `trunk` automatically; runner changes reach golems on
 ## Setup
 
 1. Install Git, [mise](https://mise.jdx.dev) and [rustup](https://rustup.rs); rustup takes Rust from `rust-toolchain.toml`, mise installs every other tool from `mise.toml`.
+
 2. Clone, review `mise.toml` and run `mise trust` in the checkout, then check what mise cannot install for you, such as the MSVC build tools on Windows, WSL for the Worker suites and Docker:
 
    ```sh
@@ -37,6 +38,7 @@ Router changes deploy from `trunk` automatically; runner changes reach golems on
    ```
 
    It installs only Nushell, prints each missing prerequisite with its fix, and later runs as `mise run doctor`.
+
 3. Run `mise install`, then `mise run ci`, the same gate CI runs; the first run builds for a while.
 
 Code and tests behind `cfg(unix)` run only on Linux, so the coverage ratchet is enforced there and only reported on Windows.

@@ -21,7 +21,7 @@ insta = { version = "1.49", default-features = false }
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-worker = "0.8.7"
+worker = "0.9.0"
 wasm-bindgen = "0.2"
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 base64 = "0.22"
