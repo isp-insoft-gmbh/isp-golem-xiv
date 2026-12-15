@@ -1137,8 +1137,7 @@ pub fn dashboard_refusal(login: &str, reason: &str, golems: &[String]) -> String
     } else {
         refusal(reason, &[])
             .split_once('\n')
-            .map(|(_, explanation)| explanation.to_owned())
-            .unwrap_or_default()
+            .map_or_default(|(_, explanation)| explanation.to_owned())
     };
     format!(
         "<!-- isp-golem-xiv kind=refused reason={reason} -->\n@{login}, the run box of {} did not start a run. {explanation}",
@@ -1424,8 +1423,7 @@ pub fn queued_summary(seat_login: &str, choice: &SeatChoice, timeout_seconds: u3
     let fallback = choice
         .fallback
         .as_deref()
-        .map(|fallback| format!("\nfallback: {fallback}"))
-        .unwrap_or_default();
+        .map_or_default(|fallback| format!("\nfallback: {fallback}"));
     format!(
         "outcome: queued\nseat: {seat_login}/{}\nharness: {}\nmodel: {}\nbudget: {timeout_seconds}s\nlog: https://github.com/{OPS}/actions{fallback}\nStop: @isp-golem-xiv stop",
         choice.provider,
@@ -1478,8 +1476,7 @@ pub fn choose_seat(
             frontmatter
                 .model
                 .as_deref()
-                .map(|m| format!("/{m}"))
-                .unwrap_or_default()
+                .map_or_default(|m| format!("/{m}"))
         )),
     })
 }
@@ -1518,8 +1515,7 @@ pub fn help_reply(
                 choice.model.as_deref().unwrap_or("default"),
                 choice
                     .fallback
-                    .map(|f| format!(" (fallback: {f})"))
-                    .unwrap_or_default()
+                    .map_or_default(|f| format!(" (fallback: {f})"))
             ),
             None => format!("no seat; register one at {SEAT_URL}"),
         };

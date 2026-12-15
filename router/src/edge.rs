@@ -1030,15 +1030,12 @@ async fn onboarding_pull(
     let root = github
         .get(&format!("/repos/{repository}/contents?ref={head}"))
         .await?;
-    let names: Vec<&str> = root
-        .as_array()
-        .map(|entries| {
-            entries
-                .iter()
-                .filter_map(|entry| entry.get("name").and_then(Value::as_str))
-                .collect()
-        })
-        .unwrap_or_default();
+    let names: Vec<&str> = root.as_array().map_or_default(|entries| {
+        entries
+            .iter()
+            .filter_map(|entry| entry.get("name").and_then(Value::as_str))
+            .collect()
+    });
     let toolchain = ["mise.toml", ".mise.toml", ".tool-versions"]
         .into_iter()
         .find(|file| names.contains(file));
