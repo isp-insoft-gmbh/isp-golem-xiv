@@ -182,10 +182,11 @@ async function github(request) {
     if (adminInstallationFailure) return answer(503,{});
     assert.equal(url.searchParams.get('per_page'), '1');
     const page = Number(url.searchParams.get('page'));
-    return answer(200, {total_count:installation.length, repositories:installation.slice(page-1,page)});
+    return answer(200, {total_count:installation.length, repositories:state.installationPage ?? installation.slice(page-1,page)});
   }
   if (path === `/repos/${ops}/contents/scheduler-v2.json` || path === `/repos/${ops}/contents/events-v2.json` || path.startsWith(`/repos/${ops}/contents/events-v2/`)) {
     const previous = state.documents.get(path);
+    if (method === 'GET' && path.endsWith('/events-v2.json')) state.eventIndexReads = (state.eventIndexReads ?? 0) + 1;
     if (method === 'GET') return previous ? answer(200, {...previous, encoding:'base64'}) : answer(404, {});
     assert.equal(body.branch, 'golem-state');
     if (method === 'PUT' && !previous && state.failInitialDocument === path) {state.failInitialDocument = null; state.failedInitialDocument = path; return answer(503,{});}
@@ -901,6 +902,13 @@ try {
   installation = [metadata(repository),metadata(repository2)];
   const day = Date.UTC(2026,10,6,12);
   const scheduledBefore = state.queue.filter(req => req.trigger === 'schedule').length;
+  const beforeInvalidPage = cursor();
+  for (const invalid of [[metadata(repository),metadata(repository2)], [{id:0,full_name:repository}], [{id:99}]]) {
+    state.installationPage = invalid;
+    await tick(day);
+    assert.deepEqual(cursor(),beforeInvalidPage,'invalid installation page cannot advance durable work');
+  }
+  delete state.installationPage;
   await tick(day);
   assert.equal(cursor().selected.repository,repository);
   assert.equal(cursor().selected.golem,'alpha');
@@ -944,7 +952,9 @@ try {
   assert.equal(late[0].golem,'late');
   assert.equal(late[0].seat_login,'member');
   assert.equal(state.checks.length,checksBeforeLate+1,'late occurrence is prepared once');
+  const quietReads = state.eventIndexReads;
   for(let i=100;i<110;i++) await tick(day+i*60_000);
+  assert.equal(state.eventIndexReads-quietReads,10,'quiet cron checks the event index once per tick');
   assert.equal(state.queue.filter(req => req.repository === repository3 && req.trigger === 'schedule').length,1,'late occurrence admitted once');
   assert.equal(state.enqueueAttempts.filter(req => req.delivery_id === late[0].delivery_id).length,1,'late occurrence has exactly one raw admission attempt');
   assert.ok(oldScheduleIds.every(id => state.enqueueAttempts.filter(req => req.delivery_id === id).length === attemptsBeforeSweep.get(id)),'rescan never retries completed daily occurrences, including previously retried admissions');

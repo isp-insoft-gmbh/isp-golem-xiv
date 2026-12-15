@@ -151,7 +151,12 @@ impl Github {
         }
     }
 
-    async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<(u16, Value)> {
+    async fn call_bytes(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<(u16, Vec<u8>)> {
         if self.requests.get() >= SUBREQUESTS_MAX {
             return Err(failure("GitHub subrequest limit exceeded"));
         }
@@ -181,18 +186,21 @@ impl Github {
                 let mut response = Fetch::Request(request).send_with_signal(&signal).await?;
                 let status = response.status_code();
                 let bytes = response_bytes(&mut response, RESPONSE_BYTES_MAX).await?;
-                // Error bodies can contain sensitive context; never forward or log them.
-                let value = if bytes.is_empty() {
-                    Value::Null
-                } else {
-                    serde_json::from_slice(&bytes)
-                        .map_err(|_| failure("GitHub returned invalid JSON"))?
-                };
-                Ok((status, value))
+                Ok((status, bytes))
             },
             5000,
         )
         .await
+    }
+
+    async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<(u16, Value)> {
+        let (status, bytes) = self.call_bytes(method, path, body).await?;
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).map_err(|_| failure("GitHub returned invalid JSON"))?
+        };
+        Ok((status, value))
     }
 
     async fn get(&self, path: &str) -> Result<Value> {
@@ -2027,7 +2035,7 @@ async fn retire_event(github: &Github, id: &str, cursor_sha: Option<&str>) -> Re
     Ok(())
 }
 
-async fn discover_event(github: &Github, index: &EventIndex) -> Result<()> {
+async fn discover_event(github: &Github, index: &EventIndex) -> Result<bool> {
     let refs = github
         .get(&format!("/repos/{OPS}/git/matching-refs/tags/golem-event/"))
         .await?;
@@ -2047,13 +2055,13 @@ async fn discover_event(github: &Github, index: &EventIndex) -> Result<()> {
                 worker::console_error!(
                     "event admission capacity exceeded; pending source retained"
                 );
-                return Ok(());
+                return Ok(false);
             }
             update_event_index(github, id, true).await?;
-            break;
+            return Ok(true);
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 async fn event_tick(env: &Env, github: &Github) -> Result<()> {
@@ -2063,7 +2071,9 @@ async fn event_tick(env: &Env, github: &Github) -> Result<()> {
         return Ok(());
     }
     let (index, _) = event_index(github).await?;
-    discover_event(github, &index).await?;
+    if !discover_event(github, &index).await? && index.ids.is_empty() {
+        return Ok(());
+    }
     let (index, _) = event_index(github).await?;
     let Some(id) = index.ids.first() else {
         return Ok(());
@@ -2412,21 +2422,30 @@ async fn discover_schedule(
 ) -> Result<()> {
     // One installation repository per cron, one occurrence per batch: durable continuation,
     // only discovering repositories available to the App installation.
-    let info = if let Some(repository) = &cursor.repository {
-        json!({"full_name":repository.name,"id":repository.id})
+    #[derive(serde::Deserialize)]
+    struct RepositoryIdentity {
+        full_name: String,
+        id: u64,
+    }
+    #[derive(serde::Deserialize)]
+    struct Page {
+        repositories: Vec<RepositoryIdentity>,
+    }
+    let (repository, scan_id) = if let Some(repository) = &cursor.repository {
+        (repository.name.clone(), repository.id)
     } else {
-        let page = github
-            .get(&format!(
-                "/installation/repositories?per_page=1&page={}",
-                cursor.page
-            ))
-            .await?;
-        let repositories = page
-            .get("repositories")
-            .and_then(Value::as_array)
-            .filter(|repos| repos.len() <= 1)
-            .ok_or_else(|| failure("invalid installation repository batch"))?;
-        let Some(info) = repositories.first() else {
+        let path = format!("/installation/repositories?per_page=1&page={}", cursor.page);
+        let (status, bytes) = github.call_bytes(Method::Get, &path, None).await?;
+        if status != 200 {
+            return Err(failure("GitHub read failed"));
+        }
+        // Ignore the nested owner, URL templates and other unused GitHub metadata without allocating a JSON tree.
+        let mut page: Page = serde_json::from_slice(&bytes)
+            .map_err(|_| failure("invalid installation repository batch"))?;
+        if page.repositories.len() > 1 {
+            return Err(failure("invalid installation repository batch"));
+        }
+        let Some(info) = page.repositories.pop() else {
             // A second sweep discovers repos moved across earlier page boundaries.
             // Completed IDs prevent another execution or transferring a name cursor.
             cursor.done = !cursor.sweep_new;
@@ -2434,14 +2453,12 @@ async fn discover_schedule(
             cursor.sweep_new = false;
             return Ok(());
         };
-        info.clone()
+        (info.full_name, info.id)
     };
-    let repository = string(&info, "full_name")?;
-    let scan_id = info
-        .get("id")
-        .and_then(Value::as_u64)
-        .filter(|id| *id > 0)
-        .ok_or_else(|| failure("invalid installation repository ID"))?;
+    if scan_id == 0 {
+        return Err(failure("invalid installation repository ID"));
+    }
+    let repository = repository.as_str();
     if !cursor.completed.contains(&scan_id) && valid_repository(repository) {
         // Re-read metadata at execution time to confirm current App access and identity.
         if let Some(current) = github.repository(repository).await? {
