@@ -97,6 +97,10 @@ A golem with neither `triggers` nor `schedule` runs only when a person asks for 
 A golem with invalid frontmatter is disabled and reported; the rest keep working.
 The names `stop`, `seat`, and `help` are reserved and invalid as golem names.
 
+A golem keeps its branch name across work cycles.
+Closing or merging its marked PR ends the cycle; the router may retire the branch at that exact commit so the next run starts from the default branch.
+The agent does not manage branch cleanup.
+
 ## Triggers
 
 | Trigger | Starts when |

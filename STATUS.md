@@ -1,5 +1,11 @@
 # Status
 
+## Fixed golem branch names (2026-12-14)
+
+Close-event cleanup is implemented in the router with local Worker and Git protocol evidence.
+The existing Toktrak documentation branch was inspected, not changed; there is no historical sweep.
+See [cleanup evidence](EVIDENCE.md#2026-12-14-fixed-name-branch-cleanup).
+
 ## Cloudflare Free budget (2026-12-14)
 
 The coordinator exhausted the shared DO write quota on Dec 11; DO duration also exceeded the busy-day target on Dec 11–13.
@@ -7,7 +13,6 @@ The projection change deployed from #117; the live Toktrak canary used seven coo
 Coordinator maintenance deployed from #118: five-minute quiet windows used 0.34–0.40 GB-s versus 7.33 before deploy, despite seven other retained requests.
 The canary replied and retired; the perf run bound and retired but its host discovery was blocked by sandbox access restrictions.
 [Production verification](EVIDENCE.md#2026-12-14-production-coordinator-maintenance) covers these samples, not seven complete UTC days.
-The [cron CPU follow-up](EVIDENCE.md#2026-12-14-cron-cpu-baseline-and-quiet-tick-regression) removes one redundant event-index read per quiet tick and avoids building the full installation metadata tree; production CPU savings are not verified.
 See [baseline and follow-up](EVIDENCE.md#2026-12-14-cloudflare-free-baseline).
 
 Current state for whoever continues; decisions are in [DECISIONS.md](DECISIONS.md), proofs in [EVIDENCE.md](EVIDENCE.md), history in git and [history/](history/).

@@ -1,40 +1,32 @@
 # Run and troubleshoot
 
-Start the first line of an issue or pull request comment with the command:
+Comment on an issue or pull request with the command on the first line:
 
 ```text
 @isp-golem-xiv export-notes
 Which columns are included when I export an empty list?
 ```
 
-A bare `@isp-golem-xiv` lists the golems available in the repository.
-`@isp-golem-xiv seat` shows your providers and the registration link.
-Tick a **Run** box in the pinned **Golems** issue to start that golem on your seat.
-The App clears the box after handling it.
+A bare `@isp-golem-xiv` lists the repository’s golems.
+A mention or a **Run** box in the pinned **Golems** issue uses [your seat](seats.md#who-pays).
+Runs that need the same seat or the same golem wait rather than overlap.
 
 ## Follow a run
 
-Eyes mean the App saw the mention; a rocket means it dispatched the run.
-Runs on the same seat or for the same golem in the same repository wait rather than overlap.
-The `golem/<name>` check shows who pays, which harness and model ran, the budget, and the outcome.
-A golem can reply in the thread or publish verified changes on its own branch and pull request.
-On the pinned issue, **Last run** links to the actual pull request opened or updated, or the target check for a blocked run, when known.
-Open **Triggers and seats** for schedules, events and unattended payers.
-Open **Last-run details** for the paying seat, harness, model, UTC time and private log link.
+Eyes mean the App saw your mention; a rocket means it dispatched the run.
+Read the `golem/<name>` check for the outcome.
+If it says `blocked`, read the `reason:` line before retrying.
+If it says `incomplete`, review any verified work already published.
+To stop a run, comment `@isp-golem-xiv stop` in its thread; acknowledgement is not confirmation that it has ended.
 
-To request cancellation, comment `@isp-golem-xiv stop` in the run's thread.
-The runner handles the stop after preparation; an acknowledgement does not mean the run has ended.
+## What happens to the branch
 
-## When a run does not finish
+One golem keeps one branch name, not one branch per run.
+Leave its PR open to continue the same work.
+**Closing or merging the PR can delete its branch.**
+After cleanup, the next run starts from the default branch and can reuse the name.
 
-| What you see | What to do |
-| --- | --- |
-| Unknown golem | Check spelling, the **Disabled** section, and `golems/validate`. |
-| No seat | [Register a supported seat](seats.md), then make a new mention. |
-| `blocked` | Read the `reason:` line in the check before trying again. |
-| `incomplete` | Review any verified work already published; a later run continues the golem's branch. |
-
-The check links to the private run log, which requires separate access.
-Do not copy private logs, target code, or credentials into the public code repository.
-The [organization dashboard](https://isp-golem-xiv.isp-insoft-gmbh.workers.dev/admin) shows recent runs to signed-in organization members; load more records before interpreting totals.
-Its usage figures are observed runs and durations, not provider bills or billed Actions minutes.
+If the branch tip moved after closure, Golems leaves it alone.
+An old branch with no matching open golem PR can therefore block a run: inspect the closed PR and the branch before deleting anything.
+Do not reopen or start a PR on the unchanged branch while cleanup is running.
+See [cleanup rules](https://github.com/isp-insoft-gmbh/isp-golem-xiv/blob/trunk/OPERATIONS.md#run-observe-stop) and [blocked-run reasons](https://github.com/isp-insoft-gmbh/isp-golem-xiv/blob/trunk/OPERATIONS.md#diagnose-a-refusal-or-blocked-run).

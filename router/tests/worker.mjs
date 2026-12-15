@@ -91,6 +91,18 @@ async function github(request) {
     const token = {'member-code':'oauth-member-token', 'other-code':'oauth-other-token', 'outsider-code':'oauth-outsider-token'}[form.get('code')];
     return answer(200, token && form.get('client_secret') === 'fixture-client-secret' ? {access_token:token, token_type:'bearer', scope:''} : {error:'bad_verification_code'});
   }
+  const close = state.branchClose;
+  if (close && url.origin === 'https://github.com' && url.pathname.startsWith(`/${repository}.git/`)) {
+    assert.equal(request.headers.get('Authorization'),`Basic ${btoa('x-access-token:scoped-fixture')}`);
+    const ref = `refs/heads/${close.pull.head.ref}`;
+    const pkt = s => (s.length+4).toString(16).padStart(4,'0')+s;
+    const adv = request.method === 'GET';
+    if (!adv) {
+      assert.equal(await request.text(),pkt(`${head} ${'0'.repeat(40)} ${ref}\0report-status\n`)+'0000');
+      close.posts++;
+    }
+    return new ResponseType(adv ? '001f# service=git-receive-pack\n0000'+pkt(`${head} ${ref}\0delete-refs report-status\n`)+'0000' : pkt('unpack ok\n')+pkt(`ok ${ref}\n`)+'0000',{headers:{'Content-Type':`application/x-git-receive-pack-${adv?'advertisement':'result'}`}});
+  }
   const credential = state.credentialWorkflow;
   if (url.origin === 'https://token.actions.githubusercontent.com' && url.pathname === '/.well-known/jwks' && credential) {
     return answer(200, {keys:[credential.jwk]});
@@ -103,6 +115,18 @@ async function github(request) {
     return answer(500, {});
   }
   const body = (['POST','PUT'].includes(method) || (method === 'DELETE' && path.includes('/contents/'))) ? await request.json() : null;
+  if (close) {
+    if (path === '/app/installations/153964219/access_tokens' && body?.permissions) {
+      assert.deepEqual(body,{repository_ids:[99],permissions:{contents:'write'}});
+      close.tokens++; return answer(201,{token:'scoped-fixture'});
+    }
+    if (path === `/repos/${repository}/branches/golems%2Fretained`) return answer(200,close.branch);
+    if (path === `/repos/${repository}/pulls`) {
+      if (url.searchParams.get('state') === 'all') {close.lookups++; return answer(200,[close.latest]);}
+      return answer(200,close.open);
+    }
+    if (path === `/repos/${repository}/issues/43/comments`) { close.reports.push(body.body); return answer(201,{}); }
+  }
   if (path.startsWith(`/repos/${ops}/contents/`) && ['PUT','DELETE'].includes(method) && body?.branch === 'golem-state' && !state.refs.has('refs/heads/golem-state')) return answer(404, {message:'Branch not found'});
   if (credential) {
     if (path === `/repos/${ops}`) return answer(200, {id:500, full_name:ops,owner:{login:'isp-insoft-gmbh',id:600}});
@@ -350,6 +374,31 @@ async function eventually(condition, description) {
 function payload(login = 'member', command = '@isp-golem-xiv hello say fixture\n\n  Keep this indentation.\r\n@isp-golem-xiv other\n') {
   return {action:'created', sender:{id:42, login, type:'User'}, repository:{id:99, full_name:repository}, installation:{id:153964219}, issue:{number:1}, comment:{id:100, body:command, user:{id:42, login, type:'User'}}};
 }
+async function branchCloseCases() {
+  const pull = {state:'closed',closed_at:'2026-12-14T01:00:00Z',number:43,body:'<!-- isp-golem-xiv repository=99 golem=hello -->',user:{login:'isp-golem-xiv[bot]'},head:{ref:'golems/retained',repo:{id:99},sha:head},base:{ref:'trunk',repo:{id:99}}};
+  const event = {...payload(),action:'closed',number:43,pull_request:pull,comment:null,issue:null};
+  const branch = {name:pull.head.ref,protected:false,commit:{sha:head,author:{login:'isp-golem-xiv[bot]'},commit:{verification:{verified:true}}}};
+  const f = state.branchClose = {pull,latest:pull,branch,open:[],reports:[],posts:0,tokens:0,lookups:0};
+  try {
+    assert.equal((await deliver('bad-signature-close',event,false,false,'pull_request')).status,401);
+    for (const [label,modify] of [['human author',p=>p.user.login='member'],['fork',p=>p.head.repo.id=123],['missing marker',p=>p.body=''],['open',p=>p.state='open']]) {
+      const e = structuredClone(event); modify(e.pull_request); await deliver(`close-${label}`,e,true,false,'pull_request');
+    }
+    await deliver('owned-close',event,true,false,'pull_request');
+    await eventually(()=>f.posts===1,'owned close sends one leased deletion');
+    await deliver('owned-close',event,true,false,'pull_request');
+    for (const [name,change] of [['reopened',{state:'open'}],['new cycle',{number:44}],['reclosed',{closed_at:'2026-12-15T01:00:00Z'}]]) {
+      f.latest={...pull,...change}; const before=f.lookups;
+      await deliver(`stale-close-${name}`,event,true,false,'pull_request'); await eventually(()=>f.lookups>before,`revalidate ${name}`);
+    }
+    f.latest=pull;
+    for (const [name,mutate] of [['moved',()=>f.branch.commit.sha='b'.repeat(40)],['protected',()=>f.branch.protected=true],['human tip',()=>f.branch.commit.author.login='member'],['other open PR',()=>f.open=[{number:42}]],['shared assignment',()=>files.set('other.md','---\nbranch: golems/retained\n---\nOther task.')]]) {
+      f.branch = structuredClone(branch); f.open=[]; mutate(); const before=f.reports.length;
+      await deliver(`preserve-${name}`,event,true,false,'pull_request'); await eventually(()=>f.reports.length>before,`report ${name}`);
+    }
+    assert.equal(f.tokens,1); assert.equal(f.posts,1);
+  } finally { files.delete('other.md'); delete state.branchClose; }
+}
 function deliveryId(name) {
   const hex = createHash('sha256').update(name).digest('hex');
   return `${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20,32)}`;
@@ -500,6 +549,7 @@ try {
   dispatchStatus = 204;
   files.set('hello.md', '---\nbranch: golems/retained\nverify: cargo test\nowner: member\n---\nContinue retained branch.');
   const directDispatches = state.dispatches.length;
+  await branchCloseCases();
   files.set('credential-task.md', credentialDefinition);
   await credentialMention('v2-credential-mention');
   files.delete('credential-task.md');

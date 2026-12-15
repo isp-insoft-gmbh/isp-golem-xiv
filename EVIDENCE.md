@@ -471,15 +471,9 @@ D1 reported 14 rows read and eight written in the same interval.
 The samples verify reduced coordinator duration and maintenance retirement, not a successful perf benchmark, a Worker CPU improvement or compliance with the daily budget.
 Compare seven complete post-deploy UTC days starting Dec 15 against the shared-account targets.
 
-## 2026-12-14: Cron CPU baseline and quiet tick regression
+## 2026-12-14: Fixed-name branch cleanup
 
-Cloudflare `workersInvocationsAdaptive`, `scriptName=isp-golem-xiv`, `eventType=cron`, 15:00–15:30 UTC (exclusive end): 30 requests, zero invocation errors, 300 subrequests, CPU p50 21.97 ms and p99 54.81 ms.
-The live scheduler had 36 completed repository IDs; 90 of the latest 100 `golem-state` commits were scheduler advances.
-This does not mean 90 commits were safe to discard: the cursor covers installation changes and restarts.
-
-Ten quiet ticks in the built Worker fixture read the event index 20 times before the change and ten times afterwards.
-Source-ref discovery still runs on every eligible tick; finding new work or a nonempty index takes the fresh-read path.
-Installation discovery now decodes only the one repository identity it needs rather than cloning a JSON tree of unused metadata.
-An oversized page, zero repository ID or missing name cannot advance the durable cursor; the fixture still finds a repository added after convergence.
-`mise run test-worker` passed, including signed events, fairness and restart recovery, the real scheduled handler and all 120 coordinator scenarios.
-Compare a full quiet half hour after rollout against the baseline before attributing any change in CPU time; subrequests avoided in a fixture are not billed CPU measurements.
+The built Worker fixture signs a close event, serves synthetic PR, definition and branch evidence, checks the repository ID and contents-only write token request, and verifies the exact Git delete packet.
+Refusals cover moved or protected refs, human tips, competing open PRs and shared branch assignments.
+A separate local bare Git fixture runs real `git receive-pack`: an update between advertisement and push survives, an already moved branch receives no push, and the exact unchanged ref is deleted.
+These are not proof of a hosted GitHub deletion; no historical target branch was deleted for verification.
