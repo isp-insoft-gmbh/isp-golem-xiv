@@ -1,12 +1,14 @@
 # isp-golem-xiv
 
-A golem is a recurring coding task defined in the repository it works on.
-It answers in a GitHub thread or proposes a verified change in a pull request.
-You decide what to merge.
+Define a coding task once in Markdown.
+Run it from a GitHub comment, on a schedule or in response to an event.
+The golem replies in the thread or opens a pull request for you to review.
 
-## Define the task once
+[Handbook](https://isp-insoft-gmbh.github.io/isp-golem-xiv/) · [Admin dashboard](https://isp-golem-xiv.isp-insoft-gmbh.workers.dev/admin) · [Seats](https://isp-golem-xiv.isp-insoft-gmbh.workers.dev/seats) · [Ops workflows](https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/workflows/runner.yml) (private)
 
-`.golems/bugs.md`:
+## Example
+
+In an [enabled repository](https://isp-insoft-gmbh.github.io/isp-golem-xiv/enable.html), create `.golems/bugs.md`:
 
 ```markdown
 ---
@@ -25,14 +27,5 @@ The CSV export drops the last row when the list has exactly 100 entries.
 
 Your mention uses [your subscription seat](https://isp-insoft-gmbh.github.io/isp-golem-xiv/seats.html).
 The `golem/bugs` check reports the outcome and links to the private log.
-While the golem’s PR is open, later runs continue it on the same branch.
-Closing or merging the PR ends that work cycle; [branch cleanup](https://isp-insoft-gmbh.github.io/isp-golem-xiv/run.html#what-happens-to-the-branch) lets the next run reuse the name.
 
-## Reference
-
-- [Handbook](https://isp-insoft-gmbh.github.io/isp-golem-xiv/): enable a repository, write a golem, run it.
-- [Definition format and trigger rules](SPEC.md#the-golems-interface) · [Authoring index for coding agents](https://isp-insoft-gmbh.github.io/isp-golem-xiv/llms.txt).
-- [Operations](OPERATIONS.md): diagnose a blocked run or a seat problem.
-- [Contributing](CONTRIBUTING.md) · [Current state](STATUS.md) · [MIT License](LICENSE).
-
-I build and run isp-golem-xiv: [@bugabinga](https://github.com/bugabinga).
+[Operations guide](docs/OPERATIONS.md) · [Contributing](CONTRIBUTING.md) · [MIT License](LICENSE)

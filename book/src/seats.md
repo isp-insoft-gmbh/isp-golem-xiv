@@ -17,4 +17,4 @@ API keys are not supported.
 
 Provider, harness and model are preferences.
 The check reports what actually ran and why it fell back.
-See [seat selection](https://github.com/isp-insoft-gmbh/isp-golem-xiv/blob/trunk/SPEC.md#which-seat-and-model) for the rules and [registration](https://github.com/isp-insoft-gmbh/isp-golem-xiv/blob/trunk/OPERATIONS.md#register-a-seat) to replace an expired sign-in.
+See [seat selection](https://github.com/isp-insoft-gmbh/isp-golem-xiv/blob/trunk/docs/SPEC.md#which-seat-and-model) for the rules and [registration](https://github.com/isp-insoft-gmbh/isp-golem-xiv/blob/trunk/docs/OPERATIONS.md#register-a-seat) to replace an expired sign-in.

@@ -1,7 +1,7 @@
 # Contributing
 
 From a fresh clone to a merged change.
-[SPEC.md](SPEC.md) says what golems do, [DEVELOPMENT.md](DEVELOPMENT.md) holds the rules and goals for this code, [OPERATIONS.md](OPERATIONS.md) how golems are run.
+[SPEC.md](docs/SPEC.md) says what golems do, [DEVELOPMENT.md](docs/DEVELOPMENT.md) covers development and testing, [OPERATIONS.md](docs/OPERATIONS.md) how golems are run.
 
 ## How it fits together
 
@@ -25,7 +25,7 @@ Router changes deploy from `trunk` automatically; runner changes reach golems on
 | `tools/` | Nushell and Node scripts: deploy, release and its integrity check, container test, queue repair helper |
 | `ops/` | byte-for-byte mirror of the private ops repository's workflows |
 | `accept.nu`, `contract.nuon` | the acceptance judge and the promises it checks |
-| `evidence/`, `history/` | release integrity records, dated decision and evidence logs |
+| `evidence/` | release integrity records and acceptance references |
 
 ## Setup
 
@@ -72,8 +72,7 @@ flowchart TB
 2. Get `mise run ci` green locally, then open the pull request and explain context, problem and outcome in prose.
 3. Merge once `ci` is green on the exact head and every review thread is resolved; `trunk` stays linear.
 4. After the merge CI deploys the router; `/health` on the Worker shows the deployed commit.
-5. A runner change is live only after a release, an integrity record and the ops pin, in the order [OPERATIONS.md](OPERATIONS.md#release-and-verify) describes; a router change that needs new runner fields waits for that pin.
-6. Record decisions in [DECISIONS.md](DECISIONS.md) and the current state in [STATUS.md](STATUS.md).
+5. A runner change is live only after a release, an integrity record and the ops pin, in the order [OPERATIONS.md](docs/OPERATIONS.md#release-and-verify) describes; a router change that needs new runner fields waits for that pin.
 
 Three things are never your call alone: limits and security boundaries, promises in `contract.nuon`, and runs that spend someone's seat, including `mise run accept`.
 Nothing from a target repository, no code, log or credential, ever enters this public repository.

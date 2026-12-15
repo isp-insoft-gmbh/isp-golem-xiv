@@ -1,0 +1,10 @@
+- schedule-owner: https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/41800937735 router/tests/worker.mjs
+- incomplete: https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/41792613276 https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/41793038096
+- bot-owner: https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/41792488962 router/tests/worker.mjs
+- refused-no-seat: https://github.com/isp-insoft-gmbh/isp-golem-xiv-test-mw126nzr-2665e70b/issues/1#issuecomment-6613042205
+- seat-registration: https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/43202580042 router/tests/worker.mjs
+- seat-refresh: https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/43206088999 https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/43206718988 https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/43207333628
+- seat-replace: https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/43206088999 router/tests/worker.mjs
+- seat-left-org: router/tests/policy.rs router/tests/worker.mjs
+- admin-page: https://github.com/isp-insoft-gmbh/isp-golem-xiv/blob/0851629c8716f9cd32ecb117d67b8348c0722306/evidence/admin-page-20261117.json
+- refused-not-member: https://github.com/isp-insoft-gmbh/isp-golem-xiv-test-mw126nzr-2665e70b/issues/1#issuecomment-6613046125

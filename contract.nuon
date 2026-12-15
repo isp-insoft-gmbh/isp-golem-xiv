@@ -1,5 +1,5 @@
 # Acceptance contract of isp-golem-xiv: the single source of truth for promises the implementation keeps.
-# accept.nu checks every promise below; DEVELOPMENT.md, section "Acceptance contract", has the rules for changing this file.
+# accept.nu checks every promise below; docs/DEVELOPMENT.md, section "Acceptance contract", has the rules for changing this file.
 {
   version: 2
 
@@ -142,7 +142,7 @@
 
   # kind: prerequisite = provided by Oliver, exempt from red before green;
   #       check = verified live by accept.nu;
-  #       evidence = verified by the agent's own tests or a recorded run, listed in EVIDENCE.md.
+  #       evidence = verified by the agent's own tests or a recorded run, listed in evidence/promises.txt.
   promises: [
     {
       id: tester-scopes
@@ -289,14 +289,14 @@
       slice: 1
       kind: evidence
       text: "A member without a seat is refused with reason no-seat and a link to router.url + router.seats."
-      guide: "Cover it with a test that sends a signed delivery to the router, or record a run; add the link to EVIDENCE.md."
+      guide: "Cover it with a test that sends a signed delivery to the router, or record a run; add the link to evidence/promises.txt."
     }
     {
       id: refused-not-member
       slice: 1
       kind: evidence
       text: "A mention by a person outside org is refused with reason not-member, verified with a signed webhook delivery to the deployed router."
-      guide: "Sign a recorded delivery with the webhook secret, send it to <router.url><router.webhook>, and add the resulting comment's link to EVIDENCE.md."
+      guide: "Sign a recorded delivery with the webhook secret, send it to <router.url><router.webhook>, and add the resulting comment's link to evidence/promises.txt."
     }
 
     {
@@ -353,21 +353,21 @@
       slice: 2
       kind: evidence
       text: "A scheduled golem runs once on its day on its owner's seat."
-      guide: "Cover the schedule decision with unit tests and record one real scheduled run; add both to EVIDENCE.md."
+      guide: "Cover the schedule decision with unit tests and record one real scheduled run; add both to evidence/promises.txt."
     }
     {
       id: bot-owner
       slice: 2
       kind: evidence
       text: "An event caused by a bot other than app.bot runs a triggered golem on its owner's seat."
-      guide: "Cover it with a test of the seat decision and record one real run; add both to EVIDENCE.md."
+      guide: "Cover it with a test of the seat decision and record one real run; add both to evidence/promises.txt."
     }
     {
       id: incomplete
       slice: 2
       kind: evidence
       text: "A run that uses up its timeout ends as incomplete, publishes what passed verify, and the next run continues on its branch."
-      guide: "Record a run with a short timeout; add it to EVIDENCE.md."
+      guide: "Record a run with a short timeout; add it to evidence/promises.txt."
     }
 
     {
@@ -431,28 +431,28 @@
       slice: 3
       kind: evidence
       text: "A person registers a seat on the seats page, the browser encrypts it, the router never sees it, and the next mention runs on it."
-      guide: "Drive the page in a browser session Oliver provides; add the run link to EVIDENCE.md."
+      guide: "Drive the page in a browser session Oliver provides; add the run link to evidence/promises.txt."
     }
     {
       id: seat-refresh
       slice: 3
       kind: evidence
       text: "A refreshing seat whose sign-in is due for refresh is refreshed during a run, written back, and still works for the next two runs."
-      guide: "Seed a sign-in whose last refresh is older than the provider's refresh interval, then show the stored seat changed after the run; add the runs to EVIDENCE.md."
+      guide: "Seed a sign-in whose last refresh is older than the provider's refresh interval, then show the stored seat changed after the run; add the runs to evidence/promises.txt."
     }
     {
       id: seat-replace
       slice: 3
       kind: evidence
       text: "Registering again replaces the previous sign-in."
-      guide: "Add a test or recorded run to EVIDENCE.md."
+      guide: "Add a test or recorded run to evidence/promises.txt."
     }
     {
       id: seat-left-org
       slice: 3
       kind: evidence
       text: "Seats of people who left org are reported on the dashboard."
-      guide: "Cover it with a test of the dashboard rendering; add it to EVIDENCE.md."
+      guide: "Cover it with a test of the dashboard rendering; add it to evidence/promises.txt."
     }
 
     {
@@ -474,7 +474,7 @@
       slice: 4
       kind: evidence
       text: "The admin dashboard renders every section of SPEC.md, Admin dashboard, for a signed-in member."
-      guide: "Add a screenshot or recorded session to EVIDENCE.md."
+      guide: "Add a screenshot or recorded session to evidence/promises.txt."
     }
   ]
 }

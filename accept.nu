@@ -1,7 +1,7 @@
 #!/usr/bin/env nu
 # Black-box acceptance test for isp-golem-xiv.
 # It talks only to GitHub, Cloudflare's token check, and the router's public API, and checks every promise in contract.nuon.
-# Fix bugs here, never weaken a promise; DEVELOPMENT.md, section "Acceptance contract", has the rules.
+# Fix bugs here, never weaken a promise; docs/DEVELOPMENT.md, section "Acceptance contract", has the rules.
 # Every failure prints the promise, what was observed, and what to do next.
 
 # Check every promise up to --slice against the deployed system.
@@ -144,14 +144,14 @@ def preflight [c: record] {
   ]
 }
 
-# Evidence promises hold when EVIDENCE.md has a line `- <id>: ` with a link or a test path.
+# Evidence promises hold when evidence/promises.txt has a line `- <id>: ` with a link or a test path.
 def evidence [c: record, promises: list] {
-  let file = $env.FILE_PWD | path join EVIDENCE.md
+  let file = $env.FILE_PWD | path join evidence promises.txt
   let lines = if ($file | path exists) { open --raw $file | lines } else { [] }
   $promises | each {|p|
     check $p.id {||
       let line = $lines | where {|l| $l starts-with $"- ($p.id): " } | get -o 0
-      if $line == null or not ($line =~ 'https://\S+|\S+\.(rs|nu)\b') { $"EVIDENCE.md has no line `- ($p.id): <link to a run or path of a test>`" }
+      if $line == null or not ($line =~ 'https://\S+|\S+\.(rs|nu)\b') { $"evidence/promises.txt has no line `- ($p.id): <link to a run or path of a test>`" }
     }
   }
 }
