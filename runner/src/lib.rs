@@ -356,12 +356,9 @@ impl DispatchV1 {
             self.harness,
             self.timeout_seconds,
             self.log_url(run_id),
-            self.seat_note
-                .get()
-                .map(|note| format!(
-                    "\nseat refresh: not written back ({note}); the next run may need a new sign-in"
-                ))
-                .unwrap_or_default(),
+            self.seat_note.get().map_or_default(|note| format!(
+                "\nseat refresh: not written back ({note}); the next run may need a new sign-in"
+            )),
             self.fallback_line("\n")
         )
     }
@@ -371,8 +368,7 @@ impl DispatchV1 {
     pub fn fallback_line(&self, separator: &str) -> String {
         self.fallback
             .as_deref()
-            .map(|fallback| format!("{separator}fallback: {fallback}"))
-            .unwrap_or_default()
+            .map_or_default(|fallback| format!("{separator}fallback: {fallback}"))
     }
 
     #[must_use]
@@ -1186,6 +1182,29 @@ mod tests {
             assert!(parse(&legacy.to_string()).is_err());
             legacy.as_object_mut().unwrap().remove(field);
         }
+    }
+
+    #[test]
+    fn unattended_dispatch_checks_actor_seat_and_verification_command() {
+        let mut event: serde_json::Value = serde_json::from_str(&request_json()).unwrap();
+        event["version"] = serde_json::json!(2);
+        event["trigger"] = serde_json::json!("event");
+        event["branch"] = serde_json::json!("golems/hello");
+        event["queue_generation"] = serde_json::json!("12345678-1234-1234-1234-123456789abc");
+        event["owner"] = serde_json::json!("maintainer");
+        event["verify"] = serde_json::json!("cargo test");
+        assert!(parse(&event.to_string()).is_ok());
+        event["actor_login"] = serde_json::json!("dependabot[bot]");
+        assert!(parse(&event.to_string()).is_err());
+        event["seat_login"] = serde_json::json!("maintainer");
+        assert!(parse(&event.to_string()).is_ok());
+        for invalid in [" ".to_owned(), "cargo\ntest".to_owned(), "x".repeat(4097)] {
+            event["verify"] = serde_json::json!(invalid);
+            assert!(parse(&event.to_string()).is_err());
+        }
+        event["verify"] = serde_json::Value::Null;
+        event["trigger"] = serde_json::json!("schedule");
+        assert!(parse(&event.to_string()).is_err());
     }
 
     #[test]

@@ -3,7 +3,8 @@ name = "golem-runner"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-rust-version = "1.99.1"
+repository.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 base64 = "0.22"
