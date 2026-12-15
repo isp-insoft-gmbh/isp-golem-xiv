@@ -6,7 +6,7 @@ Put one recurring task in `.golems/<name>.md` and shared runtime rules in `.gole
 Keep it manual unless an owner agrees to pay for unattended runs.
 For code changes, set a non-mutating `verify` command and keep one stable branch name per golem.
 The runner publishes changes; Golems handles branch cleanup, not the agent.
-Use the [interface specification](https://github.com/isp-insoft-gmbh/isp-golem-xiv/blob/trunk/SPEC.md#the-golems-interface) for accepted names, fields and defaults.
+Use the [interface specification](https://github.com/isp-insoft-gmbh/isp-golem-xiv/blob/trunk/docs/SPEC.md#the-golems-interface) for accepted names, fields and defaults.
 
 - [Write a golem](https://isp-insoft-gmbh.github.io/isp-golem-xiv/write.html): working definition and verification guidance.
 - [Run and troubleshoot](https://isp-insoft-gmbh.github.io/isp-golem-xiv/run.html): outcomes, branch ownership and what closing a PR means.

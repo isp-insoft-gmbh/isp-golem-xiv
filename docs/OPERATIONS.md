@@ -191,7 +191,7 @@ Read-only runs print the snapshot, Mise selection and agent phases and end with 
 
 ## Roll out the session cache
 
-1. Before merging the first change that binds `SESSION_CACHE`, apply [the additive migration](router/migrations/0001_session_cache.sql) to `isp-golem-xiv-session-cache` (`84eefdd7-fcf5-4945-afe7-c5403d5d958e`) in the router Cloudflare account using the approved D1 migration path.
+1. Before merging the first change that binds `SESSION_CACHE`, apply [the additive migration](../router/migrations/0001_session_cache.sql) to `isp-golem-xiv-session-cache` (`84eefdd7-fcf5-4945-afe7-c5403d5d958e`) in the router Cloudflare account using the approved D1 migration path.
    Do not use the code repository or an external tool to upload a dump.
    This migration can be applied before the Worker change and replayed; it does not migrate or read existing queue state.
    If the current migration is already applied, no schema change is needed for approved reply excerpts.
@@ -220,7 +220,7 @@ The browser seals each value for the profile public key before upload; the Worke
 Grants require a declaration naming that profile at the displayed default-branch commit.
 Replacing or deleting a value removes all its grants; recreating a profile does not restore them.
 The profile store is not the transcript cache and writes no Git refs, Actions inputs, or GitHub secrets.
-The [generic workflow template](ops-staging/credential-runner.yml) omits private seat identities and is not the deployed file.
+The [generic workflow template](../ops-staging/credential-runner.yml) omits private seat identities and is not the deployed file.
 
 ### Enable management
 
@@ -278,6 +278,12 @@ An authorized sandbox can disclose any value it can read, including via its perm
    Verify previous versions refuse the versioned dispatch without falling back and never roll back queue code while credential records are active.
    Delete, replacement, or revoke governs future releases, not already issued values; revoke or rotate at the issuer if an issued value must stop working.
    Never restore grants automatically or assume deletion physically erases provider-managed backups.
+
+## Cloudflare Free budget
+
+Target at most 5% of each shared Free allowance across all Golems repositories on a normal day, 10% on a busy day.
+Measure storage against retained capacity and per-invocation CPU separately.
+Treat these as operating targets, not permission to drop work, loosen credential checks or purchase a plan.
 
 ## Release and verify
 

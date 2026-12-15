@@ -28,5 +28,5 @@ The runner publishes verified changes; the agent does not manage [branch cleanup
 
 Put shared runtime instructions in `.golems/_golems.md`.
 The starter’s `.golems/AGENTS.md` is for agents *writing definitions*, not for golems executing them.
-The [interface specification](https://github.com/isp-insoft-gmbh/isp-golem-xiv/blob/trunk/SPEC.md#the-golems-interface) lists allowed filenames, reserved names, frontmatter fields and defaults.
+The [interface specification](https://github.com/isp-insoft-gmbh/isp-golem-xiv/blob/trunk/docs/SPEC.md#the-golems-interface) lists allowed filenames, reserved names, frontmatter fields and defaults.
 Check `golems/validate` before merging.

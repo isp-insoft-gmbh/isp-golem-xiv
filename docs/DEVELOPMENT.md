@@ -1,9 +1,5 @@
 # Development
 
-Goals for how `isp-golem-xiv` is built.
-They describe the target, not today's state; the agent moves the repository toward them and records gaps in `DECISIONS.md`.
-Where a goal and a deadline conflict, the goal wins only if the gap would be hard to close later.
-
 ## Working rules
 
 - **Two repositories.** Code, tests and releases live in this public repository; the runner workflow, seats and every golem run live in the private ops repository `isp-golem-xiv-ops`. Nothing from a target repository ever reaches this repository.
@@ -24,7 +20,7 @@ The style is [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/d
 - **Push control flow up, data transformation down.** Nondeterministic I/O sits at the edges, around deterministic logic.
 - **Small interfaces with defined failure behavior.**
 - **Precise names.** Nouns and verbs without abbreviations; qualifiers as suffixes, e.g. `timeout_ms_max`.
-- **No dependency without a reason.** Standard library first; every crate is a decision recorded in `DECISIONS.md`.
+- **No dependency without a reason.** Standard library first; justify dependencies in the pull request.
 - **Documentation comments only where they add something** the signature does not say; comments explain why, not what.
 - **No `unsafe`.**
 
@@ -32,23 +28,7 @@ The style is [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/d
 
 - Rust edition 2024, toolchain pinned to an exact version in `rust-toolchain.toml` with `clippy`, `rustfmt`, and the `wasm32-unknown-unknown` target; rustup reads it, mise does not manage Rust.
   A toolchain bump is its own pull request, so new lints never break `trunk` unannounced.
-- `rustfmt` with defaults.
-- Clippy groups `all`, `pedantic`, `suspicious`, `complexity`, `perf`, and `style` as warnings; CI turns every warning into an error.
-- `unsafe_code` is forbidden; `let_underscore_drop` and `irrefutable_let_patterns` are denied.
-- Every crate denies `unwrap_used`, `expect_used`, `indexing_slicing`, and `panic` outside tests, because the router, the runner and the xtask all handle external input.
-- A lint is only silenced at the narrowest scope, with a reason in a comment.
-- Beyond Rust, one tool per class of bug, all installed by mise, all part of `mise run ci`, all blocking:
-
-| Tool | Catches |
-|---|---|
-| `cargo-deny` | unwanted licenses, duplicate or banned crates, unknown sources; advisories block only pull requests that change `Cargo.lock`, a scheduled run reports new ones |
-| `cargo-machete` | dependencies that are not used |
-| `actionlint` | broken workflow files |
-| `zizmor` | insecure workflows: script injection, unpinned actions, broad permissions |
-| `typos` | typos in code, identifiers, and documentation |
-| `rumdl` | Markdown, configured in `.rumdl.toml` |
-| `dprint` | TOML formatting |
-| `nu-check` | Nushell scripts that do not parse |
+- Silence lints only at the narrowest scope and explain why in a comment.
 
 ## Router on Cloudflare Workers
 
@@ -86,17 +66,8 @@ WSL failures fail the task; there is no automatic native retry.
 Set `GOLEM_WORKER_TESTS_NATIVE` for a native diagnostic run, where oversized uploads can reset instead of returning 413.
 Linux CI runs the same suites natively and remains the merge gate.
 
-### Mutation testing
-
-Mutation testing improves tests during development; it is never a gate and has no target score.
-Principles from pitest ([Don't let your code dry](https://blog.pitest.org/dont-let-your-code-dry/)) apply to `cargo-mutants`, with one Rust constraint: every mutant is a rebuild, so compute and disk grow fast.
-
-- **Mutate while the code is wet.** Run it on what is being changed, during the change, and act on the result right away.
-- **Smallest scope that answers the question.** Only the files or functions just touched, never the whole workspace by default.
-- **Cheapest useful run.** Only the tests that cover the mutated code, tight timeouts, incremental runs that skip mutants already caught, bounded parallelism, builds reused instead of copied where the tool allows.
-- **Observe resources.** Every run records wall time, CPU time, and peak disk use; the agent keeps runs within a budget it measures and writes down, and cleans up build output afterwards.
-- **A survivor is a question, not a failure.** Answer it with a better test, simpler code, or a short reason to leave it.
-- **CI stays optional.** At most an informational run on changed lines of a pull request, within a hard time budget, never blocking a merge.
+Run mutation tests against changed behavior during development, not as a CI gate.
+Limit the scope to relevant tests, record wall time, CPU time and peak disk use, then clean up build output.
 
 ## Mise
 
@@ -108,28 +79,6 @@ Mise is the single entry point for people, the agent, and CI.
 - Orchestration is one-way: mise calls the tools, the tools never call mise tasks.
   The Windows xtask uses WSL `mise exec` only to initialize the Linux environment for the unchanged Worker suites.
 
-## Tooling
-
-| Tool | Language | Tasks |
-|---|---|---|
-| xtask crate `x/` | Rust, same lints and tests as the product | `ci`, `test`, `test-worker`, `coverage`, `fmt`, `worker`, `dist` |
-| `accept.nu` | Nushell | `accept` |
-| `tools/release.nu`, `tools/gh-settings.nu`, `tools/deploy.nu`, `tools/agent-container-test.nu`, `tools/doctor.nu` | Nushell | `release`, `gh-settings`, `deploy`, `test-agent`, `doctor` |
-
-- Build logic is Rust so it is tested and linted like the product.
-- The judge and the repository administration stay Nushell: they share no code, helpers, or bugs with the product they check or configure.
-- mise invokes the xtask with `cargo run -p x -- <task>` and the Nushell scripts with `nu --no-config-file <script>`.
-- The xtask's `ci` calls `tools/ci.nu` only to parse-check the Nushell scripts and NUON data, which needs Nushell itself.
-
-## Commits and pull requests
-
-- A commit subject is short, concrete, and imperative, without a final period, e.g. `fix(router): ignore events sent by the App`.
-- One coherent change per commit; a body only when the subject cannot carry the reason.
-- A pull request explains context, the problem, why this change, and the outcome, in prose; it does not restate passing checks.
-- Tone is plain, direct, and technical, without marketing or emoji.
-- No AI attribution or trailers.
-- Pull requests are squashed or rebased; `trunk` stays linear.
-
 ## Changelog and releases
 
 - A release is one intent: `mise run release -- "<message>"` pushes the next annotated tag `v<n>`, counting up from `v0`, with that message.
@@ -137,15 +86,6 @@ Mise is the single entry point for people, the agent, and CI.
 - Release notes are generated from the tag message, merged pull requests, and commits not covered by them.
 - There is no `CHANGELOG.md` in the repository; release notes live in GitHub releases, and the Pages site builds its changelog page from them.
 - Released artifacts are immutable; the ops repository pins a version.
-
-## Documentation
-
-- `README.md` says what it is and how to start in under a minute.
-- `CONTRIBUTING.md` gets a new developer from a clone to a merged change.
-- `SPEC.md` says what it does, `DEVELOPMENT.md` how it is developed, `OPERATIONS.md` how it is run, `DECISIONS.md` which decisions are in force, `EVIDENCE.md` what proves the evidence promises, and `STATUS.md` where things stand.
-- `history/` keeps the dated decision and evidence logs; new decisions get a dated entry under "Log" in `DECISIONS.md` and a topic entry when they change a rule.
-- User documentation is written for the people who meet golems on GitHub: how to enable, write, run, and pay for golems.
-- Examples in documentation are tested: Rust examples as doc tests, golem examples by the product's own golem parser.
 
 ## GitHub Pages
 
@@ -194,17 +134,23 @@ Promises come in three kinds:
 
 - **prerequisite**: provided by Oliver, such as App settings and tokens; a failing one is reported as blocked.
 - **check**: verified live by `accept.nu` against the deployed system.
-- **evidence**: behavior `accept.nu` cannot drive, such as a second person, a browser sign-in or a schedule; it is proven by a test or a recorded run listed in `EVIDENCE.md` as `- <id>: <link or test path> <one line>`.
+- **evidence**: behavior `accept.nu` cannot drive, such as a second person, a browser sign-in or a schedule; it is proven by a test or a recorded run listed in `evidence/promises.txt` as `- <id>: <link or test path> <one line>`.
 
 Rules for the judge:
 
 - **Fix, never weaken.** Bugs in `accept.nu`, such as a wrong API path, parsing or flakiness, are fixed; promises are never relaxed.
-- **The contract changes only with Oliver.** Promises are added, removed or reworded only with his approval; a promise believed wrong becomes a proposal in `DECISIONS.md`.
-- **One commit per change.** Each change to `accept.nu` or `contract.nuon` is its own commit `fix(accept): <what>` with the reason and the failing output, and a `DECISIONS.md` entry.
+- **The contract changes only with Oliver.** Promises are added, removed or reworded only with his approval.
+- **One commit per change.** Each change to `accept.nu` or `contract.nuon` is its own commit `fix(accept): <what>` with the reason and the failing output.
 - **Red before green.** A new check is seen failing against a system without the behavior before it is seen passing.
 
 Usage: `mise run accept -- --slice <n>`; `--preflight` runs only the static checks and the evidence lookup and creates nothing; `--keep` keeps the test repositories.
 A full `--slice 4` run spends about a dozen seat runs and deletes its test repositories afterwards; it sweeps leftovers older than a day at start.
+
+## Queue recovery
+
+The coordinator must not grant a second run while the first might still publish.
+Retry communication, not execution: a delivery claim prevents duplicate dispatch but cannot make GitHub Actions transactional.
+Keep cron discovery on its existing cadence and suppress the fallback alarm only after reading an empty authoritative journal.
 
 ## Internals
 
@@ -221,7 +167,3 @@ The runner binds before any agent access and sends `complete` only after agent a
 Worker bindings are `APP_PRIVATE_KEY`, `APP_CLIENT_SECRET`, `WEBHOOK_SECRET`, `VERSION`, the Durable Object `COORDINATOR` and the private D1 database `SESSION_CACHE`.
 Session capture uses a separate signed runner route, not a queue operation.
 The coordinator only checks the persisted bind projection for that route; event chunks never enter the queue journal or an audit.
-
-## Admin dashboard
-
-It is a product feature, specified in [SPEC.md](SPEC.md#admin-dashboard).

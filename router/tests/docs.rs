@@ -5,8 +5,8 @@ use router::parse_golem;
 
 const DOCUMENTS: [(&str, &str); 4] = [
     ("README.md", include_str!("../../README.md")),
-    ("SPEC.md", include_str!("../../SPEC.md")),
-    ("OPERATIONS.md", include_str!("../../OPERATIONS.md")),
+    ("SPEC.md", include_str!("../../docs/SPEC.md")),
+    ("OPERATIONS.md", include_str!("../../docs/OPERATIONS.md")),
     ("book/src/write.md", include_str!("../../book/src/write.md")),
 ];
 

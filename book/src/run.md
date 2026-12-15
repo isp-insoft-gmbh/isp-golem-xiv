@@ -29,4 +29,4 @@ After cleanup, the next run starts from the default branch and can reuse the nam
 If the branch tip moved after closure, Golems leaves it alone.
 An old branch with no matching open golem PR can therefore block a run: inspect the closed PR and the branch before deleting anything.
 Do not reopen or start a PR on the unchanged branch while cleanup is running.
-See [cleanup rules](https://github.com/isp-insoft-gmbh/isp-golem-xiv/blob/trunk/OPERATIONS.md#run-observe-stop) and [blocked-run reasons](https://github.com/isp-insoft-gmbh/isp-golem-xiv/blob/trunk/OPERATIONS.md#diagnose-a-refusal-or-blocked-run).
+See [cleanup rules](https://github.com/isp-insoft-gmbh/isp-golem-xiv/blob/trunk/docs/OPERATIONS.md#run-observe-stop) and [blocked-run reasons](https://github.com/isp-insoft-gmbh/isp-golem-xiv/blob/trunk/docs/OPERATIONS.md#diagnose-a-refusal-or-blocked-run).

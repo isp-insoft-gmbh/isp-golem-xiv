@@ -1,7 +1,7 @@
 # isp-golem-xiv
 
 This document states what the product does and why; how it is built is left to the implementation.
-Names, markers, limits, and provider ids are defined once in [contract.nuon](contract.nuon).
+Names, markers, limits, and provider ids are defined once in [contract.nuon](../contract.nuon).
 
 ## Overview
 
@@ -252,7 +252,6 @@ Every organization member can open it after signing in with GitHub.
 | Repositories | installed repositories, disabled golems, optional explicit starter-PR action where `.golems/` is missing |
 
 Everything shown is derived from GitHub: runs in the ops repository with one machine-readable audit record each, seat names, the App installation, and the golem index.
-The implementation chooses the audit record's form and records it in `DECISIONS.md`.
 The dashboard works within Workers Free limits and never shows a credential.
 Log links lead to the ops repository, so only people with access to it can read logs.
 
