@@ -5,7 +5,7 @@ all-features = true
 version = 2
 ignore = [
   # Oliver approved 2026-11-20. Unmaintained, not a vulnerability; reached only through the
-  # wasm Cloudflare `worker` crate (0.8.7, and 0.9.0 still requires it). Drop once worker does.
+  # wasm Cloudflare `worker` crate (0.9.0). Drop once worker does.
   { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; only via wasm worker crate, no maintained replacement upstream" },
 ]
 
@@ -36,7 +36,7 @@ wildcards = "deny"
 skip = [
   { name = "base64", version = "=0.22.1", reason = "jsonwebtoken 9, pem 3 and reqwest 0.12 require 0.22; hyper-util 0.1.21 requires incompatible 0.23" },
   { name = "getrandom", version = "=0.2.17", reason = "ring 0.17 requires 0.2; tempfile 3.27 requires 0.4; consumers expose incompatible generation APIs" },
-  { name = "syn", version = "=2.0.119", reason = "worker 0.8.7 uses pin-project and strum macros on syn 2 while current serde and wasm-bindgen macros require syn 3" },
+  { name = "syn", version = "=2.0.119", reason = "worker 0.9.0 uses pin-project and strum macros on syn 2 while current serde and wasm-bindgen macros require syn 3" },
   { name = "windows-sys", version = "=0.52.0", reason = "ring 0.17 still targets Windows bindings 0.52; tokio and tempfile use 0.61 bindings" },
 ]
 
