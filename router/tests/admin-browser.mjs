@@ -53,8 +53,12 @@ const server = createServer(async (req, res) => {
           reply: {kind:'blocked',text:'Maintainer approval needed.\n<em id="fixture-injection">Literal, not markup</em>',truncated:true}
         });
       case '/v1/admin/undispatched': return reply(200, {runs:[], listing_complete:true, next_page:null, malformed_audits:0});
-      case '/v1/admin/seats': return reply(200, {seats:[], complete:true});
-      case '/v1/admin/repositories': return reply(200, {repositories, total_repositories:repositories.length, complete:true, next_page:null});
+      case '/v1/admin/seats': return reply(200, {seats:[{person:'example-alex', provider:'anthropic', membership:'active', identity:'GitHub login', refreshing:false}], complete:true});
+      case '/v1/admin/repositories/index': return reply(200, {repositories:repositories.map(({repo},i) => ({repo,repository_id:i+1,page:i+1,pushed_at:'2026-11-02T00:00:00Z'})), total_repositories:repositories.length});
+      case '/v1/admin/repositories': {
+        const page = Number(url.searchParams.get('page'));
+        return reply(200, {repositories:[{...repositories[page-1],repository_id:page}]});
+      }
       case '/seats.js': return reply(200, '', 'text/javascript'); // Crypto is covered against the delivered Worker.
       case '/v1/admin/credential-profiles':
         profileReads++;
@@ -244,11 +248,18 @@ try {
   await until(text('Confirm pending cancellation'));
   await click('Confirm pending cancellation');
   await until(text('Cancellation recorded'));
+  for (const page of ['Seats','Usage','Health']) {
+    await click(page, 'nav a');
+    await until(`document.querySelector('[data-view="${page.toLowerCase()}"]').offsetWidth > 0`);
+    await noOverflow();
+    await shot('desktop-light-' + page.toLowerCase());
+  }
   await click('Repositories', 'nav a');
-  await until(text('Not configured'));
-  assert.deepEqual(await js(`[...document.querySelectorAll('#repositories .record-group h3')].map(heading => heading.textContent)`), ['Configured','Not configured','Unknown']);
+  await until(text('Review starter PR'));
+  await until(`!document.querySelector('#repositories').innerText.includes('Checking')`);
+  assert.deepEqual(await js(`[...document.querySelectorAll('#repositories .record-group h3')].map(heading => heading.textContent)`), ['Not configured','Configured','Unknown']);
   assert.equal(await js(text('Mixed')), true);
-  assert.equal(await js(text('Review starter PR')), false);
+  assert.equal(await js(text('Create starter PR')), false);
   await shot('desktop-light-repositories');
   await size(360, 720, 'light');
   await noOverflow();
@@ -270,13 +281,15 @@ try {
   await shot('mobile-light-profile-management');
   await click('Back to repositories');
   await size(1120, 900, 'light');
-  await click(repo);
   await click('Review starter PR');
   await until(text('Review before merging.'));
   assert.equal(starts, 0);
   await shot('desktop-light-starter-preview');
   await click('Create starter PR');
   await until(text('Existing starter PR, which may be closed'));
+  assert.equal(await js(text('Create starter PR')), false);
+  assert.equal(await js(text('Open starter PR')), true);
+  await shot('desktop-light-starter-result');
   denied = true;
   await call('Page.navigate',{url:`${local}/admin?member`});
   await until(text('Queue is restricted'));

@@ -180,6 +180,10 @@ async function github(request) {
   if (path === `/repos/${ops}/actions/variables/GOLEM_PROTOCOL_VERSION`) return answer(protocol2 ? 200 : 404, {value:'2'});
   if (path === '/installation/repositories') {
     if (adminInstallationFailure) return answer(503,{});
+    if (url.searchParams.get('per_page') === '20') {
+      const start = (Number(url.searchParams.get('page')) - 1) * 20;
+      return answer(200, {total_count:installation.length, repositories:installation.slice(start,start+20)});
+    }
     assert.equal(url.searchParams.get('per_page'), '1');
     const page = Number(url.searchParams.get('page'));
     return answer(200, {total_count:installation.length, repositories:state.installationPage ?? installation.slice(page-1,page)});
@@ -1682,6 +1686,10 @@ async function seatRegistration() {
   installation = [metadata(unavailableRepository),metadata(repository)];
   adminRepositoryFailures.add(unavailableRepository);
   try {
+    installation[1].pushed_at = '2026-02-01T10:00:00Z';
+    const index = await (await adminRequest('repositories/index')).json();
+    assert.equal(index.total_repositories,2);
+    assert.deepEqual(index.repositories[1], {repo:repository, repository_id:installation[1].id, page:2, pushed_at:installation[1].pushed_at});
     const unavailablePage = await (await adminRequest('repositories')).json();
     assert.equal(unavailablePage.repositories[0].repo,unavailableRepository);
     assert.equal(unavailablePage.repositories[0].repository_id,100);
@@ -1694,6 +1702,14 @@ async function seatRegistration() {
     assert.equal(healthyPage.repositories[0].metadata_status,'available');
     assert.equal(healthyPage.repositories[0].enabled,true);
     assert.equal(healthyPage.next_page,null);
+
+    installation = Array.from({length:101}, (_,i) => ({
+      full_name:`isp-insoft-gmbh/project-${i+1}`, id:i+1, description:'x'.repeat(6000),
+    }));
+    const bounded = await (await adminRequest('repositories/index')).json();
+    assert.equal(bounded.total_repositories,101);
+    assert.equal(bounded.repositories.length,100);
+    assert.deepEqual(bounded.repositories.at(-1), {repo:'isp-insoft-gmbh/project-100', repository_id:100, page:100, pushed_at:null});
   } finally {
     installation = previousInstallation;
     adminRepositoryFailures.delete(unavailableRepository);
