@@ -713,35 +713,42 @@ async fn seats(github: &Github) -> Result<Value> {
 // Keep the same installation order and scan bound as the single-repository
 // inspector. The client checks id and name again if installation order changes.
 async fn repository_index(github: &Github) -> Result<Value> {
-    let list = github
-        .get(&format!(
-            "/installation/repositories?per_page={}&page=1",
-            policy::PAGE_MAX
-        ))
-        .await?;
-    let entries = list
-        .get("repositories")
-        .and_then(Value::as_array)
-        .filter(|entries| entries.len() as u64 <= policy::PAGE_MAX)
-        .ok_or_else(|| failure("invalid installations"))?;
-    let total = list
-        .get("total_count")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| failure("invalid installation total"))?;
+    // Full GitHub records can exceed RESPONSE_BYTES_MAX in a single 100-item page.
+    const BATCH: u64 = 20;
     let mut rows = Vec::new();
-    for (index, entry) in entries.iter().enumerate() {
-        let name = entry["full_name"]
-            .as_str()
-            .filter(|name| valid_repository(name))
-            .ok_or_else(|| failure("invalid repository"))?;
-        let id = entry["id"]
-            .as_u64()
-            .filter(|id| *id > 0)
-            .ok_or_else(|| failure("invalid repository id"))?;
-        rows.push(json!({
-            "repo": name, "repository_id": id, "page": index + 1,
-            "pushed_at": entry["pushed_at"].as_str(),
-        }));
+    let mut total = 0;
+    for page in 1..=policy::PAGE_MAX.div_ceil(BATCH) {
+        let list = github
+            .get(&format!(
+                "/installation/repositories?per_page={BATCH}&page={page}"
+            ))
+            .await?;
+        let entries = list
+            .get("repositories")
+            .and_then(Value::as_array)
+            .filter(|entries| entries.len() as u64 <= BATCH)
+            .ok_or_else(|| failure("invalid installations"))?;
+        total = list
+            .get("total_count")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| failure("invalid installation total"))?;
+        for entry in entries {
+            let name = entry["full_name"]
+                .as_str()
+                .filter(|name| valid_repository(name))
+                .ok_or_else(|| failure("invalid repository"))?;
+            let id = entry["id"]
+                .as_u64()
+                .filter(|id| *id > 0)
+                .ok_or_else(|| failure("invalid repository id"))?;
+            rows.push(json!({
+                "repo": name, "repository_id": id, "page": rows.len() + 1,
+                "pushed_at": entry["pushed_at"].as_str(),
+            }));
+        }
+        if entries.len() as u64 != BATCH || rows.len() as u64 >= total {
+            break;
+        }
     }
     Ok(json!({"repositories":rows,"total_repositories":total}))
 }

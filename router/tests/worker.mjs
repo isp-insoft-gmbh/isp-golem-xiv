@@ -180,9 +180,9 @@ async function github(request) {
   if (path === `/repos/${ops}/actions/variables/GOLEM_PROTOCOL_VERSION`) return answer(protocol2 ? 200 : 404, {value:'2'});
   if (path === '/installation/repositories') {
     if (adminInstallationFailure) return answer(503,{});
-    if (url.searchParams.get('per_page') === '100') {
-      assert.equal(url.searchParams.get('page'), '1');
-      return answer(200, {total_count:installation.length, repositories:installation.slice(0,100)});
+    if (url.searchParams.get('per_page') === '20') {
+      const start = (Number(url.searchParams.get('page')) - 1) * 20;
+      return answer(200, {total_count:installation.length, repositories:installation.slice(start,start+20)});
     }
     assert.equal(url.searchParams.get('per_page'), '1');
     const page = Number(url.searchParams.get('page'));
@@ -1702,6 +1702,14 @@ async function seatRegistration() {
     assert.equal(healthyPage.repositories[0].metadata_status,'available');
     assert.equal(healthyPage.repositories[0].enabled,true);
     assert.equal(healthyPage.next_page,null);
+
+    installation = Array.from({length:101}, (_,i) => ({
+      full_name:`isp-insoft-gmbh/project-${i+1}`, id:i+1, description:'x'.repeat(6000),
+    }));
+    const bounded = await (await adminRequest('repositories/index')).json();
+    assert.equal(bounded.total_repositories,101);
+    assert.equal(bounded.repositories.length,100);
+    assert.deepEqual(bounded.repositories.at(-1), {repo:'isp-insoft-gmbh/project-100', repository_id:100, page:100, pushed_at:null});
   } finally {
     installation = previousInstallation;
     adminRepositoryFailures.delete(unavailableRepository);
