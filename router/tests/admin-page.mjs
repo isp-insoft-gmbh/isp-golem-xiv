@@ -20,6 +20,7 @@ export async function verifyAdminPage(script) {
       body = {complete:true,expiry_note:'Not recorded.',seats:[{person:'GONE_PERSON',provider:'openai-codex',membership:'left organization',identity:'normalized identifier',refreshing:true},{person:'Member',provider:'anthropic',membership:'active',identity:'GitHub login',refreshing:false}]};
     } else if (path.startsWith('/v1/admin/repositories')) {
       const page = new URL(path, 'https://router.invalid').searchParams.get('page');
+      if (path.endsWith('/index')) return {total_repositories:2,repositories:['unreadable','healthy'].map((name,i) => ({repo:'isp-insoft-gmbh/'+name,page:i+1,repository_id:i+1}))};
       body = {complete:page !== '1',total_repositories:2,next_page:page === '1' ? 2 : null,repositories:[page === '1' ? {repo:'isp-insoft-gmbh/unreadable',repository_id:1,enabled:null,metadata_status:'unavailable',golems:[]} : {repo:'isp-insoft-gmbh/healthy',repository_id:2,enabled:true,metadata_status:'available',golems:[{name:'bad',enabled:false,reason:'invalid definition'}]}]};
     } else assert.fail(`Unexpected dashboard URL: ${path}`);
     return body;
@@ -27,7 +28,7 @@ export async function verifyAdminPage(script) {
   const {ids, requests} = dashboard;
   dashboard.run();
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(requests.length, 5);
+  assert.equal(requests.length, 7);
   assert.equal(records(ids, 'runs').length, 3);
   const stopped = records(ids, 'runs').find(row => row.textContent.includes('stopped'));
   stopped.onclick();
@@ -52,10 +53,10 @@ export async function verifyAdminPage(script) {
   assert.match(ids.get('seats').textContent, /Member anthropic active GitHub login no 2026-11-16T11:00:00Z 2026-11-16T10:00:00Z/);
   assert.match(ids.get('seats-status').textContent, /sign-in expiry and refresh state are not recorded/);
   assert.equal(groupOf(ids.get('repositories'), 'unreadable'), 'Unknown');
-  records(ids, 'repositories')[0].onclick();
+  records(ids, 'repositories').find(row => row.textContent.includes('unreadable')).onclick();
   assert.equal(control(ids.get('repositories'), 'Review starter PR'), undefined);
   control(ids.get('repositories'), 'Back to repositories').onclick();
-  assert.equal(ids.get('more-repositories').hidden, false);
+  assert.equal(ids.get('more-repositories').hidden, true);
   assert.equal(ids.get('more-runs').hidden, false);
   await ids.get('more-runs').onclick();
   assert.ok(requests.includes('/v1/admin/runs?page=2&as_of=1794902400'));
@@ -80,7 +81,6 @@ export async function verifyAdminPage(script) {
   assert.equal(ids.get('more-undispatched').hidden, true);
   assert.match(ids.get('undispatched-status').textContent, /Malformed undispatched audits: 2/, 'clean final page must not erase earlier malformed records');
   assert.equal(metric('Malformed audits'), '2', 'health includes malformed undispatched audits');
-  await ids.get('more-repositories').onclick();
   assert.equal(groupOf(ids.get('repositories'), 'healthy'), 'Configured');
   assert.match(records(ids, 'repositories').find(row => row.textContent.includes('healthy')).textContent, /Disabled/);
   records(ids, 'repositories').find(row => row.textContent.includes('healthy')).onclick();
@@ -93,6 +93,7 @@ export async function verifyAdminPage(script) {
   await verifyRevokedPagination(script);
   await verifyExpiredPagination(script);
   await verifyOnboarding(script);
+  await verifyRecentRepositories(script);
 }
 
 async function verifyMixedSourceRetry(script) {
@@ -227,6 +228,38 @@ function collect(node, predicate) {
 const records = (ids, area) => collect(ids.get(area), node => node.className === 'record');
 const groupOf = (area, name) => collect(area, node => node.className === 'record-group').find(group => group.textContent.includes(name))?.children[0].textContent;
 
+async function verifyRecentRepositories(script) {
+  const repositories = Array.from({length:16}, (_, i) => ({
+    repo:`isp-insoft-gmbh/repo-${i}`, repository_id:i+1, page:i+1,
+    pushed_at:new Date(Date.UTC(2026,0,i+1)).toISOString()
+  }));
+  const dashboard = harness(script, async path => {
+    if (path.endsWith('/index')) return {repositories,total_repositories:16};
+    if (!path.startsWith('/v1/admin/repositories?')) return null;
+    const page = Number(new URL(path, 'https://router.invalid').searchParams.get('page'));
+    const repo = page === 1 ? repositories[1] : repositories[page-1];
+    return {repositories:[{...repo,enabled:false,metadata_status:'available',golems:[]}]};
+  });
+  dashboard.run();
+  await new Promise(resolve => setImmediate(resolve));
+  const {ids, requests} = dashboard;
+  const rows = () => records(ids,'repositories');
+  assert.equal(rows().length,15);
+  assert.match(rows()[0].textContent,/repo-15/);
+  assert.equal(requests.filter(path => path.includes('repositories?page=')).length,15);
+  ids.get('more-repositories').onclick();
+  assert.equal(rows().length,16);
+  ids.get('more-repositories').onclick();
+  const search = find(ids.get('repositories'), node => node.type === 'search');
+  search.value = 'repo-0';
+  search.oninput();
+  assert.equal(rows().length,1);
+  rows()[0].onclick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(control(ids.get('repositories'),'Preview starter PR'), undefined, 'changed installation order cannot enable onboarding');
+  assert.match(ids.get('repositories').textContent,/Unknown/);
+}
+
 async function verifyOnboarding(script) {
   const repo = 'isp-insoft-gmbh/fixture';
   let posts = 0, release;
@@ -262,16 +295,16 @@ async function verifyOnboarding(script) {
   assert.equal(groupOf(parent, '/unknown'), 'Unknown');
   assert.equal(groupOf(parent, '/enabled'), 'Configured');
   assert.match(records(dashboard.ids, 'repositories').find(row => row.textContent.includes('/enabled')).textContent, /No definitions/);
-  assert.equal(control(parent, 'Review starter PR'), undefined);
+  assert.ok(control(parent, 'Review starter PR'));
   const select = repo => records(dashboard.ids, 'repositories').find(row => row.textContent.includes(repo)).onclick();
   for (const name of ['isp-insoft-gmbh/unknown', 'isp-insoft-gmbh/enabled', 'evil/fixture']) {
     select(name);
-    assert.equal(control(parent, 'Review starter PR'), undefined);
+    assert.equal(control(parent, 'Preview starter PR'), undefined);
     control(parent, 'Back to repositories').onclick();
   }
-  select(repo);
   assert.equal(control(parent, 'Create starter PR'), undefined);
-  await control(parent, 'Review starter PR').onclick();
+  control(parent, 'Review starter PR').onclick();
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(posts, 0, 'preview does not submit');
   assert.match(parent.textContent, /Base trunk.*Preview body.*Preview file/);
   const button = control(parent, 'Create starter PR');
@@ -331,5 +364,5 @@ function harness(script, respond) {
     return {ok:true,status:body.responseStatus ?? 200,json:async () => structuredClone(body)};
   }
   function Option(textContent, value) { this.textContent = textContent; this.value = value; }
-  return {ids,requests,run:() => runInNewContext(script, {document,fetch,URL,Option,console, location:{hash:''}, window:{addEventListener() {}}})};
+  return {ids,requests,run:() => runInNewContext(script, {document,fetch,URL,Option,console, location:{hash:'#repositories'}, window:{addEventListener() {}}})};
 }

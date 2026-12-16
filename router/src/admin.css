@@ -59,6 +59,14 @@ pre { white-space: pre-wrap; padding: .75rem; border: 1px solid var(--line); bac
 .record small { grid-column: 2; }
 .record :is(.row-state, .badge) { grid-column: 3; text-align: end; }
 .record::after { content: ''; grid-column: 4; grid-row: 1; inline-size: .45rem; block-size: .45rem; border-block-start: 2px solid var(--accent); border-inline-end: 2px solid var(--accent); transform: rotate(45deg); }
+.starter-row { display: flex; align-items: center; flex-wrap: wrap; }
+.starter-row .record { flex: 1 1 24rem; min-inline-size: 0; }
+.starter-row > button:last-child, #repositories .action-block button, #repositories .action-block a {
+  display: inline-block; margin: .45rem 1rem; padding: .5rem .85rem; border: 0; border-radius: .5rem;
+  background: var(--accent); color: light-dark(#fff, #102123); font-weight: 650;
+}
+.starter-row > button:last-child:hover, #repositories .action-block button:hover { text-decoration: underline; }
+#repositories .action-block button { margin-inline-start: 0; }
 .record:focus-visible { outline-offset: -3px; }
 .row-state { color: var(--muted); font-size: .87rem; }
 .record-group + .record-group { border-block-start: 1px solid var(--line); }
@@ -107,7 +115,11 @@ footer { border-top: 1px solid var(--line); padding-top: .8rem; margin-top: 1.25
   .rail a { padding: .5rem; }
 }
 @media (max-width: 30rem) {
+  .rail { padding: .2rem; }
+  .rail nav { gap: 0; justify-content: space-evenly; }
+  .rail a { padding: .65rem .22rem; font-size: .86rem; }
   .toolbar input { flex-basis: 100%; }
+  .starter-row .record strong { grid-column: 1 / 3; }
   .pad, .toolbar, .record { padding-inline: .75rem; }
   .record { grid-template-columns: minmax(0, 1fr) minmax(0, 6rem) .45rem; padding-block: .65rem; column-gap: .45rem; }
   .record :is(.row-state, .badge) { grid-column: 2; grid-row: 1; }

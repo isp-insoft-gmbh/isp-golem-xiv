@@ -159,6 +159,9 @@ pub(super) async fn route(
         (Method::Get, "/v1/admin/seats") => {
             bounded(super::admin::data(request, env, "seats"), 25_000).await
         }
+        (Method::Get, "/v1/admin/repositories/index") => {
+            bounded(super::admin::data(request, env, "repository-index"), 25_000).await
+        }
         (Method::Get, "/v1/admin/repositories") => {
             bounded(super::admin::data(request, env, "repositories"), 25_000).await
         }

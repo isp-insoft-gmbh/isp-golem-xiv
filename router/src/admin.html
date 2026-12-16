@@ -61,7 +61,8 @@
 
 <section id="usage-section" data-view="usage" aria-labelledby="usage-title" hidden>
 <h1 id="usage-title">Usage</h1>
-<p>Paying seats, from audited runs loaded so far. Not provider charges or billed Actions minutes.</p>
+<p>Historical usage includes seats no longer <a href="#seats">registered</a>.
+Observed time sums known run durations, not provider charges or billed Actions minutes.</p>
 <div id="usage" class="table-region" tabindex="0" role="region" aria-label="Seat usage"></div>
 </section>
 
@@ -73,7 +74,9 @@
 
 <section id="seats-section" data-view="seats" aria-labelledby="seats-title" hidden>
 <h1 id="seats-title">Seats</h1>
-<p>Registered providers across the organization. <a href="/seats">Add or replace your seat</a>.</p>
+<p>Current registrations only.
+<a href="#usage">Usage history</a> can include former seats.</p>
+<p><a href="/seats">Add or replace your seat</a></p>
 <p id="seats-status" role="status">Loading seats…</p>
 <div id="seats" class="table-region" tabindex="0" role="region" aria-label="Registered seats"></div>
 </section>
@@ -82,7 +85,7 @@
 <h1 id="repositories-title">Repositories</h1>
 <p id="repositories-status" role="status">Loading repositories…</p>
 <div id="repositories" class="panel"></div>
-<button id="more-repositories" type="button" hidden>Load next repository</button>
+<button id="more-repositories" type="button" hidden>Show all repositories</button>
 <details class="list-help">
 <summary>About repository states</summary>
 <p>Configured means the repository has <code>.golems/</code>. It can still have disabled definitions or no definitions. Unknown means metadata was unavailable, not that the repository is unconfigured.</p>

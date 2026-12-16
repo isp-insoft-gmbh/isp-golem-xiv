@@ -76,7 +76,7 @@
     return list;
   };
 
-  function searchable(id, label, describe, details, organize) {
+  function searchable(id, label, describe, details, organize, directory = false) {
     const parent = byId(id);
     const toolbar = el('div', undefined, 'toolbar');
     const search = el('input'); search.type = 'search'; search.setAttribute('aria-label', `Search ${label}`); search.placeholder = `Search ${label}`;
@@ -87,7 +87,11 @@
     const detail = el('div', undefined, 'pad'); detail.hidden = true;
     parent.append(toolbar, list, detail);
     let model = [], selected = null, opener;
+    let expanded = false;
+    const more = directory && byId('more-repositories');
+    if (more) more.onclick = () => { expanded = !expanded; paint(); };
     const rowControls = new Map();
+    const starterControls = new Map();
     function renderRows(target, entries) {
       for (const {meta} of entries) {
         const item = el('li');
@@ -98,6 +102,13 @@
         if (meta.note) row.append(el('small', meta.note));
         if (!organize || meta.state !== meta.group) row.append(el('span', readable(meta.state), organize ? 'row-state' : 'badge'));
         item.append(row);
+        if (meta.starter) {
+          const review = button('Review starter PR', () => open(meta.key, meta.key, true));
+          starterControls.set(meta.key, review);
+          review.setAttribute('aria-label', `Review starter PR for ${meta.title}`);
+          item.className = 'starter-row';
+          item.append(review);
+        }
         if (meta.references?.length) item.append(blockerReferences(meta.references, open, true));
         target.append(item);
       }
@@ -105,10 +116,20 @@
     function paint() {
       toolbar.hidden = list.hidden = selected !== null;
       detail.hidden = selected === null;
+      if (more) more.hidden = true;
       if (selected !== null) return;
       const query = search.value.trim().toLowerCase();
-      const visible = model.filter(({meta}) => (!filter.value || meta.state === filter.value) && [meta.title, meta.note, meta.state, meta.key].join(' ').toLowerCase().includes(query));
+      let visible = model.filter(({meta}) => (!filter.value || meta.state === filter.value) && [meta.title, meta.note, meta.state, meta.key].join(' ').toLowerCase().includes(query));
+      if (more && !query && !filter.value && model.length > 15) {
+        more.hidden = false;
+        more.textContent = expanded ? 'Show 15 most recent' : `Show all ${model.length} repositories`;
+        if (!expanded) visible = visible.slice(0, 15);
+      }
+      // Background inspections can move rows between groups during keyboard navigation.
+      const restore = directory && document.activeElement;
+      const focused = restore && [...rowControls].find(([key, row]) => row === restore || starterControls.get(key) === restore);
       list.replaceChildren();
+      starterControls.clear();
       count.textContent = `${visible.length} of ${model.length} loaded`;
       rowControls.clear();
       if (organize) {
@@ -125,9 +146,13 @@
           list.append(group);
         }
       } else renderRows(list, visible);
+      if (focused) {
+        const [key, row] = focused;
+        ((row === restore ? rowControls : starterControls).get(key) ?? search).focus({preventScroll:true});
+      }
       if (!visible.length) list.append(el(organize ? 'p' : 'li', model.length ? 'No loaded records match.' : 'No records loaded.', 'pad'));
     }
-    function open(key, origin) {
+    function open(key, origin, preview = false) {
       const entry = model.find(({meta}) => meta.key === key);
       if (!entry) return;
       opener = origin ?? opener;
@@ -138,8 +163,9 @@
         opener = undefined;
       });
       const heading = el('h2', entry.meta.title); heading.tabIndex = -1;
-      detail.replaceChildren(back, heading, el('p', readable(entry.meta.state), 'muted'));
-      details(detail, entry.data, open);
+      const state = el('p', readable(entry.meta.state), 'muted');
+      detail.replaceChildren(back, heading, state);
+      details(detail, entry.data, open, preview, state);
       paint(); heading.focus();
     }
     search.oninput = filter.onchange = paint;
@@ -158,13 +184,16 @@
     const pages = [...document.querySelectorAll('[data-view]')];
     const page = pages.find(node => node.dataset.view === hash)?.dataset.view ?? 'operations';
     for (const node of pages) node.hidden = node.dataset.view !== page;
+    if (hash === 'repositories' && !directoryStarted) {
+      directoryStarted = true;
+      void repositories();
+    }
     for (const tab of document.querySelectorAll('[data-page]')) {
       if (tab.dataset.page === page) tab.setAttribute('aria-current', 'page'); else tab.removeAttribute('aria-current');
     }
   }
   window.addEventListener('hashchange', route);
   document.querySelector('.skip').onclick = event => { event.preventDefault(); byId('main').focus(); };
-  route();
 
   async function get(path) {
     const response = await fetch(path, {credentials: 'same-origin', cache: 'no-store', redirect: 'error'});
@@ -332,16 +361,18 @@
     } catch (error) { failed('seats-status', error, seats); }
   }
 
-  function onboarding(parent, repo) {
+  function onboarding(parent, repo, autoPreview) {
     const review = el('div');
-    const preview = button('Review starter PR', async () => {
+    const preview = button('Preview starter PR', async () => {
       preview.disabled = true;
       review.replaceChildren(el('p', 'Loading starter PR preview…'));
       try {
         const data = await get(`/v1/admin/onboarding/preview?repository=${encodeURIComponent(repo)}`);
         const existing = starterLink(data.existing, repo);
         if (existing) {
+          preview.hidden = true;
           review.replaceChildren(el('p', 'Existing starter PR (may be closed).'), existing);
+          existing.focus();
           return;
         }
         review.replaceChildren(facts([['Title', data.pull.title], ['Head', data.pull.head], ['Base', data.pull.base]]), el('pre', data.pull.body));
@@ -349,6 +380,7 @@
           const file = el('details'); file.append(el('summary', path), el('pre', content)); review.append(file);
         }
         review.append(el('p', 'Opens a PR only. No run or default-branch change. An existing PR is returned unchanged.'), submit, result);
+        preview.hidden = true;
         submit.focus();
       } catch (error) {
         review.replaceChildren(el('p', error.message === 'membership' ? 'Organization membership and repository write access required.' : 'Preview unavailable. Check repository state in GitHub and retry.'));
@@ -382,7 +414,9 @@
           return;
         }
         result.textContent = data.created ? 'Starter PR created: ' : 'Existing starter PR, which may be closed: ';
+        submit.hidden = true;
         result.append(anchor);
+        anchor.focus();
         if (data.created) result.append(el('p', 'Review and merge in GitHub. Then register a seat and mention @isp-golem-xiv hello.'));
       } catch (_) {
         result.textContent = 'Request outcome may be unknown. Retry explicitly to check for an existing request.';
@@ -391,28 +425,55 @@
     const action = el('div', undefined, 'action-block');
     action.append(preview, review);
     parent.append(action);
+    if (autoPreview) void preview.onclick();
   }
 
   function starterLink(url, repo) {
     const prefix = `https://github.com/${repo}/pull/`;
-    return typeof url === 'string' && url.startsWith(prefix) && /^[1-9][0-9]*$/.test(url.slice(prefix.length)) ? link('View starter PR', url) : null;
+    return typeof url === 'string' && url.startsWith(prefix) && /^[1-9][0-9]*$/.test(url.slice(prefix.length)) ? link('Open starter PR ↗', url) : null;
   }
 
-  async function repositories(page = 1) {
-    const button = byId('more-repositories');
-    const retry = () => repositories(page);
-    button.disabled = true;
-    button.hidden = false;
-    button.onclick = retry;
+  let directoryStarted = false, directory = [];
+  const inspections = new Map();
+  function inspectRepository(repo) {
+    if (!inspections.has(repo)) {
+      inspections.set(repo, loadRepository(repo).finally(() => inspections.delete(repo)));
+    }
+    return inspections.get(repo);
+  }
+
+  async function loadRepository(repo) {
     try {
-      const data = await get(`/v1/admin/repositories?page=${page}`);
-      for (const repository of data.repositories) loadedRepositories.set(repository.repo, repository);
-      repositoryList.set([...loadedRepositories.values()]);
-      status('repositories-status', `${data.total_repositories} installed repositories. ${data.complete ? 'Listing complete.' : data.next_page === null ? 'Scan limit reached; listing incomplete.' : 'More repositories available.'}`, null);
-      button.hidden = data.next_page === null;
-      button.onclick = data.next_page === null ? null : () => repositories(data.next_page);
-    } catch (error) { button.hidden = true; failed('repositories-status', error, retry); }
-    finally { button.disabled = false; }
+      const data = await get(`/v1/admin/repositories?page=${repo.page}`);
+      const row = data.repositories[0];
+      if (row?.repository_id === repo.repository_id && row.repo === repo.repo) {
+        Object.assign(repo, row);
+        return;
+      }
+    } catch { /* A failed lookup must not imply that setup is safe. */ }
+    repo.metadata_status = 'unavailable';
+  }
+
+  async function repositories() {
+    try {
+      const {repositories: repos, total_repositories: total} = await get('/v1/admin/repositories/index');
+      repos.sort((a, b) => (b.pushed_at ?? '').localeCompare(a.pushed_at ?? '') || a.repo.localeCompare(b.repo));
+      status('repositories-status', repos.length < total
+        ? `Showing ${repos.length} of ${total} installed repositories. Search and recent activity cover this subset only.`
+        : `${total} installed repositories · Most recent pushes first within each group`, null);
+      directory = repos;
+      const recent = repos.slice(0, 15).filter(repo => !repo.metadata_status);
+      for (const repo of recent) repo.metadata_status = 'checking';
+      repositoryList.set(repos);
+      // Bound concurrent GitHub inspections. Older matches load on demand.
+      async function inspectNext() {
+        while (recent.length) {
+          await inspectRepository(recent.shift());
+          repositoryList.set(repos);
+        }
+      }
+      await Promise.all([inspectNext(), inspectNext(), inspectNext()]);
+    } catch (error) { failed('repositories-status', error, repositories); }
   }
 
   const sessionLabels = new Map(Object.entries({
@@ -628,22 +689,37 @@
     parent.append(section);
   }
 
-  const loadedRepositories = new Map();
-  const repoGroups = ['Configured', 'Not configured', 'Unknown'];
+  const repoGroups = ['Not configured', 'Configured', 'Checking', 'Not checked', 'Unknown'];
   function repositorySummary(repo) {
+    if (!repo.metadata_status) return {group: 'Not checked', state: 'Not checked'};
+    if (repo.metadata_status === 'checking') return {group: 'Checking', state: 'Checking'};
     if (repo.metadata_status !== 'available' || typeof repo.enabled !== 'boolean') return {group: 'Unknown', state: 'Unknown'};
-    if (!repo.enabled) return {group: 'Not configured', state: 'Not configured'};
+    if (!repo.enabled) return {group: 'Not configured', state: 'Not configured', starter: validRepo(repo.repo)};
     const enabled = repo.golems.filter(golem => golem.enabled).length;
     const disabled = repo.golems.length - enabled;
     return {group: 'Configured', state: disabled ? enabled ? 'Mixed' : 'Disabled' : enabled ? 'Configured' : 'No definitions',
       note: [enabled ? `${enabled} enabled` : '', disabled ? `${disabled} disabled` : ''].filter(Boolean).join(' · ')};
   }
-  const repositoryList = searchable('repositories', 'repositories', repo => ({key: repo.repo, title: repo.repo, ...repositorySummary(repo)}), (parent, repo) => {
+  const repositoryList = searchable('repositories', 'repositories', repo => {
+    const summary = repositorySummary(repo);
+    const pushed = repo.pushed_at ? `Pushed ${repo.pushed_at.slice(0, 10)}` : '';
+    return {key: repo.repo, title: repo.repo, ...summary, note: [summary.note, pushed].filter(Boolean).join(' · ')};
+  }, async (parent, repo, open, preview, label) => {
     if (!validRepo(repo.repo)) return;
     parent.append(link('Open repository', `https://github.com/${repo.repo}`));
+    const body = el('div');
+    parent.append(body);
+    if (!repo.metadata_status || repo.metadata_status === 'checking') {
+      body.textContent = 'Checking configuration…';
+      await inspectRepository(repo);
+      label.textContent = repositorySummary(repo).state;
+      body.replaceChildren();
+      repositoryList.set(directory);
+    }
+    parent = body;
     const {group, state} = repositorySummary(repo);
     if (group === 'Unknown') return;
-    if (group === 'Not configured') onboarding(parent, repo.repo);
+    if (group === 'Not configured') onboarding(parent, repo.repo, preview);
     if (group === 'Configured') credentialProfiles(parent, repo.repo);
     if (state === 'No definitions') parent.append(el('p', 'Add a .golems/ definition to enable work.'));
     if (!repo.golems.length) return;
@@ -659,7 +735,7 @@
   }, visible => repoGroups.flatMap(title => {
     const entries = visible.filter(({meta}) => meta.group === title);
     return entries.length ? [{title, lanes: [{entries}]}] : [];
-  }));
+  }), true);
 
   let queueRows = [];
   let snapshotAt;
@@ -868,5 +944,5 @@
   void runs();
   void undispatched();
   void seats();
-  void repositories();
+  route();
 })();

@@ -180,6 +180,10 @@ async function github(request) {
   if (path === `/repos/${ops}/actions/variables/GOLEM_PROTOCOL_VERSION`) return answer(protocol2 ? 200 : 404, {value:'2'});
   if (path === '/installation/repositories') {
     if (adminInstallationFailure) return answer(503,{});
+    if (url.searchParams.get('per_page') === '100') {
+      assert.equal(url.searchParams.get('page'), '1');
+      return answer(200, {total_count:installation.length, repositories:installation.slice(0,100)});
+    }
     assert.equal(url.searchParams.get('per_page'), '1');
     const page = Number(url.searchParams.get('page'));
     return answer(200, {total_count:installation.length, repositories:state.installationPage ?? installation.slice(page-1,page)});
@@ -1682,6 +1686,10 @@ async function seatRegistration() {
   installation = [metadata(unavailableRepository),metadata(repository)];
   adminRepositoryFailures.add(unavailableRepository);
   try {
+    installation[1].pushed_at = '2026-02-01T10:00:00Z';
+    const index = await (await adminRequest('repositories/index')).json();
+    assert.equal(index.total_repositories,2);
+    assert.deepEqual(index.repositories[1], {repo:repository, repository_id:installation[1].id, page:2, pushed_at:installation[1].pushed_at});
     const unavailablePage = await (await adminRequest('repositories')).json();
     assert.equal(unavailablePage.repositories[0].repo,unavailableRepository);
     assert.equal(unavailablePage.repositories[0].repository_id,100);

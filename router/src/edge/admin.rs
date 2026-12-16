@@ -376,6 +376,7 @@ pub(super) async fn data(request: &Request, env: &Env, section: &str) -> Result<
         "runs" => runs(&github, page, as_of).await?,
         "undispatched" => undispatched(&github, page, as_of, after.as_deref()).await?,
         "seats" => seats(&github).await?,
+        "repository-index" => repository_index(&github).await?,
         "repositories" => {
             repositories(&github, page, super::profiles::execution_pin(env).is_some()).await?
         }
@@ -707,6 +708,42 @@ async fn seats(github: &Github) -> Result<Value> {
     Ok(
         json!({"seats":rows,"complete":complete,"expiry_note":"Sign-in expiry and refresh state are not recorded: secrets are write-only and runs record no expiry. Update time is not expiry."}),
     )
+}
+
+// Keep the same installation order and scan bound as the single-repository
+// inspector. The client checks id and name again if installation order changes.
+async fn repository_index(github: &Github) -> Result<Value> {
+    let list = github
+        .get(&format!(
+            "/installation/repositories?per_page={}&page=1",
+            policy::PAGE_MAX
+        ))
+        .await?;
+    let entries = list
+        .get("repositories")
+        .and_then(Value::as_array)
+        .filter(|entries| entries.len() as u64 <= policy::PAGE_MAX)
+        .ok_or_else(|| failure("invalid installations"))?;
+    let total = list
+        .get("total_count")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| failure("invalid installation total"))?;
+    let mut rows = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let name = entry["full_name"]
+            .as_str()
+            .filter(|name| valid_repository(name))
+            .ok_or_else(|| failure("invalid repository"))?;
+        let id = entry["id"]
+            .as_u64()
+            .filter(|id| *id > 0)
+            .ok_or_else(|| failure("invalid repository id"))?;
+        rows.push(json!({
+            "repo": name, "repository_id": id, "page": index + 1,
+            "pushed_at": entry["pushed_at"].as_str(),
+        }));
+    }
+    Ok(json!({"repositories":rows,"total_repositories":total}))
 }
 
 async fn repositories(
