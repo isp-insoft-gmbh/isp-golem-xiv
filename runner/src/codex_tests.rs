@@ -542,7 +542,7 @@ fn turn(items: &[serde_json::Value]) -> Vec<serde_json::Value> {
 fn codex_result_is_the_last_typed_agent_message_of_one_completed_turn() {
     let guard = OutputGuard::default();
     let parse = |records: &[serde_json::Value], model: Option<&str>| {
-        writable_result(&stream(records), b"", &guard, model)
+        writable_result(&stream(records), &guard, model)
     };
     assert_eq!(
         parse(&turn(&[answer("completed", "the answer")]), None).unwrap(),
@@ -554,7 +554,7 @@ fn codex_result_is_the_last_typed_agent_message_of_one_completed_turn() {
         }
     );
     let mut hints = turn(&[answer("completed", "final")]);
-    hints.push(json!({"type":"golem_session_tool","category":"file_change","finished":true,"failed":false}));
+    hints.extend(std::iter::repeat_n(json!({"type":"golem_session_tool","category":"file_change","finished":true,"failed":false}), 5000));
     assert_eq!(
         parse(&hints, None).unwrap().text,
         "final",
@@ -648,7 +648,7 @@ fn codex_result_is_the_last_typed_agent_message_of_one_completed_turn() {
 fn codex_streams_without_exactly_one_clean_turn_fail_closed() {
     let guard = OutputGuard::default();
     let parse = |records: &[serde_json::Value], model: Option<&str>| {
-        writable_result(&stream(records), b"", &guard, model)
+        writable_result(&stream(records), &guard, model)
     };
     let mut twice = turn(&[answer("completed", "x")]);
     twice.push(json!({"type":"turn.completed","usage":{}}));
@@ -676,25 +676,17 @@ fn codex_streams_without_exactly_one_clean_turn_fail_closed() {
     assert!(parse(&turn(&[answer("completed", "x")]), Some("bad\nmodel")).is_err());
     // A configuration error aborts before any event; exit status alone cannot tell it apart.
     assert_eq!(
-        writable_result(b"", b"Error loading config.toml", &guard, None),
+        writable_result(b"", &guard, None),
         Err("harness did not complete successfully")
     );
     let mut malformed = stream(&turn(&[answer("completed", "x")]));
     malformed.extend_from_slice(b"not json\n");
     assert_eq!(
-        writable_result(&malformed, b"", &guard, None),
+        writable_result(&malformed, &guard, None),
         Err("invalid harness result")
     );
-    assert!(
-        writable_result(
-            &stream(&turn(&[answer("completed", "x")])),
-            b"ghp_secret",
-            &guard,
-            None
-        )
-        .is_err()
-    );
-    assert!(writable_result(&vec![b' '; crate::OUTPUT_BYTES_MAX + 1], b"", &guard, None).is_err());
+
+    assert!(writable_result(&vec![b' '; crate::OUTPUT_BYTES_MAX + 1], &guard, None).is_err());
 }
 
 #[test]
@@ -707,49 +699,49 @@ fn failed_turns_and_rejected_sign_ins_fail_closed() {
 {"type":"turn.failed","error":{"message":"Your access token could not be refreshed. Please log out and sign in again."}}
 "#;
     let expected = Err("seat sign-in rejected by provider; register the seat again");
-    assert_eq!(writable_result(rejected, b"", &guard, None), expected);
-    assert_eq!(partial_result(rejected, b"", &guard, None), expected);
+    assert_eq!(writable_result(rejected, &guard, None), expected);
+    assert_eq!(partial_result(rejected, &guard, None), expected);
     let unauthorized = stream(&[
         json!({"type":"thread.started","thread_id":"t"}),
         json!({"type":"turn.started"}),
         json!({"type":"turn.failed","error":{"message":"unexpected status 401 Unauthorized"}}),
     ]);
-    assert_eq!(writable_result(&unauthorized, b"", &guard, None), expected);
+    assert_eq!(writable_result(&unauthorized, &guard, None), expected);
     let other = stream(&[
         json!({"type":"thread.started","thread_id":"t"}),
         json!({"type":"turn.started"}),
         json!({"type":"turn.failed","error":{"message":"stream disconnected before completion"}}),
     ]);
     assert_eq!(
-        writable_result(&other, b"", &guard, None),
+        writable_result(&other, &guard, None),
         Err("harness did not complete successfully")
     );
     // A fatal stream error poisons an otherwise complete turn.
     let mut late = turn(&[answer("completed", "x")]);
     late.insert(3, json!({"type":"error","message":"reconnecting failed"}));
     assert_eq!(
-        writable_result(&stream(&late), b"", &guard, None),
+        writable_result(&stream(&late), &guard, None),
         Err("harness did not complete successfully")
     );
 }
 
 #[test]
-fn codex_timeout_keeps_partial_text_and_judges_finished_turns_fully() {
+fn codex_timeout_discards_intermediate_text_and_judges_finished_turns_fully() {
     let guard = OutputGuard::default();
-    let partial = |bytes: &[u8]| partial_result(bytes, b"", &guard, Some("gpt-5.5"));
+    let partial = |bytes: &[u8]| partial_result(bytes, &guard, Some("gpt-5.5"));
     let mut cut = stream(&turn(&[message("partial work")])[..4]);
     cut.extend_from_slice(br#"{"type":"item.comp"#);
     assert_eq!(
         partial(&cut).unwrap(),
         AgentOutput {
-            text: "partial work".into(),
+            text: "Budget exhausted before a final answer was observed.".into(),
             model: "gpt-5.5".into(),
             disposition: None,
             commit_message: None,
         }
     );
     let typed = stream(&turn(&[answer("completed", "typed so far")])[..4]);
-    assert_eq!(partial(&typed).unwrap().text, "typed so far");
+    assert_eq!(partial(&typed).unwrap().text, partial(b"").unwrap().text);
     let empty = partial(b"").unwrap();
     assert_eq!(
         empty.text,
@@ -759,13 +751,19 @@ fn codex_timeout_keeps_partial_text_and_judges_finished_turns_fully() {
     let finished = stream(&turn(&[answer("completed", "done")]));
     assert_eq!(
         partial(&finished).unwrap(),
-        writable_result(&finished, b"", &guard, Some("gpt-5.5")).unwrap()
+        writable_result(&finished, &guard, Some("gpt-5.5")).unwrap()
     );
     assert!(
         partial(&stream(&turn(&[message("prose")]))).is_err(),
         "a finished turn needs the full protocol"
     );
     assert!(partial(b"not json\n{}").is_err());
-    assert!(partial(&stream(&turn(&[message(&"x".repeat(48_001))])[..4])).is_err());
-    assert!(partial(&stream(&turn(&[message("ghp_leaked")])[..4])).is_err());
+    assert_eq!(
+        partial(&stream(&turn(&[message(&"x".repeat(48_001))])[..4])).unwrap(),
+        empty
+    );
+    assert_eq!(
+        partial(&stream(&turn(&[message("ghp_leaked")])[..4])).unwrap(),
+        empty
+    );
 }

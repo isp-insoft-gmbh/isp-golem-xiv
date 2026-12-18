@@ -301,13 +301,9 @@ fn agent_workspace(
     guard: &OutputGuard,
 ) -> Result<golem_runner::changes::Files> {
     let after_agent = golem_runner::changes::scan_workspace(workspace, before)?;
-    golem_runner::changes::validate_workspace(before, &after_agent, guard)?;
-    golem_runner::changes::diff(
-        before,
-        &golem_runner::changes::publishable(before, &after_agent)?,
-        guard,
-    )?;
-    Ok(after_agent)
+    let candidate = golem_runner::changes::publishable(before, &after_agent)?;
+    golem_runner::changes::diff(before, &candidate, guard)?;
+    Ok(candidate)
 }
 
 fn verified_changes(
@@ -316,19 +312,17 @@ fn verified_changes(
     after_agent: &golem_runner::changes::Files,
     guard: &OutputGuard,
 ) -> Result<Vec<golem_runner::changes::Change>> {
-    let published = golem_runner::changes::publishable(before, after_agent)?;
     let after_verify = golem_runner::changes::scan_workspace(workspace, before)?;
-    if published
-        .iter()
-        .any(|(path, file)| after_verify.get(path) != Some(file))
+    if before
+        .keys()
+        .chain(after_agent.keys())
+        .any(|path| after_verify.get(path) != after_agent.get(path))
     {
         return Err("verification mutated workspace; publication blocked");
     }
-    // Ignored and verifier-generated outputs are disposable, never part of the frozen
-    // publication. Still scan every output and reject forbidden paths, links, floods and
-    // credentials.
+    // Only the frozen candidate may be published, never verifier-generated files.
     golem_runner::changes::validate_workspace(after_agent, &after_verify, guard)?;
-    golem_runner::changes::diff(before, &published, guard)
+    golem_runner::changes::diff(before, after_agent, guard)
 }
 
 /// What a Codex or Pi run on a Codex seat left in its private `auth.json`, in that harness's
@@ -645,23 +639,23 @@ impl RunContext<'_> {
                 Err(error) => return Ok(Err(error)),
             };
             println!("golem phase: agent result");
-            let output = match golem_runner::writable_result(
-                &self.request.harness,
-                self.request.model.as_deref(),
-                execution.timed_out,
-                &execution.stdout,
-                &execution.stderr,
-                guard,
-            ) {
+            let timed_out = execution.timed_out;
+            let output = match execution.finish(self.request.model.as_deref(), guard) {
                 Ok(output) => output,
                 Err(error) => return Ok(Err(error)),
             };
-            let changes = self.verified(&workspace, &before, name, guard).await?;
+            // A typed refusal never publishes a diff. Do not mask its explanation
+            // with a second failure from the very prerequisite the agent lacks.
+            let changes = if output.disposition == Some(golem_runner::AgentDisposition::Blocked) {
+                Ok(Vec::new())
+            } else {
+                self.verified(&workspace, &before, name, guard).await?
+            };
             Ok(Ok(WritableResult {
                 base_sha,
                 changes,
                 output,
-                timed_out: execution.timed_out,
+                timed_out,
             }))
         }
         .await;
@@ -703,6 +697,9 @@ impl RunContext<'_> {
             Err(error) => return Ok(Err(error)),
         };
         println!("golem phase: verification");
+        if let Err(error) = snapshot::rebuild(workspace, &after_agent) {
+            return Ok(Err(error));
+        }
         let verified = sandbox::verify(
             workspace,
             &format!("{name}-verify"),

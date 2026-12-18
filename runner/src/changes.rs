@@ -186,10 +186,9 @@ fn harness_area(path: &str) -> bool {
         .any(|part| matches!(part, ".claude" | ".codex" | ".pi" | ".agents"))
 }
 
-/// True when `path` is inside a harness directory and the snapshot had nothing at or below it:
-/// state a harness created during the run (package installs, caches), never published.
-fn new_harness_state(path: &str, baseline: &Files) -> bool {
-    if !harness_area(path) || baseline.contains_key(path) {
+/// Never prune a tracked path or an ancestor of one, even under an ignore rule.
+fn disposable(path: &str, baseline: &Files, ignored: &Ignored, is_dir: bool) -> bool {
+    if baseline.contains_key(path) || !(harness_area(path) || ignored.ignores(path, is_dir)) {
         return false;
     }
     let prefix = format!("{path}/");
@@ -208,13 +207,11 @@ pub fn scan(root: &Path) -> Result<Files> {
     scan_with(root, None, SOURCE_LIMITS)
 }
 
-/// Scans the workspace after the agent or verifier against the snapshot, within
-/// [`WORKSPACE_LIMITS`]: harness-created state under `.claude`, `.codex`, `.pi` or `.agents`
-/// that did not exist before is skipped entirely (not counted, not published, links allowed),
-/// while every file present in the snapshot is still compared.
+/// Only tracked and publishable files enter the candidate. New harness state
+/// and baseline-ignored output stay in the discarded sandbox, not the verifier.
 ///
 /// # Errors
-/// As [`scan`] for everything outside skipped harness state.
+/// As [`scan`] for files entering the candidate.
 pub fn scan_workspace(root: &Path, baseline: &Files) -> Result<Files> {
     scan_with(root, Some(baseline), WORKSPACE_LIMITS)
 }
@@ -227,6 +224,7 @@ fn scan_with(root: &Path, baseline: Option<&Files>, limits: Limits) -> Result<Fi
     {
         return Err("snapshot root is not a directory");
     }
+    let ignored = baseline.map(Ignored::from_baseline);
     let mut pending = vec![String::new()];
     let mut files = Files::new();
     let mut names = std::collections::BTreeSet::new();
@@ -236,10 +234,6 @@ fn scan_with(root: &Path, baseline: Option<&Files>, limits: Limits) -> Result<Fi
         for entry in
             fs::read_dir(root.join(&directory)).map_err(|_| "cannot read snapshot directory")?
         {
-            entries += 1;
-            if entries > ENTRIES_MAX {
-                return Err("snapshot entry limit exceeded");
-            }
             let entry = entry.map_err(|_| "cannot read snapshot entry")?;
             let name = entry
                 .file_name()
@@ -250,15 +244,21 @@ fn scan_with(root: &Path, baseline: Option<&Files>, limits: Limits) -> Result<Fi
             } else {
                 format!("{directory}/{name}")
             };
-            if baseline.is_some_and(|baseline| new_harness_state(&path, baseline)) {
-                entries -= 1;
+            let metadata =
+                fs::symlink_metadata(entry.path()).map_err(|_| "cannot inspect snapshot entry")?;
+            if let (Some(baseline), Some(ignored)) = (baseline, &ignored)
+                && disposable(&path, baseline, ignored, metadata.is_dir())
+            {
                 continue;
+            }
+            entries += 1;
+            if entries > ENTRIES_MAX {
+                return Err("snapshot entry limit exceeded");
             }
             if !valid_path(&path) || !names.insert(path.to_ascii_lowercase()) {
                 return Err("invalid or colliding snapshot path");
             }
-            let metadata =
-                fs::symlink_metadata(entry.path()).map_err(|_| "cannot inspect snapshot entry")?;
+
             if metadata.is_dir() {
                 pending.push(path);
                 continue;
@@ -403,7 +403,7 @@ pub fn publishable(before: &Files, after: &Files) -> Result<Files> {
     let mut total = 0usize;
     let mut kept = Files::new();
     for (path, file) in after {
-        if !before.contains_key(path) && ignored.ignores(path) {
+        if !before.contains_key(path) && ignored.ignores(path, false) {
             continue;
         }
         total += file.bytes.len();
@@ -461,11 +461,11 @@ impl Ignored {
     }
 
     /// Git never re-includes a file below an excluded directory.
-    fn ignores(&self, path: &str) -> bool {
+    fn ignores(&self, path: &str, is_dir: bool) -> bool {
         path.match_indices('/')
             .filter_map(|(end, _)| path.get(..end))
             .any(|parent| self.decides(parent, true) == Some(true))
-            || self.decides(path, false) == Some(true)
+            || self.decides(path, is_dir) == Some(true)
     }
 }
 

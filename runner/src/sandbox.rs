@@ -32,9 +32,23 @@ const PI_HOME: &str = "/golem-pi";
 const CODEX_SCHEMA: &str = "/opt/golem/codex-result-schema.json";
 
 pub struct Execution {
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    counts: [u64; 2],
+    protocol: Option<golem_runner::HarnessStream>,
     pub timed_out: bool,
+}
+
+impl Execution {
+    pub fn finish(
+        self,
+        model: Option<&str>,
+        guard: &OutputGuard,
+    ) -> Result<golem_runner::AgentOutput> {
+        self.protocol
+            .ok_or("missing harness stream")?
+            .finish(model, self.timed_out, guard)
+    }
 }
 
 fn claude_settings() -> String {
@@ -85,10 +99,19 @@ fn docker() -> Command {
     command
 }
 
-async fn collect_bounded<R: AsyncRead + Unpin>(
+enum Retain {
+    Control,
+    Tail,
+    Nothing,
+}
+
+// Drain both pipes even when nothing needs retaining.
+async fn collect<R: AsyncRead + Unpin>(
     mut reader: R,
     bytes: &mut Vec<u8>,
-    mut recorder: Option<crate::session::Observer<'_, '_>>,
+    total: &mut u64,
+    retain: Retain,
+    mut observe: impl FnMut(&[u8]),
 ) -> Result<()> {
     let mut chunk = [0; 4096];
     loop {
@@ -99,17 +122,21 @@ async fn collect_bounded<R: AsyncRead + Unpin>(
         if count == 0 {
             return Ok(());
         }
-        let remaining = OUTPUT_BYTES_MAX.saturating_sub(bytes.len());
-        let retained = chunk
-            .get(..count.min(remaining))
-            .ok_or("invalid output length")?;
-        bytes.extend_from_slice(retained);
-        if let Some((recorder, guard)) = &mut recorder {
-            recorder.observe(bytes, guard);
+        let data = chunk.get(..count).ok_or("invalid process read length")?;
+        *total += count as u64;
+        observe(data);
+        match retain {
+            Retain::Nothing => continue,
+            Retain::Control if bytes.len() + count > OUTPUT_BYTES_MAX => {
+                return Err("oversized control response");
+            }
+            // Leave overlap for incomplete lines around the cut.
+            Retain::Tail if bytes.len() + count > TAIL_BYTES * 3 => {
+                bytes.drain(..bytes.len() - TAIL_BYTES * 2);
+            }
+            _ => {}
         }
-        if count > remaining {
-            return Err("process output exceeds limit");
-        }
+        bytes.extend_from_slice(data);
     }
 }
 
@@ -117,7 +144,7 @@ async fn capture(
     mut command: Command,
     input: Option<&[u8]>,
     timeout: Duration,
-    recorder: Option<crate::session::Observer<'_, '_>>,
+    report: Option<&mut Report<'_, '_>>,
 ) -> Result<(Execution, Option<ExitStatus>)> {
     if input.is_some() {
         command.stdin(Stdio::piped());
@@ -129,12 +156,24 @@ async fn capture(
         .take()
         .ok_or("process diagnostics unavailable")?;
     let stdin = child.stdin.take();
-    // Buffers outlive the cancelled future, retaining bounded partial output.
+    let retain = match &report {
+        Some(r) if r.harness.is_some() => Retain::Nothing,
+        Some(r) if r.output_log.is_some() => Retain::Tail,
+        _ => Retain::Control,
+    };
+    let protocol = report
+        .as_ref()
+        .and_then(|r| r.harness)
+        .map(golem_runner::HarnessStream::new);
+    let mut recorder = report.and_then(|r| r.recorder.as_mut());
     let mut execution = Execution {
         stdout: Vec::new(),
         stderr: Vec::new(),
+        counts: [0; 2],
+        protocol,
         timed_out: false,
     };
+    let [out_count, err_count] = &mut execution.counts;
     let operation = async {
         let send = async {
             if let Some(mut stdin) = stdin {
@@ -152,8 +191,21 @@ async fn capture(
             Ok::<(), &'static str>(())
         };
         let ((), (), (), status) = tokio::try_join!(
-            collect_bounded(stdout, &mut execution.stdout, recorder),
-            collect_bounded(stderr, &mut execution.stderr, None),
+            collect(stdout, &mut execution.stdout, out_count, retain, |data| {
+                if let Some(stream) = &mut execution.protocol {
+                    stream.feed(data);
+                }
+                if let Some((recorder, guard)) = &mut recorder {
+                    recorder.observe(data, guard);
+                }
+            }),
+            collect(
+                stderr,
+                &mut execution.stderr,
+                err_count,
+                Retain::Tail,
+                |_| {}
+            ),
             send,
             async { child.wait().await.map_err(|_| "cannot wait for Docker") }
         )?;
@@ -513,6 +565,7 @@ fn exit_label(status: Option<ExitStatus>) -> String {
 /// sizes always; its output only with `output_log`, never for agents.
 struct Report<'a, 'guard> {
     stage: &'static str,
+    harness: Option<&'a str>,
     execution_failure: &'static str,
     output_log: Option<&'a OutputGuard>,
     recorder: Option<crate::session::Observer<'a, 'guard>>,
@@ -537,16 +590,7 @@ async fn lifecycle(
         let mut start = docker();
         start.args(["start", "--attach", "--interactive", name]);
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let (mut execution, status) = capture(
-            start,
-            input,
-            remaining,
-            report
-                .recorder
-                .as_mut()
-                .map(|(recorder, guard)| (&mut **recorder, *guard)),
-        )
-        .await?;
+        let (mut execution, status) = capture(start, input, remaining, Some(&mut report)).await?;
         let memory_limit = status.is_some_and(|status| !status.success())
             && (memory_kills_reported(&execution.stderr) || memory_limited(name).await);
         println!(
@@ -559,8 +603,8 @@ async fn lifecycle(
                 ""
             },
             started.elapsed().as_secs(),
-            execution.stdout.len(),
-            execution.stderr.len()
+            execution.counts[0],
+            execution.counts[1]
         );
         if let Some(guard) = report.output_log {
             let mut token = [0; 18];
@@ -582,7 +626,11 @@ async fn lifecycle(
             return Err(KILLED);
         }
         if !execution.timed_out && !status.is_some_and(|status| status.success()) {
-            return Err(report.execution_failure);
+            return Err(report
+                .recorder
+                .as_ref()
+                .and_then(|(r, _)| r.failure_hint())
+                .unwrap_or(report.execution_failure));
         }
         Ok(execution)
     };
@@ -670,6 +718,7 @@ async fn agent(
         timeout_seconds,
         Report {
             stage: "agent",
+            harness: writable.then_some(settings.harness),
             execution_failure: "harness container execution failed",
             output_log: None,
             recorder,
@@ -838,7 +887,7 @@ fn configure_agent(create: &mut Command, seat: &str, model: Option<&str>, writab
             "Grep(//workspace/**)",
         ]);
     }
-    create.args(["--settings", &settings, "--max-turns", "32"]);
+    create.args(["--settings", &settings]);
     if let Some(model) = model {
         create.args(["--model", model]);
     }
@@ -946,6 +995,7 @@ pub async fn run_credential(
         seconds,
         Report {
             stage: "credential agent",
+            harness: None,
             execution_failure: "credential agent failed",
             output_log: None,
             recorder: None,
@@ -1022,6 +1072,7 @@ pub async fn prepare_target_mount(
         TARGET_TIMEOUT_SECONDS,
         Report {
             stage: "target preparation",
+            harness: None,
             execution_failure: "target preparation container execution failed",
             output_log: Some(guard),
             recorder: None,
@@ -1065,6 +1116,7 @@ pub async fn verify(
         TARGET_TIMEOUT_SECONDS,
         Report {
             stage: "verification",
+            harness: None,
             execution_failure: "verification container execution failed",
             output_log: Some(guard),
             recorder: None,
@@ -1311,7 +1363,7 @@ mod tests {
                 assert!(!harness.iter().any(|arg| arg == flag), "{flag}");
             }
             assert!(pair("--setting-sources", "project,local"));
-            assert!(pair("--max-turns", "32"));
+            assert!(!harness.iter().any(|arg| arg == "--max-turns"));
             assert!(pair("--model", "claude-sonnet-5-5"));
             for flag in ["--print", "--no-session-persistence", "--settings"] {
                 assert!(harness.iter().any(|arg| arg == flag), "{flag}");
@@ -1672,6 +1724,46 @@ mod tests {
         )));
     }
 
+    #[tokio::test]
+    async fn writable_capture_drains_both_streams_and_only_judges_the_report() {
+        let mut command = Command::new("node");
+        command
+            .args([
+                "-e",
+                r"
+          const noise = JSON.stringify({type:'user', message:{content:'x'.repeat(300)}}) + '\n';
+          process.stdout.write(noise.repeat(5000));
+          process.stderr.write('x'.repeat(2000000) + 'Authorization: Bearer EXAMPLE');
+          console.log(JSON.stringify({type:'result', subtype:'success', is_error:false, result:'',
+            structured_output:{disposition:'completed',message:'done'}, modelUsage:{observed:{}}}));
+        ",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut report = Report {
+            stage: "agent",
+            harness: Some("claude"),
+            execution_failure: "harness failed",
+            output_log: None,
+            recorder: None,
+        };
+        let (execution, status) =
+            capture(command, None, Duration::from_secs(30), Some(&mut report))
+                .await
+                .unwrap();
+        assert!(status.unwrap().success());
+        assert!(execution.counts.iter().all(|count| *count > 1_048_576));
+        assert_eq!(execution.stdout, [] as [u8; 0]);
+        assert_eq!(
+            execution
+                .finish(None, &OutputGuard::default())
+                .unwrap()
+                .text,
+            "done"
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn host_timeout_retains_both_partial_streams_and_success_captures_exit() {
@@ -1890,6 +1982,7 @@ mod tests {
             1,
             Report {
                 stage: "agent",
+                harness: None,
                 execution_failure: "harness container execution failed",
                 output_log: None,
                 recorder: None,
@@ -2241,19 +2334,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn process_output_limit_rejects_flood_without_retaining_unbounded_bytes() {
+    async fn diagnostic_volume_never_stops_the_process_or_loses_the_tail() {
+        let mut flood = vec![b'x'; OUTPUT_BYTES_MAX * 3];
+        flood.extend_from_slice(b"\nlast diagnostic\n");
         let mut bytes = Vec::new();
-        collect_bounded(&b"normal"[..], &mut bytes, None)
-            .await
-            .unwrap();
-        assert_eq!(bytes, b"normal");
-        bytes.clear();
-        let flood = vec![b'x'; OUTPUT_BYTES_MAX + 1];
+        let mut total = 0;
+        collect(
+            flood.as_slice(),
+            &mut bytes,
+            &mut total,
+            Retain::Tail,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(total, flood.len() as u64);
+        assert!(bytes.len() <= TAIL_BYTES * 3);
+        assert!(bytes.ends_with(b"last diagnostic\n"));
         assert!(
-            collect_bounded(flood.as_slice(), &mut bytes, None)
-                .await
-                .is_err()
+            collect(
+                flood.as_slice(),
+                &mut Vec::new(),
+                &mut 0,
+                Retain::Control,
+                |_| {}
+            )
+            .await
+            .is_err()
         );
-        assert_eq!(bytes.len(), OUTPUT_BYTES_MAX);
     }
 }

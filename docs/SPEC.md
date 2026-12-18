@@ -178,6 +178,11 @@ The credential is encrypted in the browser; the router stores it without ever se
 ## Runs
 
 A run checks out the target, prepares its toolchain, gives the agent the house rules, the golem's task, and the triggering context, and lets it work within `timeout`.
+The agent has a time budget, not a turn count or a transcript quota.
+On timeout the runner can publish verified partial changes, but never substitutes intermediate assistant text for a final report.
+The verifier gets a clean copy of the proposed files and the prepared toolchain, not the agent’s working directory.
+New files ignored by the baseline repository, empty directories and local caches do not carry over.
+The verification command must recreate any required workspace-local environment, just as on a fresh checkout.
 The result is judged by what is observable, not by what the agent claims.
 For ordinary writable runs, ask for a commit as you would in a local session.
 The golem prepares the changes and the full commit message according to repository guidance; the trusted runner verifies and publishes them without giving the agent GitHub credentials.
@@ -266,7 +271,7 @@ Log links lead to the ops repository, so only people with access to it can read 
 
 An audited run detail can show private session activity for the exact bound first attempt on a current protocol v2 runner.
 Only an active organization owner can request it, with a fresh GitHub role and identity check on each request.
-The view shows ordered, allowlisted activity such as assistant-message occurrences, tool categories and exit reasons, not a transcript.
+The view shows a rolling window of the latest activity such as assistant-message occurrences, tool categories and exit reasons, not a transcript.
 It also shows a bounded excerpt of a typed final report or blocked explanation when the runner successfully posted that text as an authorized target reply and completed the check.
 The cache is optional evidence, not queue ownership, a publication result, or a substitute for the private Actions log.
 Expired, evicted and never-recorded sessions are not available.
