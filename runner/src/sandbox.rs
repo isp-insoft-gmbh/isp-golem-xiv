@@ -379,9 +379,8 @@ fn create_container(
             "--security-opt=no-new-privileges",
             // Thread-heavy target test suites (JUnit) need more than 128; still bounds fork bombs.
             "--pids-limit=1024",
-            "--memory=2g",
-            "--memory-swap=2g",
-            "--cpus=2",
+            // The disposable VM supplies the CPU and memory budget for one job.
+            "--shm-size=512m",
             "--ulimit",
             "nofile=1024:1024",
             "--log-driver=none",
@@ -1638,6 +1637,11 @@ mod tests {
             .collect();
         let metadata = std::fs::metadata(&workspace).unwrap();
         assert!(args.contains(&format!("{}:{}", metadata.uid(), metadata.gid())));
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.starts_with("--memory") || a.starts_with("--cpus"))
+        );
         assert!(
             args.iter()
                 .any(|arg| arg == "/tmp:rw,nosuid,nodev,exec,size=1g,mode=1777")

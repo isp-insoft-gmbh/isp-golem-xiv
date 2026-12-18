@@ -91,11 +91,18 @@ The [authoring guide](https://isp-insoft-gmbh.github.io/isp-golem-xiv/write.html
 | `branch` | branch the golem owns and continues across runs; default `golems/<name>` |
 | `timeout` | wall-clock budget per run, e.g. `30m`; default `30m`, at most `5h` |
 | `verify` | command that must pass before anything is published |
-| `runner` | accepted and length-checked but not yet honoured: every golem runs on the ops runner label `blacksmith-2vcpu-ubuntu-2404` |
+| `image` | optional, defaults to `standard`; other images are rejected |
 
 A golem with neither `triggers` nor `schedule` runs only when a person asks for it.
 A golem with invalid frontmatter is disabled and reported; the rest keep working.
 The names `stop`, `seat`, and `help` are reserved and invalid as golem names.
+
+The ops workflow selects the machine, not the repository.
+Remove the old `runner` field; it never selected a machine.
+The standard image provides Ubuntu 24.04, Node, Python, build tools, Mise, headless Chromium, Playwright and `agent-browser`.
+It is not a copy of the GitHub-hosted runner image.
+For browser tasks use `agent-browser` or Node’s `require('/opt/golem/browser/node_modules/playwright')`.
+Capture screenshots in temporary storage and report observations; local files are not uploaded automatically.
 
 A golem keeps its branch name across work cycles.
 With an open PR, scheduled runs get its title and description and should continue only that change or report no change.

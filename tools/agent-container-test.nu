@@ -35,7 +35,7 @@ def exercise-target [root: path, scratch: path] {
       $'node = "($node)"'
     ] | str join (char nl) | save ($workspace | path join mise.toml)
     let arguments = [
-      run --rm --interactive --read-only
+      run --rm --interactive --read-only --cap-drop=ALL --security-opt=no-new-privileges --shm-size=512m
       --user $"($uid):($gid)"
       --env GOLEM_TIMEOUT_SECONDS=180
       --tmpfs '/tmp:rw,nosuid,nodev,exec,size=1g,mode=1777'
@@ -56,6 +56,25 @@ def exercise-target [root: path, scratch: path] {
       if $verified.exit_code != 0 {
         error make {msg: $"prepared target Node verification failed: ($verified.stderr | str trim)"}
       }
+      let browser = r#'set -eu
+agent-browser open about:blank
+agent-browser close
+node <<'JS'
+const { chromium } = require('/opt/golem/browser/node_modules/playwright');
+(async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 }, colorScheme: 'dark' });
+    await page.setContent('<button onclick="this.textContent=123">click</button>');
+    await page.locator('button').click();
+    if (await page.locator('button').textContent() !== '123') throw Error('interaction failed');
+    await page.screenshot({path: '/tmp/browser.png'});
+  } finally { await browser.close(); }
+})();
+JS
+test -s /tmp/browser.png'#
+      let rendered = ($browser | ^docker ...$arguments --mount $"($tool_mount),readonly" $image --verify-target | complete)
+      if $rendered.exit_code != 0 { error make {msg: $"browser verification failed: ($rendered.stderr | str trim)"} }
       require-memory-kill-record $arguments $tool_mount
     } else if not ($prepared.stderr | str contains $fixture.minimum) or not ($prepared.stderr | str contains "required") or (($tools | path join paths) | path exists) {
       error make {msg: "unsupported target minimum did not fail specifically before tool activation"}
@@ -80,7 +99,7 @@ def require-memory-kill-record [arguments: list<string>, tool_mount: string] {
     mut killed = 0
     for attempt in 1..10 {
       command-result docker -- rm --force $name | ignore
-      let result = ($shape.command | ^docker ...$run --name $name --cap-drop=ALL --security-opt=no-new-privileges --memory=128m --memory-swap=128m --mount $"($tool_mount),readonly" $image --verify-target | complete)
+      let result = ($shape.command | ^docker ...$run --name $name --memory=128m --memory-swap=128m --mount $"($tool_mount),readonly" $image --verify-target | complete)
       let record = (command-result docker -- inspect --format '{{.State.OOMKilled}}' $name | get stdout | str trim)
       command-result docker -- rm --force $name | ignore
       let hog_exit = ($result.stderr | parse --regex 'golem-hog-exit=(?<code>\d+)' | get -o 0.code | default 'unknown')

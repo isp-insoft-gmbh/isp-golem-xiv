@@ -1,7 +1,17 @@
-FROM node:22.22.0-bookworm-slim@sha256:dd9d21971ec4395903fa6143c2b9267d048ae01ca6d3ea96f16cb30df6187d94
+FROM node:22.22.0-bookworm-slim@sha256:dd9d21971ec4395903fa6143c2b9267d048ae01ca6d3ea96f16cb30df6187d94 AS node
+FROM ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
+COPY --from=node /usr/local/ /usr/local/
+# One browser shared by the CLI and Playwright, outside the per-run home and project.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates git build-essential curl unzip xz-utils pkg-config ripgrep fd-find python3 \
-    && rm -rf /var/lib/apt/lists/*
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates git build-essential curl unzip xz-utils pkg-config ripgrep fd-find python3 jq \
+    && npm install --prefix /opt/golem/browser --no-audit --no-fund --ignore-scripts \
+        playwright@1.66.1 agent-browser@0.45.1 \
+    && PLAYWRIGHT_BROWSERS_PATH=/opt/golem/browsers /opt/golem/browser/node_modules/.bin/playwright install --with-deps --only-shell chromium \
+    && ln -s "$(find /opt/golem/browsers -type f -name chrome-headless-shell -print -quit)" /usr/local/bin/chromium \
+    && ln -s /opt/golem/browser/node_modules/.bin/agent-browser /usr/local/bin/agent-browser \
+    && chromium --version && agent-browser --version \
+    && rm -rf /var/lib/apt/lists/* /root/.npm
 COPY mise /usr/local/bin/mise
 COPY agent.mise.toml /opt/mise-config/config.toml
 COPY container.cjs /opt/golem/container.cjs
