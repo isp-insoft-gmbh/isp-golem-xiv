@@ -56,8 +56,7 @@ RUN mise --version | grep '^2026.11.14 ' \
     && ln -s "$(readlink -f "$(mise which uvx)")" /usr/local/bin/uvx \
     && test -x /usr/local/bin/uvx \
     && rm -rf /opt/mise-cache /root/.npm
-# --max-turns is registered but hidden from --help in the pinned CLI.
-# Prove parsing through auth, not turn-limit enforcement (requires a live run).
+# Exercise the noninteractive output modes through sign-in without a live seat.
 RUN --network=none set -eu; \
     root="$(mktemp -d)"; \
     trap 'rm -rf "$root"' EXIT; \
@@ -79,12 +78,10 @@ RUN --network=none set -eu; \
     }; \
     probe unknown '' "error: unknown option '--definitely-unknown-option'" \
       --definitely-unknown-option --print probe; \
-    probe invalid '' "error: option '--max-turns <turns>' argument 'not-a-number' is invalid. must be a number" \
-      --max-turns not-a-number --print probe; \
     probe valid 'Not logged in · Please run /login' '' \
-      --max-turns 1 --print probe; \
+      --print probe; \
     probe stream 'Not logged in · Please run /login' '' \
-      --max-turns 1 --print --output-format stream-json --verbose probe
+      --print --output-format stream-json --verbose probe
 # Pi through the real entry, production flags and stream filter, without network. Without a
 # seat no model resolves and startup exits 1. With a syntactically valid but unusable seat,
 # flags, the report extension and the trusted project extension load (a load failure exits
@@ -224,7 +221,7 @@ RUN --network=none set -eu; \
       printf 'probe' | /usr/bin/timeout --signal=KILL 60 "$@" \
         --print --output-format json --no-session-persistence --setting-sources project,local \
         --tools Read,Glob,Grep --allowedTools 'Read(//workspace/**)' \
-        --settings '{"permissions":{"deny":["WebFetch","WebSearch"]}}' --max-turns 1 \
+        --settings '{"permissions":{"deny":["WebFetch","WebSearch"]}}' \
         >"$root/$name.out" 2>"$root/$name.err" || code=$?; \
       cat "$root/$name.out" "$root/$name.err"; \
       test "$code" -eq 1; \

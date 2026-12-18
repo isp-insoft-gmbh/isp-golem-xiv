@@ -4,7 +4,7 @@
 //! written back; a credential that fails validation never is. The stored seat is always in
 //! Codex's format; Pi runs on the same seat through a converted copy in Pi's format.
 
-use crate::{AgentOutput, OutputGuard, Result, WritableAnswer, checked_output, valid_model};
+use crate::{AgentOutput, OutputGuard, Result, WritableAnswer, valid_model};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
 use std::path::Path;
@@ -14,7 +14,6 @@ pub const AUTH_BYTES_MAX: usize = 32_000;
 /// File name Codex reads and refreshes inside `CODEX_HOME`.
 pub const AUTH_FILE: &str = "auth.json";
 const TOKEN_BYTES_MAX: usize = 16_384;
-const RECORDS_MAX: usize = 4096;
 const ANSWER_BYTES_MAX: usize = 48_000;
 
 #[derive(Deserialize, Clone, PartialEq, Eq)]
@@ -400,7 +399,7 @@ pub fn read_auth(home: &Path) -> Result<String> {
 
 /// Facts from `codex exec --json`; prose never decides an outcome.
 #[derive(Default)]
-struct Stream {
+pub(super) struct Stream {
     threads: usize,
     turns: usize,
     completed: usize,
@@ -426,43 +425,7 @@ fn sign_in_rejected(message: &str) -> bool {
 }
 
 impl Stream {
-    fn parse(stdout: &[u8], partial: bool) -> Result<Self> {
-        let mut stream = Self::default();
-        let mut records = 0;
-        let mut hints = 0;
-        for value in serde_json::Deserializer::from_slice(stdout).into_iter::<serde_json::Value>() {
-            let value = match value {
-                Ok(value) => value,
-                Err(error) if partial && error.is_eof() => break,
-                Err(_) => return Err("invalid harness result"),
-            };
-            if matches!(
-                value.get("type").and_then(serde_json::Value::as_str),
-                Some("golem_session_tool" | "golem_session_omitted")
-            ) {
-                hints += 1;
-                if hints > 257 {
-                    return Err("too many harness hints");
-                }
-                continue;
-            }
-            records += 1;
-            if records > RECORDS_MAX {
-                return Err("too many harness records");
-            }
-            stream.record(&value)?;
-            if stream
-                .last_message
-                .as_ref()
-                .is_some_and(|message| message.len() > ANSWER_BYTES_MAX * 2)
-            {
-                return Err("harness result exceeds limit");
-            }
-        }
-        Ok(stream)
-    }
-
-    fn record(&mut self, value: &serde_json::Value) -> Result<()> {
+    pub(super) fn record(&mut self, value: &serde_json::Value) -> Result<()> {
         let text = |value: &serde_json::Value, key: &str| {
             value
                 .get(key)
@@ -572,54 +535,28 @@ impl Stream {
             commit_message: answer.commit_message,
         })
     }
+
+    pub(super) fn finish(
+        self,
+        guard: &OutputGuard,
+        requested: Option<&str>,
+        timed_out: bool,
+    ) -> Result<AgentOutput> {
+        if timed_out && self.completed == 0 && !self.failed {
+            return crate::incomplete(self.model(requested)?, guard);
+        }
+        self.completed(guard, requested)
+    }
 }
 
-/// # Errors
-/// Requires the strict Codex protocol; never infers status from prose.
-pub fn writable_result(
-    stdout: &[u8],
-    stderr: &[u8],
-    guard: &OutputGuard,
-    requested_model: Option<&str>,
-) -> Result<AgentOutput> {
-    checked_output(stdout, stderr, guard)?;
-    Stream::parse(stdout, false)?.completed(guard, requested_model)
+#[cfg(test)]
+fn writable_result(stdout: &[u8], guard: &OutputGuard, model: Option<&str>) -> Result<AgentOutput> {
+    crate::writable_result("codex", model, false, stdout, guard)
 }
 
-/// # Errors
-/// After a timeout: a finished or failed turn must satisfy the full protocol; otherwise
-/// bounded partial text of the last agent message.
-pub fn partial_result(
-    stdout: &[u8],
-    stderr: &[u8],
-    guard: &OutputGuard,
-    requested_model: Option<&str>,
-) -> Result<AgentOutput> {
-    checked_output(stdout, stderr, guard)?;
-    let stream = Stream::parse(stdout, true)?;
-    if stream.completed > 0 || stream.failed {
-        return stream.completed(guard, requested_model);
-    }
-    let model = stream.model(requested_model)?;
-    let mut text = match stream.last_message.as_deref() {
-        // Interim messages may already follow the output schema.
-        Some(message) => serde_json::from_str::<WritableAnswer>(message)
-            .map_or_else(|_| message.to_owned(), |answer| answer.message),
-        None => String::new(),
-    };
-    if text.len() > ANSWER_BYTES_MAX {
-        return Err("partial result exceeds limit");
-    }
-    if text.trim().is_empty() {
-        text = "Budget exhausted before a final answer was observed.".into();
-    }
-    guard.check(&text)?;
-    Ok(AgentOutput {
-        text,
-        model,
-        disposition: None,
-        commit_message: None,
-    })
+#[cfg(test)]
+fn partial_result(stdout: &[u8], guard: &OutputGuard, model: Option<&str>) -> Result<AgentOutput> {
+    crate::writable_result("codex", model, true, stdout, guard)
 }
 
 #[cfg(test)]

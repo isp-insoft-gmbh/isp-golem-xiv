@@ -130,6 +130,34 @@ fn link_target(header: &tar::Header, relative: &Path, size: u64) -> Result<Strin
     Ok(target)
 }
 
+/// After confirmed agent destruction, give verification exactly the frozen
+/// candidate at the original mount point. Neither caches nor ignored outputs
+/// cross that boundary. The prepared toolchain lives outside this tree.
+pub fn rebuild(root: &Path, files: &golem_runner::changes::Files) -> Result<()> {
+    fs::remove_dir_all(root).map_err(|_| "cannot discard agent workspace")?;
+    fs::create_dir(root).map_err(|_| "cannot create verification workspace")?;
+    let mut links = Vec::new();
+    for (name, state) in files {
+        let path = root.join(name);
+        if state.link {
+            links.push((
+                path,
+                String::from_utf8(state.bytes.clone()).map_err(|_| "invalid candidate link")?,
+            ));
+            continue;
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|_| "cannot create candidate directory")?;
+        }
+        let mut file = fs::File::create_new(path).map_err(|_| "cannot create candidate file")?;
+        std::io::Write::write_all(&mut file, &state.bytes)
+            .map_err(|_| "cannot write candidate file")?;
+        #[cfg(unix)]
+        set_file_mode(&file, u32::from(state.executable))?;
+    }
+    create_links(&links)
+}
+
 /// Links are created after every file, so no archive entry is ever written through a link.
 fn create_links(links: &[(PathBuf, String)]) -> Result<()> {
     // A link below another link would make its parent creation write through the first link.

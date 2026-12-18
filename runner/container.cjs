@@ -91,16 +91,31 @@ function execute(executable, args, env, filter) {
   });
   child.stdout.on('end', () => { if (parts.length) emit(Buffer.concat(parts)); });
 }
-// Pi's JSON stream repeats content in deltas, turn and agent summaries. Keep only the facts the
-// runner judges: assistant model, stop reason and text; tool identities; the single report's
-// arguments; settlement. Malformed lines pass unchanged so the runner fails closed.
+// Only explicit reports carry public prose. Never forward tool output, prompts or
+// intermediate text to the host just to count tools or attribute a model.
+function claudeRecord(line) {
+  let record;
+  try { record = JSON.parse(line); } catch { return line; }
+  if (!record || typeof record.type !== 'string') return line;
+  const { type, message, subtype, is_error, structured_output, modelUsage } = record;
+  if (type === 'result') {
+    return JSON.stringify({ type, subtype, is_error, structured_output, modelUsage, result: '' });
+  }
+  if (type === 'assistant' || type === 'user') {
+    const content = Array.isArray(message?.content) ? message.content.map(block => ({
+      type: block?.type, name: block?.name, is_error: block?.is_error,
+    })) : [];
+    return JSON.stringify({ type, message: { model: message?.model, content } });
+  }
+}
+
 function piRecord(line) {
   let record;
   try { record = JSON.parse(line); } catch { return line; }
   if (record === null || typeof record !== 'object' || Array.isArray(record)) return line;
   const { type, message, toolCallId, toolName } = record;
   if (type === 'message_end' && message?.role === 'assistant') {
-    const content = Array.isArray(message.content) ? message.content.filter(block => block?.type === 'text').map(({ type, text }) => ({ type, text })) : [];
+    const content = Array.isArray(message.content) ? message.content.filter(block => block?.type === 'text').map(() => ({ type: 'text' })) : [];
     return JSON.stringify({ type, message: { role: 'assistant', model: message.model, responseModel: message.responseModel, stopReason: message.stopReason, content } });
   }
   if (type === 'tool_execution_start') return JSON.stringify({ type, toolCallId, toolName, args: toolName === 'golem_report' ? record.args : undefined });
@@ -110,9 +125,8 @@ function piRecord(line) {
 }
 // Codex's JSONL repeats command output and file changes. Keep only what the runner judges:
 // thread and turn lifecycle, failures, agent messages and non-fatal notices.
-// A separate bounded hint vocabulary records tool categories without command IO or arguments.
+// Session hints record tool categories without command IO or arguments.
 // Malformed lines pass unchanged so the runner fails closed.
-let codexSessionTools = 0;
 function codexRecord(line) {
   let record;
   try { record = JSON.parse(line); } catch { return line; }
@@ -125,8 +139,6 @@ function codexRecord(line) {
   if (type === 'item.completed' && item?.type === 'error') return JSON.stringify({ type, item: { id: item.id, type: item.type, message: item.message } });
   if ((type === 'item.started' || type === 'item.completed') &&
       ['command_execution', 'file_change', 'mcp_tool_call', 'web_search'].includes(item?.type)) {
-    if (codexSessionTools === 257) return undefined;
-    if (++codexSessionTools === 257) return '{"type":"golem_session_omitted"}';
     const finished = type === 'item.completed';
     const failed = item.status === 'failed' || (Number.isInteger(item.exit_code) && item.exit_code !== 0);
     return JSON.stringify({type: 'golem_session_tool', category: item.type, finished, failed});
@@ -210,7 +222,7 @@ if (args[0] === '--prepare-target') {
       ...base, CLAUDE_CONFIG_DIR: '/home/agent/.claude', DISABLE_AUTOUPDATER: '1',
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
       CLAUDE_CODE_OAUTH_TOKEN: process.env.CLAUDE_CODE_OAUTH_TOKEN,
-    });
+    }, process.env.GOLEM_WRITABLE === '1' ? claudeRecord : undefined);
   } else {
     process.exit(64);
   }

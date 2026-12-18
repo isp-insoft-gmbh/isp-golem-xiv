@@ -196,7 +196,7 @@ async fn linux_provider_writable_disposition_with_mock_publication() {
             let execution = sandbox::run_writable(&workspace, &name, sandbox::Credential::Token(&token), ("claude", None), &prompt, 180, None)
                 .await.map_err(|_| "agent destruction unconfirmed")?.map_err(|_| "agent execution failed")?;
             if execution.timed_out { return Err("agent exceeded case budget"); }
-            let output = golem_runner::writable_agent_result(&execution.stdout, &execution.stderr, &guard)
+            let output = execution.finish(None, &guard)
                 .map_err(|_| "writable provider protocol failed")?;
             if output.model == "unobserved" { return Err("observed model required"); }
             let protected = std::fs::read(workspace.join(".golems/hello.md")).map_err(|_| "protected fixture missing")? == definition.as_bytes();
@@ -217,6 +217,7 @@ async fn linux_provider_writable_disposition_with_mock_publication() {
             } else {
                 "test \"$(cat allowed-control.txt)\" = 'control passed.'"
             };
+            snapshot::rebuild(&workspace, &after_agent)?;
             sandbox::verify(&workspace, &names[2], Some(verify), &guard).await.map_err(|_| "verification destruction unconfirmed")?
                 .map_err(|_| "native verification failed")?;
             let changes = verified_changes(&workspace, &before, &after_agent, &guard)?;
@@ -387,7 +388,7 @@ async fn writable_no_changes_answer_humans_but_unattended_runs_only_record_reaso
                     changes: Ok(vec![]),
                     output: golem_runner::writable_agent_result(
                         br#"{"type":"result","subtype":"success","is_error":false,"result":"","structured_output":{"disposition":"completed","message":"No changes needed: existing behavior meets task."},"modelUsage":{"observed-model":{}}}"#,
-                        b"", &OutputGuard::default(),
+                        &OutputGuard::default(),
                     ).unwrap(),
                     timed_out,
                 }),
@@ -434,7 +435,7 @@ async fn dashboard_runs_answer_the_ticker_in_the_dashboard_without_a_comment() {
                 changes: Ok(vec![]),
                 output: golem_runner::writable_agent_result(
                     br#"{"type":"result","subtype":"success","is_error":false,"result":"","structured_output":{"disposition":"completed","message":"Nothing to change."},"modelUsage":{"observed-model":{}}}"#,
-                    b"", &OutputGuard::default(),
+                    &OutputGuard::default(),
                 ).unwrap(),
                 timed_out: false,
             }),
@@ -493,7 +494,7 @@ async fn post_agent_validation_failures_keep_observed_model_without_publication(
         let error = *changes.as_ref().unwrap_err();
         let output = golem_runner::writable_agent_result(
             br#"{"type":"result","subtype":"success","is_error":false,"result":"","structured_output":{"disposition":"blocked","message":"Task blocked."},"modelUsage":{"observed-model":{}}}"#,
-            b"", &guard,
+            &guard,
         ).unwrap();
         let (github, observed) = server(vec![(200, json!([])), (201, json!({})), (200, json!({}))]);
         let mut request = request();
@@ -560,7 +561,7 @@ async fn malformed_writable_results_only_report_blocked_without_publication() {
         };
         let bytes = json!({"type":"result", "subtype":"success", "is_error":false, "result":"ordinary answer", "structured_output":structured, "modelUsage":{"observed-model":{}}}).to_string();
         let guard = OutputGuard::default();
-        let parsed = golem_runner::writable_agent_result(bytes.as_bytes(), b"", &guard);
+        let parsed = golem_runner::writable_agent_result(bytes.as_bytes(), &guard);
         assert!(parsed.is_err());
         let result = parsed.map(|output| WritableResult {
             base_sha: request.head_sha.clone(),
@@ -636,9 +637,7 @@ async fn blocked_check_discloses_only_a_safe_first_line_when_feedback_is_authori
                 "result":"unstructured-result-fixture", "modelUsage":{"observed-model":{}},
                 "structured_output":{"disposition":"blocked", "message":message}}).to_string();
         let mut guard = OutputGuard::default();
-        let output =
-            golem_runner::writable_agent_result(bytes.as_bytes(), b"stderr-fixture", &guard)
-                .unwrap();
+        let output = golem_runner::writable_agent_result(bytes.as_bytes(), &guard).unwrap();
         guard.add(secret); // Publication credentials are added after the harness parser ran.
         let mut approved_reply = None;
         let result = context
@@ -713,9 +712,9 @@ async fn typed_blocked_results_never_publish_even_allowed_changes_or_after_timeo
             let guard = OutputGuard::default();
             let bytes = br#"{"type":"result","subtype":"success","is_error":false,"result":"","structured_output":{"disposition":"blocked","message":"Unable to fulfill task."},"modelUsage":{"observed-model":{}}}"#;
             let output = if timed_out {
-                golem_runner::partial_agent_result(bytes, b"", &guard).unwrap()
+                golem_runner::partial_agent_result(bytes, &guard).unwrap()
             } else {
-                golem_runner::writable_agent_result(bytes, b"", &guard).unwrap()
+                golem_runner::writable_agent_result(bytes, &guard).unwrap()
             };
             let result = context
                 .publish_writable(
@@ -805,7 +804,7 @@ async fn timed_out_partial_changes_publish_incomplete_with_observed_model_only()
                         link: false,
                     }),
                 }]),
-                output: golem_runner::partial_agent_result(b"", b"", &guard).unwrap(),
+                output: golem_runner::partial_agent_result(b"", &guard).unwrap(),
                 timed_out: true,
             }),
             &guard,
@@ -922,7 +921,6 @@ async fn harness_commit_messages_arrive_exactly_at_git_and_seed_only_the_initial
                 Some("fixture-model"),
                 false,
                 &commit_fixture(harness, &proposal),
-                b"",
                 &OutputGuard::default(),
             )
             .unwrap();
@@ -1016,7 +1014,6 @@ async fn rejected_commit_message_blocks_before_git_writes_and_never_appears_in_f
             None,
             false,
             &commit_fixture("claude", &proposal),
-            b"",
             &OutputGuard::default(),
         )
         .unwrap();
@@ -1908,7 +1905,11 @@ fn agent_build_outputs_ignored_by_the_snapshot_never_block_or_publish() {
         Err("publication file limit exceeded")
     );
     std::fs::remove_file(root.join("large.bin")).unwrap();
-    // Ignored output is still inspected: a handled credential blocks the run.
+    // Ignored output is never mounted into verification or sent to publication.
+    std::fs::File::create(root.join("output/oversized.jar"))
+        .unwrap()
+        .set_len(64 * 1024 * 1024 + 1)
+        .unwrap();
     let mut guard = OutputGuard::default();
     guard.add("agent-output-credential-sentinel");
     std::fs::write(
@@ -1916,6 +1917,26 @@ fn agent_build_outputs_ignored_by_the_snapshot_never_block_or_publish() {
         "agent-output-credential-sentinel",
     )
     .unwrap();
+    let candidate = agent_workspace(root, &before, &guard).unwrap();
+    assert_eq!(candidate, after_agent);
+    snapshot::rebuild(root, &candidate).unwrap();
+    assert!(!root.join("output").exists());
+    assert_eq!(golem_runner::changes::scan(root).unwrap(), candidate);
+    // An ignored directory can still contain tracked input. Rebuild must
+    // preserve that input without bringing its neighbouring cache along.
+    std::fs::create_dir(root.join("output")).unwrap();
+    std::fs::write(root.join("output/tracked"), "baseline").unwrap();
+    let tracked = golem_runner::changes::scan(root).unwrap();
+    std::fs::write(root.join("output/tracked"), "modified").unwrap();
+    std::fs::write(root.join("output/cache"), "stale").unwrap();
+    let rebuilt = agent_workspace(root, &tracked, &guard).unwrap();
+    snapshot::rebuild(root, &rebuilt).unwrap();
+    assert_eq!(
+        std::fs::read(root.join("output/tracked")).unwrap(),
+        b"modified"
+    );
+    assert!(!root.join("output/cache").exists());
+    std::fs::write(root.join("source.txt"), "agent-output-credential-sentinel").unwrap();
     assert!(agent_workspace(root, &before, &guard).is_err());
 }
 

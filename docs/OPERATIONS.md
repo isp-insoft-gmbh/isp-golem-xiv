@@ -122,6 +122,8 @@ This is not arbitrary secret redaction, and the system cannot independently cert
 Untyped partial prose, unattended and check-only results, failed replies or checks, and rejected excerpts leave only activity markers.
 Editing or deleting a target reply does not invalidate its already-stored excerpt; normal expiry and eviction still apply.
 A finished capture means its upload and observed process exit completed, not that verification or publication succeeded.
+The runner keeps the start marker, the latest 479 activity events and the exit reason.
+Older activity rolls out of the window without stopping the agent or increasing the upload budget.
 A partial or truncated capture is labeled; a missing session means not recorded, expired, evicted, or no usable upload.
 Use **Open private run log** for existing ops evidence and access requirements.
 
@@ -156,8 +158,10 @@ Common reasons:
 - `verification container execution failed` or `target preparation container execution failed`: the repository's own command failed; its output tail in the log shows why.
 - `container failed after a process in it was killed at its memory limit`: the kernel recorded a memory kill; check the VM’s available memory and concurrent processes before retrying.
 - `container killed before its time budget`: the container ended with SIGKILL before its time ran out.
-- `snapshot file limit exceeded` or `snapshot byte limit exceeded`: a file or the total was over the bounds, 4 MiB per file and 64 MiB in total for the repository snapshot, 64 MiB and 512 MiB for the workspace after the agent or the verification.
-- `verification mutated workspace; publication blocked`: the verification command changed files the agent produced.
+- `snapshot file limit exceeded` or `snapshot byte limit exceeded`: a file or the total was over the bounds, 4 MiB per file and 64 MiB in total for the repository snapshot, 64 MiB and 512 MiB for workspace scans excluding new ignored output and disposable harness state.
+- `verification mutated workspace; publication blocked`: verification changed a candidate file or restored a deletion.
+  The verifier starts from the proposed tree, not the agent’s build directory.
+  New files ignored by the original snapshot are discarded before verification and excluded from publication.
 - `agent reported task blocked`: the golem itself declined.
   If requester feedback is authorized, the reply quotes the golem's explanation and the target check may show its first safe line as literal text.
   Otherwise the check keeps the generic reason.

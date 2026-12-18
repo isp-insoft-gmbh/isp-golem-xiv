@@ -532,152 +532,193 @@ pub struct AgentOutput {
 /// # Errors
 /// Rejects unsuccessful, malformed, oversized, empty, or credential-bearing results.
 pub fn agent_result(stdout: &[u8], stderr: &[u8], guard: &OutputGuard) -> Result<AgentOutput> {
-    parse_agent_result(stdout, stderr, guard, false)
+    guard.check(&String::from_utf8_lossy(stderr))?;
+    let mut stream = HarnessStream::new("claude");
+    stream.feed(stdout);
+    stream.complete(None, false, guard, false)
 }
 
-/// # Errors
-/// Requires a successful, strictly typed writable result; never infers status from prose.
-pub fn writable_agent_result(
-    stdout: &[u8],
-    stderr: &[u8],
-    guard: &OutputGuard,
-) -> Result<AgentOutput> {
-    parse_agent_result(stdout, stderr, guard, true)
+/// Reduce JSONL to protocol state. Session retention never decides the outcome.
+pub struct HarnessStream {
+    line: Vec<u8>,
+    protocol: Protocol,
+    error: Option<&'static str>,
 }
 
-fn parse_agent_result(
-    stdout: &[u8],
-    stderr: &[u8],
-    guard: &OutputGuard,
-    writable: bool,
-) -> Result<AgentOutput> {
-    checked_output(stdout, stderr, guard)?;
-    let mut result = None;
-    for (index, value) in serde_json::Deserializer::from_slice(stdout)
-        .into_iter::<serde_json::Value>()
-        .enumerate()
-    {
-        if index >= 4096 {
-            return Err("too many harness records");
-        }
-        let value = value.map_err(|_| "invalid harness result")?;
-        if value.get("type").and_then(serde_json::Value::as_str) == Some("result") {
-            if result.is_some() {
-                return Err("duplicate harness result");
-            }
-            result = Some(value);
-        }
-    }
-    let value = result.ok_or("missing harness result")?;
-    completed_agent_result(value.to_string().as_bytes(), stderr, guard, writable)
+enum Protocol {
+    Claude {
+        terminal: Option<serde_json::Value>,
+        models: std::collections::BTreeSet<String>,
+    },
+    Pi(PiStream),
+    Codex(codex::Stream),
 }
 
-pub(crate) fn checked_output(stdout: &[u8], stderr: &[u8], guard: &OutputGuard) -> Result<()> {
-    if stdout.len() > OUTPUT_BYTES_MAX || stderr.len() > OUTPUT_BYTES_MAX {
-        return Err("harness output exceeds limit");
-    }
-    guard.check(std::str::from_utf8(stdout).map_err(|_| "invalid harness output")?)?;
-    guard.check(std::str::from_utf8(stderr).map_err(|_| "invalid harness diagnostics")?)
-}
-
-/// # Errors
-/// Rejects unsafe output; only complete observed records contribute model attribution.
-pub fn partial_agent_result(
-    stdout: &[u8],
-    stderr: &[u8],
-    guard: &OutputGuard,
-) -> Result<AgentOutput> {
-    checked_output(stdout, stderr, guard)?;
-    let mut models = std::collections::BTreeSet::new();
-    let mut text = String::new();
-    let mut terminal_seen = false;
-    let mut completed_terminal = false;
-    for (index, value) in serde_json::Deserializer::from_slice(stdout)
-        .into_iter::<serde_json::Value>()
-        .enumerate()
-    {
-        if index >= 4096 {
-            return Err("too many harness records");
-        }
-        let value = match value {
-            Ok(value) => value,
-            Err(error) if error.is_eof() => break,
-            Err(_) => return Err("invalid partial harness output"),
+impl HarnessStream {
+    #[must_use]
+    pub fn new(harness: &str) -> Self {
+        let protocol = match harness {
+            "pi" => Protocol::Pi(PiStream::default()),
+            "codex" => Protocol::Codex(codex::Stream::default()),
+            _ => Protocol::Claude {
+                terminal: None,
+                models: std::collections::BTreeSet::new(),
+            },
         };
-        if value.get("type").and_then(serde_json::Value::as_str) == Some("result") {
-            if terminal_seen {
-                return Err("duplicate harness result");
-            }
-            terminal_seen = true;
-            // A completed or structured record must satisfy the writable protocol,
-            // even after timeout. Budget errors without one remain partial work.
-            let partial_error = value.get("is_error").and_then(serde_json::Value::as_bool)
-                == Some(true)
-                && matches!(
-                    value.get("subtype").and_then(serde_json::Value::as_str),
-                    Some(
-                        "error_during_execution"
-                            | "error_max_turns"
-                            | "error_max_budget_usd"
-                            | "error_max_structured_output_retries"
-                    )
-                )
-                && value.get("structured_output").is_none();
-            completed_terminal = !partial_error;
+        Self {
+            line: Vec::new(),
+            protocol,
+            error: None,
         }
-        if let Some(usage) = value
-            .get("modelUsage")
-            .and_then(serde_json::Value::as_object)
-        {
-            models.extend(usage.keys().cloned());
-        }
-        if value.get("type").and_then(serde_json::Value::as_str) == Some("assistant") {
-            if let Some(model) = value
-                .pointer("/message/model")
-                .and_then(serde_json::Value::as_str)
-            {
-                models.insert(model.to_owned());
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) {
+        for part in bytes.split_inclusive(|b| *b == b'\n') {
+            if self.error.is_some() {
+                return;
             }
-            if let Some(content) = value
-                .pointer("/message/content")
-                .and_then(serde_json::Value::as_array)
-            {
-                for block in content {
-                    if block.get("type").and_then(serde_json::Value::as_str) == Some("text")
-                        && let Some(part) = block.get("text").and_then(serde_json::Value::as_str)
-                    {
-                        text.push_str(part);
+            // One projected protocol frame, not the lifetime volume of tool output.
+            if self.line.len() + part.len() > OUTPUT_BYTES_MAX {
+                self.error = Some("oversized harness protocol record");
+                return;
+            }
+            self.line.extend_from_slice(part);
+            if part.ends_with(b"\n") {
+                self.error = self.record(false).err();
+                self.line.clear();
+            }
+        }
+    }
+
+    fn record(&mut self, cut: bool) -> Result<()> {
+        if self.line.iter().all(u8::is_ascii_whitespace) {
+            return Ok(());
+        }
+        let value: serde_json::Value = match serde_json::from_slice(&self.line) {
+            Ok(value) => value,
+            Err(error) if cut && error.is_eof() => return Ok(()),
+            Err(_) => return Err("invalid harness result"),
+        };
+        match &mut self.protocol {
+            Protocol::Codex(stream) => stream.record(&value),
+            Protocol::Pi(stream) => stream.record(&value),
+            Protocol::Claude { terminal, models } => {
+                match value.get("type").and_then(serde_json::Value::as_str) {
+                    Some("result") => {
+                        if terminal.replace(value).is_some() {
+                            return Err("duplicate harness result");
+                        }
                     }
+                    Some("assistant") => {
+                        if let Some(model) = value
+                            .pointer("/message/model")
+                            .and_then(serde_json::Value::as_str)
+                            && valid_model(model)
+                            && models.len() < 8
+                        {
+                            models.insert(model.to_owned());
+                        }
+                    }
+                    _ => {}
                 }
+                Ok(())
             }
         }
-        if let Some(result) = value.get("result").and_then(serde_json::Value::as_str) {
-            result.clone_into(&mut text);
+    }
+
+    /// # Errors
+    /// Malformed protocol or missing, unsafe or ambiguous final report.
+    pub fn finish(
+        self,
+        model: Option<&str>,
+        timed_out: bool,
+        guard: &OutputGuard,
+    ) -> Result<AgentOutput> {
+        self.complete(model, timed_out, guard, true)
+    }
+
+    fn complete(
+        mut self,
+        model: Option<&str>,
+        timed_out: bool,
+        guard: &OutputGuard,
+        writable: bool,
+    ) -> Result<AgentOutput> {
+        if let Some(error) = self.error {
+            return Err(error);
         }
-        if text.len() > 48_000 || models.len() > 8 {
-            return Err("partial result exceeds limit");
+        self.record(timed_out)?;
+        match self.protocol {
+            Protocol::Codex(stream) => stream.finish(guard, model, timed_out),
+            Protocol::Pi(stream) => {
+                if timed_out && stream.settled == 0 && stream.report.is_none() {
+                    return incomplete(stream.observed_model()?, guard);
+                }
+                stream.completed(guard)
+            }
+            Protocol::Claude {
+                terminal,
+                mut models,
+            } => {
+                if let Some(result) = terminal {
+                    if !timed_out
+                        || result.get("is_error") != Some(&serde_json::Value::Bool(true))
+                        || result.get("structured_output").is_some()
+                        || !matches!(
+                            result.get("subtype").and_then(serde_json::Value::as_str),
+                            Some(
+                                "error_during_execution"
+                                    | "error_max_turns"
+                                    | "error_max_budget_usd"
+                                    | "error_max_structured_output_retries"
+                            )
+                        )
+                    {
+                        return completed_agent_result(result, guard, writable);
+                    }
+                    if let Some(usage) = result
+                        .get("modelUsage")
+                        .and_then(serde_json::Value::as_object)
+                    {
+                        models.extend(usage.keys().cloned());
+                    }
+                } else if !timed_out {
+                    return Err("missing harness result");
+                }
+                if models.len() > 8 || models.iter().any(|name| !valid_model(name)) {
+                    return Err("invalid observed model");
+                }
+                incomplete(models.into_iter().collect::<Vec<_>>().join(","), guard)
+            }
         }
     }
-    if completed_terminal {
-        return writable_agent_result(stdout, stderr, guard);
-    }
-    if models.iter().any(|model| !valid_model(model)) {
-        return Err("invalid observed model");
-    }
-    if text.trim().is_empty() {
-        text = "Budget exhausted before a final answer was observed.".into();
-    }
-    guard.check(&text)?;
+}
+
+// Intermediate assistant prose is not an approved report, even on timeout.
+fn incomplete(model: String, guard: &OutputGuard) -> Result<AgentOutput> {
+    guard.check(&model)?;
     Ok(AgentOutput {
-        text,
-        disposition: None,
-        model: if models.is_empty() {
+        text: "Budget exhausted before a final answer was observed.".into(),
+        model: if model.is_empty() {
             "unobserved".into()
         } else {
-            models.into_iter().collect::<Vec<_>>().join(",")
+            model
         },
+        disposition: None,
         commit_message: None,
     })
+}
+
+/// # Errors
+/// Requires a successful, strictly typed writable result.
+pub fn writable_agent_result(stdout: &[u8], guard: &OutputGuard) -> Result<AgentOutput> {
+    writable_result("claude", None, false, stdout, guard)
+}
+
+/// # Errors
+/// Rejects invalid terminal records even at the deadline.
+pub fn partial_agent_result(stdout: &[u8], guard: &OutputGuard) -> Result<AgentOutput> {
+    writable_result("claude", None, true, stdout, guard)
 }
 
 pub(crate) fn valid_model(model: &str) -> bool {
@@ -690,17 +731,14 @@ pub(crate) fn valid_model(model: &str) -> bool {
 }
 
 fn completed_agent_result(
-    stdout: &[u8],
-    stderr: &[u8],
+    result: serde_json::Value,
     guard: &OutputGuard,
     writable: bool,
 ) -> Result<AgentOutput> {
-    let stdout = std::str::from_utf8(stdout).map_err(|_| "invalid harness output")?;
-    let stderr = std::str::from_utf8(stderr).map_err(|_| "invalid harness diagnostics")?;
-    guard.check(stdout)?;
-    guard.check(stderr)?;
+    guard.check(&result.to_string())?;
     let result: ClaudeResult =
-        serde_json::from_str(stdout).map_err(|_| "invalid harness result")?;
+        serde_json::from_value(result).map_err(|_| "invalid harness result")?;
+
     if result.message_type != "result" || result.subtype != "success" || result.is_error {
         return Err("harness did not complete successfully");
     }
@@ -750,19 +788,13 @@ pub fn writable_result(
     requested_model: Option<&str>,
     timed_out: bool,
     stdout: &[u8],
-    stderr: &[u8],
+
     guard: &OutputGuard,
 ) -> Result<AgentOutput> {
-    match (harness, timed_out) {
-        ("codex", true) => codex::partial_result(stdout, stderr, guard, requested_model),
-        ("codex", false) => codex::writable_result(stdout, stderr, guard, requested_model),
-        ("pi", true) => pi_partial_result(stdout, stderr, guard),
-        ("pi", false) => pi_writable_result(stdout, stderr, guard),
-        (_, true) => partial_agent_result(stdout, stderr, guard),
-        (_, false) => writable_agent_result(stdout, stderr, guard),
-    }
+    let mut stream = HarnessStream::new(harness);
+    stream.feed(stdout);
+    stream.finish(requested_model, timed_out, guard)
 }
-
 /// The golem-owned Pi tool whose single successful call is the writable result.
 pub const PI_REPORT_TOOL: &str = "golem_report";
 
@@ -770,44 +802,16 @@ pub const PI_REPORT_TOOL: &str = "golem_report";
 #[derive(Default)]
 struct PiStream {
     models: std::collections::BTreeSet<String>,
-    /// Arguments of each successful report, in order; failed calls were already refused by Pi.
-    reports: Vec<Option<serde_json::Value>>,
+    report: Option<serde_json::Value>,
     tools_after_report: bool,
     settled: usize,
     aborted: bool,
     last_stop: Option<String>,
-    text: String,
+    pending: std::collections::BTreeMap<String, Option<serde_json::Value>>,
 }
 
 impl PiStream {
-    fn parse(stdout: &[u8], partial: bool) -> Result<Self> {
-        let mut stream = Self::default();
-        let mut report_args = std::collections::BTreeMap::new();
-        for (index, value) in serde_json::Deserializer::from_slice(stdout)
-            .into_iter::<serde_json::Value>()
-            .enumerate()
-        {
-            if index >= 4096 {
-                return Err("too many harness records");
-            }
-            let value = match value {
-                Ok(value) => value,
-                Err(error) if partial && error.is_eof() => break,
-                Err(_) => return Err("invalid harness result"),
-            };
-            stream.record(&value, &mut report_args)?;
-            if (partial && stream.text.len() > 48_000) || stream.models.len() > 8 {
-                return Err("harness result exceeds limit");
-            }
-        }
-        Ok(stream)
-    }
-
-    fn record(
-        &mut self,
-        value: &serde_json::Value,
-        report_args: &mut std::collections::BTreeMap<String, serde_json::Value>,
-    ) -> Result<()> {
+    fn record(&mut self, value: &serde_json::Value) -> Result<()> {
         let text = |key: &str| value.get(key).and_then(serde_json::Value::as_str);
         let report = text("toolName") == Some(PI_REPORT_TOOL);
         match text("type") {
@@ -819,42 +823,38 @@ impl PiStream {
                 };
                 let field = |key: &str| message.get(key).and_then(serde_json::Value::as_str);
                 if let Some(model) = field("responseModel").or_else(|| field("model")) {
+                    if !valid_model(model) {
+                        return Err("invalid observed model");
+                    }
                     self.models.insert(model.to_owned());
+                    if self.models.len() > 8 {
+                        return Err("harness result exceeds limit");
+                    }
                 }
                 self.last_stop = field("stopReason").map(str::to_owned);
-                let answer: String = message
-                    .get("content")
-                    .and_then(serde_json::Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter(|block| {
-                        block.get("type").and_then(serde_json::Value::as_str) == Some("text")
-                    })
-                    .filter_map(|block| block.get("text").and_then(serde_json::Value::as_str))
-                    .collect();
-                if !answer.trim().is_empty() {
-                    self.text = answer;
-                }
             }
             Some("tool_execution_start") => {
-                self.tools_after_report |= !self.reports.is_empty();
+                self.tools_after_report |= self.report.is_some();
                 let id = text("toolCallId").ok_or("invalid harness tool record")?;
                 if report
-                    && report_args
-                        .insert(
-                            id.to_owned(),
-                            value.get("args").cloned().unwrap_or_default(),
-                        )
+                    && self
+                        .pending
+                        .insert(id.to_owned(), value.get("args").cloned())
                         .is_some()
                 {
                     return Err("duplicate writable result");
                 }
             }
-            Some("tool_execution_end")
-                if report && value.get("isError") == Some(&serde_json::Value::Bool(false)) =>
-            {
+            Some("tool_execution_end") if report => {
                 let id = text("toolCallId").ok_or("invalid harness tool record")?;
-                self.reports.push(report_args.remove(id));
+                // Forget refused arguments immediately, keeping the call ID for replay detection.
+                let args = self.pending.get_mut(id).and_then(Option::take);
+                if value.get("isError") == Some(&serde_json::Value::Bool(false)) {
+                    if self.report.is_some() {
+                        return Err("invalid writable result");
+                    }
+                    self.report = Some(args.ok_or("invalid writable result")?);
+                }
             }
             Some("agent_settled") => {
                 self.settled += 1;
@@ -881,13 +881,12 @@ impl PiStream {
         {
             return Err("harness did not complete successfully");
         }
-        let answer: WritableAnswer = match self.reports.as_slice() {
-            [] => return Err("missing writable result"),
-            [Some(args)] if !self.tools_after_report => {
-                serde_json::from_value(args.clone()).map_err(|_| "invalid writable result")?
-            }
-            _ => return Err("invalid writable result"),
-        };
+        if self.tools_after_report {
+            return Err("invalid writable result");
+        }
+        let answer: WritableAnswer =
+            serde_json::from_value(self.report.clone().ok_or("missing writable result")?)
+                .map_err(|_| "invalid writable result")?;
         if answer.message.trim().is_empty() || answer.message.len() > 48_000 {
             return Err("empty or oversized reply");
         }
@@ -909,40 +908,14 @@ impl PiStream {
 /// # Errors
 /// Requires the strict Pi report protocol; never infers status from prose or exit codes,
 /// because Pi's JSON mode exits zero after a failed model response.
-pub fn pi_writable_result(
-    stdout: &[u8],
-    stderr: &[u8],
-    guard: &OutputGuard,
-) -> Result<AgentOutput> {
-    checked_output(stdout, stderr, guard)?;
-    PiStream::parse(stdout, false)?.completed(guard)
+pub fn pi_writable_result(stdout: &[u8], guard: &OutputGuard) -> Result<AgentOutput> {
+    writable_result("pi", None, false, stdout, guard)
 }
 
 /// # Errors
-/// After a timeout: a settled run or a successful report must satisfy the full protocol;
-/// otherwise bounded partial text with only observed model attribution.
-pub fn pi_partial_result(stdout: &[u8], stderr: &[u8], guard: &OutputGuard) -> Result<AgentOutput> {
-    checked_output(stdout, stderr, guard)?;
-    let stream = PiStream::parse(stdout, true)?;
-    if stream.settled > 0 || !stream.reports.is_empty() {
-        return stream.completed(guard);
-    }
-    let model = stream.observed_model()?;
-    let mut text = stream.text;
-    if text.trim().is_empty() {
-        text = "Budget exhausted before a final answer was observed.".into();
-    }
-    guard.check(&text)?;
-    Ok(AgentOutput {
-        text,
-        disposition: None,
-        model: if model.is_empty() {
-            "unobserved".into()
-        } else {
-            model
-        },
-        commit_message: None,
-    })
+/// A settled run or a successful report must satisfy the full protocol.
+pub fn pi_partial_result(stdout: &[u8], guard: &OutputGuard) -> Result<AgentOutput> {
+    writable_result("pi", None, true, stdout, guard)
 }
 
 #[cfg(test)]
@@ -1259,9 +1232,8 @@ mod tests {
         let mut value = serde_json::json!({"type":"result", "subtype":"success", "is_error":false,
             "result":"", "modelUsage":{"observed-model":{}},
             "structured_output":{"disposition":"blocked", "message":"Cannot perform this task."}});
-        let parse = |value: &serde_json::Value| {
-            writable_agent_result(value.to_string().as_bytes(), b"", &guard)
-        };
+        let parse =
+            |value: &serde_json::Value| writable_agent_result(value.to_string().as_bytes(), &guard);
         let blocked = parse(&value).unwrap();
         assert_eq!(blocked.disposition, Some(AgentDisposition::Blocked));
         assert_eq!(blocked.model, "observed-model");
@@ -1283,7 +1255,7 @@ mod tests {
         ] {
             value["structured_output"] = invalid;
             assert!(parse(&value).is_err());
-            assert!(partial_agent_result(value.to_string().as_bytes(), b"", &guard).is_err());
+            assert!(partial_agent_result(value.to_string().as_bytes(), &guard).is_err());
         }
         value["structured_output"] =
             serde_json::json!({"disposition":"completed", "message":"done"});
@@ -1295,13 +1267,13 @@ mod tests {
             let mut bad = value.clone();
             bad[field] = invalid;
             assert!(parse(&bad).is_err());
-            assert!(partial_agent_result(bad.to_string().as_bytes(), b"", &guard).is_err());
+            assert!(partial_agent_result(bad.to_string().as_bytes(), &guard).is_err());
         }
         value.as_object_mut().unwrap().remove("structured_output");
         value["result"] = serde_json::json!("legacy answer");
         assert!(parse(&value).is_err());
         assert!(agent_result(value.to_string().as_bytes(), b"", &guard).is_ok());
-        assert!(writable_agent_result(&vec![b' '; OUTPUT_BYTES_MAX + 1], b"", &guard).is_err());
+        assert!(writable_agent_result(&vec![b' '; OUTPUT_BYTES_MAX + 1], &guard).is_err());
     }
 
     // The payer has a seat at the golem's provider, but its harness does not work there.
@@ -1588,8 +1560,7 @@ mod tests {
     #[test]
     fn pi_result_requires_one_successful_final_typed_report_and_observed_model() {
         let guard = OutputGuard::default();
-        let parse =
-            |records: &[serde_json::Value]| pi_writable_result(&pi_stream(records), b"", &guard);
+        let parse = |records: &[serde_json::Value]| pi_writable_result(&pi_stream(records), &guard);
         let completed = serde_json::json!({"disposition":"completed","message":"the answer"});
         assert_eq!(
             parse(&reported(&completed)).unwrap(),
@@ -1609,6 +1580,9 @@ mod tests {
         concrete[0]["message"]["responseModel"] = serde_json::json!("claude-opus-5-5-20261101");
         assert_eq!(parse(&concrete).unwrap().model, "claude-opus-5-5-20261101");
         // A call Pi refused for invalid arguments does not count; the corrected one does.
+        let mut noisy = vec![assistant("toolUse", "interim"); 5000];
+        noisy.extend(reported(&completed));
+        assert_eq!(parse(&noisy).unwrap().text, "the answer");
         let mut retried = vec![assistant("toolUse", "")];
         retried.extend(report(
             "call-0",
@@ -1631,6 +1605,9 @@ mod tests {
         }
         let missing = [assistant("stop", "I did it, trust me"), settled(false)];
         assert_eq!(parse(&missing), Err("missing writable result"));
+        let mut overlapping = reported(&completed);
+        overlapping.splice(2..2, report("refused", &blocked, true));
+        assert_eq!(parse(&overlapping).unwrap().text, "the answer");
         let mut duplicate = reported(&completed);
         duplicate.splice(3..3, report("call-2", &completed, false));
         assert_eq!(parse(&duplicate), Err("invalid writable result"));
@@ -1655,8 +1632,7 @@ mod tests {
     #[test]
     fn pi_failed_unsettled_or_unattributed_runs_fail_closed() {
         let guard = OutputGuard::default();
-        let parse =
-            |records: &[serde_json::Value]| pi_writable_result(&pi_stream(records), b"", &guard);
+        let parse = |records: &[serde_json::Value]| pi_writable_result(&pi_stream(records), &guard);
         let completed = serde_json::json!({"disposition":"completed","message":"answer"});
         // Authentication or provider failure: JSON mode exits zero, the event says error.
         let auth = [assistant("error", ""), settled(false)];
@@ -1695,13 +1671,11 @@ mod tests {
         assert!(parse(&injected).is_err());
         let mut stream = pi_stream(&reported(&completed));
         stream.extend_from_slice(b"not json\n");
-        assert!(pi_writable_result(&stream, b"", &guard).is_err());
-        let stream = pi_stream(&reported(&completed));
-        assert!(pi_writable_result(&stream, b"ghp_secret", &guard).is_err());
-        assert!(pi_writable_result(&vec![b' '; OUTPUT_BYTES_MAX + 1], b"", &guard).is_err());
+        assert!(pi_writable_result(&stream, &guard).is_err());
+        assert!(pi_writable_result(&vec![b' '; OUTPUT_BYTES_MAX + 1], &guard).is_err());
         // A claude result record is not a Pi report.
         let claude = br#"{"type":"result","subtype":"success","is_error":false,"result":"","structured_output":{"disposition":"completed","message":"done"},"modelUsage":{"m":{}}}"#;
-        assert!(pi_writable_result(claude, b"", &guard).is_err());
+        assert!(pi_writable_result(claude, &guard).is_err());
     }
 
     #[test]
@@ -1717,13 +1691,13 @@ mod tests {
             serde_json::json!({"type":"tool_execution_end","toolCallId":"mcp-1","toolName":"mcp__docs__golem_report","isError":false}),
         ];
         records.extend(reported(&completed));
-        let output = pi_writable_result(&pi_stream(&records), b"", &guard).unwrap();
+        let output = pi_writable_result(&pi_stream(&records), &guard).unwrap();
         assert_eq!(output.text, "the answer");
         // A project extension registering golem_report is a startup conflict: Pi 1.5.1 exits 1
         // before any event, so there is never a report to accept.
-        let conflict = b"Failed to load extension \"/workspace/.pi/extensions/dup.js\": Tool \"golem_report\" conflicts with /opt/golem/pi-report.js\n";
+
         assert_eq!(
-            pi_writable_result(b"", conflict, &guard),
+            pi_writable_result(b"", &guard),
             Err("harness did not complete successfully")
         );
         // Claude hooks, MCP and plugins add system records; exactly one result still decides.
@@ -1734,28 +1708,28 @@ mod tests {
 "#;
         let stream = format!("{extra}{result}\n");
         assert_eq!(
-            writable_agent_result(stream.as_bytes(), b"", &guard)
+            writable_agent_result(stream.as_bytes(), &guard)
                 .unwrap()
                 .text,
             "done"
         );
         let twice = format!("{result}\n{extra}{result}\n");
         assert_eq!(
-            writable_agent_result(twice.as_bytes(), b"", &guard),
+            writable_agent_result(twice.as_bytes(), &guard),
             Err("duplicate harness result")
         );
     }
 
     #[test]
-    fn pi_timeout_keeps_partial_text_and_only_observed_models() {
+    fn pi_timeout_discards_intermediate_text_and_keeps_observed_models() {
         let guard = OutputGuard::default();
-        let partial = |bytes: &[u8]| pi_partial_result(bytes, b"", &guard);
+        let partial = |bytes: &[u8]| pi_partial_result(bytes, &guard);
         let mut stream = pi_stream(&[assistant("toolUse", "partial work")]);
         stream.extend_from_slice(br#"{"type":"tool_execution_start","toolCa"#);
         assert_eq!(
             partial(&stream).unwrap(),
             AgentOutput {
-                text: "partial work".into(),
+                text: "Budget exhausted before a final answer was observed.".into(),
                 model: "claude-opus-5-5".into(),
                 disposition: None,
                 commit_message: None,
@@ -1771,7 +1745,7 @@ mod tests {
         let finished = pi_stream(&reported(&completed));
         assert_eq!(
             partial(&finished).unwrap(),
-            pi_writable_result(&finished, b"", &guard).unwrap(),
+            pi_writable_result(&finished, &guard).unwrap(),
             "a settled run is judged by the full protocol"
         );
         let mut unsettled = reported(&completed);
@@ -1783,7 +1757,7 @@ mod tests {
         assert!(partial(&pi_stream(&[assistant("error", ""), settled(false)])).is_err());
         assert!(partial(b"not json\n{}").is_err());
         let long = pi_stream(&[assistant("stop", &"x".repeat(48_001))]);
-        assert!(partial(&long).is_err());
+        assert_eq!(partial(&long).unwrap().text, empty.text);
     }
 
     #[test]
@@ -1798,10 +1772,27 @@ mod tests {
         ] {
             let stream = format!("{first}\n{second}");
             assert_eq!(
-                partial_agent_result(stream.as_bytes(), b"", &OutputGuard::default()),
+                partial_agent_result(stream.as_bytes(), &OutputGuard::default()),
                 Err("duplicate harness result")
             );
         }
+    }
+
+    #[test]
+    fn activity_volume_and_examples_do_not_decide_the_final_report() {
+        let guard = OutputGuard::default();
+        let activity = serde_json::json!({"type":"user","message":{"content":[{"type":"tool_result","content":"Authorization: Bearer EXAMPLE".repeat(12)}]}}).to_string() + "\n";
+        let result = r#"{"type":"result","subtype":"success","is_error":false,"result":"","structured_output":{"disposition":"completed","message":"done"},"modelUsage":{"observed":{}}}"#;
+        let mut stream = HarnessStream::new("claude");
+        for _ in 0..5000 {
+            stream.feed(activity.as_bytes());
+        }
+        for bytes in result.as_bytes().chunks(3) {
+            stream.feed(bytes);
+        }
+        assert_eq!(stream.finish(None, false, &guard).unwrap().text, "done");
+        let unsafe_answer = result.replace("done", "ghp_example");
+        assert!(writable_agent_result(unsafe_answer.as_bytes(), &guard).is_err());
     }
 
     #[test]
@@ -1815,12 +1806,15 @@ mod tests {
             "done"
         );
         assert_eq!(
-            partial_agent_result(stream.as_bytes(), b"", &guard).unwrap(),
-            writable_agent_result(success.as_bytes(), b"", &guard).unwrap()
+            partial_agent_result(stream.as_bytes(), &guard).unwrap(),
+            writable_agent_result(success.as_bytes(), &guard).unwrap()
         );
         let partial = format!("{assistant}\n{{\"type\":");
-        let output = partial_agent_result(partial.as_bytes(), b"", &guard).unwrap();
-        assert_eq!(output.text, "partial work");
+        let output = partial_agent_result(partial.as_bytes(), &guard).unwrap();
+        assert_eq!(
+            output.text,
+            "Budget exhausted before a final answer was observed."
+        );
         assert_eq!(output.model, "claude-observed");
         for subtype in [
             "error_during_execution",
@@ -1831,18 +1825,21 @@ mod tests {
             let budget_error = format!(
                 "{assistant}\n{{\"type\":\"result\",\"subtype\":\"{subtype}\",\"is_error\":true,\"modelUsage\":{{\"claude-observed\":{{}}}}}}"
             );
-            let output = partial_agent_result(budget_error.as_bytes(), b"", &guard).unwrap();
-            assert_eq!(output.text, "partial work");
+            let output = partial_agent_result(budget_error.as_bytes(), &guard).unwrap();
+            assert_eq!(
+                output.text,
+                "Budget exhausted before a final answer was observed."
+            );
             assert_eq!(output.model, "claude-observed");
             assert_eq!(output.disposition, None);
         }
         assert_eq!(
-            partial_agent_result(b"", b"", &guard).unwrap().model,
+            partial_agent_result(b"", &guard).unwrap().model,
             "unobserved"
         );
         assert!(agent_result(b"", b"", &guard).is_err());
-        assert!(partial_agent_result(b"not json", b"", &guard).is_err());
-        assert!(partial_agent_result(b"", b"ghp_secret", &guard).is_err());
+        assert!(partial_agent_result(b"not json", &guard).is_err());
+
         assert!(agent_result(&vec![b' '; OUTPUT_BYTES_MAX + 1], b"", &guard).is_err());
     }
 

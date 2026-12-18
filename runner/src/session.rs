@@ -1,4 +1,5 @@
 //! Best-effort host recorder. Only fixed labels and an already-published typed reply excerpt.
+use std::collections::VecDeque;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use golem_runner::{DispatchV1, OutputGuard, Result};
@@ -6,10 +7,13 @@ use serde_json::{Value, json};
 
 use crate::github::{queue_signature, runner_identity};
 
+// The router accepts sequences 0..=15 with at most 32 events each; sequence 0 only says "started".
 const CHUNKS_MAX: usize = 16;
 const EVENTS_MAX: usize = 32;
+// Latest events kept for the remaining chunks, minus one slot for the terminal reason.
+const WINDOW_MAX: usize = (CHUNKS_MAX - 1) * EVENTS_MAX - 1;
+// Longer records are skipped without buffering, so memory stays bounded whatever the harness prints.
 const RECORD_BYTES_MAX: usize = 128 * 1024;
-const RECORDS_MAX: usize = 4096;
 const REPLY_BYTES_MAX: usize = 1024;
 
 #[derive(serde::Serialize)]
@@ -52,12 +56,14 @@ pub(crate) struct Recorder<'a> {
     key: &'a str,
     #[cfg(test)]
     test_url: Option<&'a str>,
-    chunks: Vec<Chunk>,
-    pending: Vec<&'static str>,
-    scanned: usize,
-    line_start: usize,
-    records: usize,
-    truncated: bool,
+    events: VecDeque<&'static str>,
+    /// Bytes of the current unfinished line; never longer than `RECORD_BYTES_MAX`.
+    line: Vec<u8>,
+    /// The current line overflowed and is discarded up to its LF.
+    skipping: bool,
+    /// Older events left the window.
+    dropped: bool,
+    failure: Option<&'static str>,
     exit_reason: Option<&'static str>,
 }
 
@@ -117,16 +123,11 @@ impl<'a> Recorder<'a> {
             key,
             #[cfg(test)]
             test_url: None,
-            chunks: vec![Chunk {
-                sequence: 0,
-                state: "open",
-                events: vec!["started"],
-            }],
-            pending: Vec::new(),
-            scanned: 0,
-            line_start: 0,
-            records: 0,
-            truncated: false,
+            events: VecDeque::new(),
+            line: Vec::new(),
+            skipping: false,
+            dropped: false,
+            failure: None,
             exit_reason: None,
         }
     }
@@ -148,79 +149,91 @@ impl<'a> Recorder<'a> {
         recorder
     }
 
-    fn push_chunk(&mut self, state: &'static str) {
-        let Ok(sequence) = u8::try_from(self.chunks.len()) else {
-            return;
-        };
-        assert!(usize::from(sequence) < CHUNKS_MAX);
-        self.chunks.push(Chunk {
-            sequence,
-            state,
-            events: std::mem::take(&mut self.pending),
-        });
-    }
-
-    fn flush(&mut self) {
-        if self.pending.is_empty() || self.truncated {
-            return;
-        }
-        if self.chunks.len() < CHUNKS_MAX - 1 {
-            self.push_chunk("open");
-        } else {
-            self.pending.clear();
-            self.truncated = true;
-        }
-    }
-
     fn event(&mut self, event: &'static str) {
-        if !self.truncated {
-            self.pending.push(event);
-            if self.pending.len() == EVENTS_MAX {
-                self.flush();
+        if self.events.len() == WINDOW_MAX {
+            self.events.pop_front();
+            self.dropped = true;
+        }
+        self.events.push_back(event);
+    }
+
+    /// Consumes the next stdout bytes; chunks may split lines and characters anywhere.
+    pub(crate) fn observe(&mut self, bytes: &[u8], guard: &OutputGuard) {
+        for piece in bytes.split_inclusive(|byte| *byte == b'\n') {
+            let (segment, ended) = match piece.split_last() {
+                Some((b'\n', segment)) => (segment, true),
+                _ => (piece, false),
+            };
+            if !self.skipping {
+                if self.line.len() + segment.len() > RECORD_BYTES_MAX {
+                    self.line.clear();
+                    self.skipping = true;
+                    self.event("input_omitted");
+                } else {
+                    self.line.extend_from_slice(segment);
+                }
+            }
+            // An overflowed line ends here; the next one starts fresh.
+            if ended && !std::mem::take(&mut self.skipping) {
+                let mut line = std::mem::take(&mut self.line);
+                self.record(&line, guard);
+                line.clear();
+                self.line = line;
             }
         }
     }
 
-    pub(crate) fn observe(&mut self, stdout: &[u8], guard: &OutputGuard) {
-        if self.truncated {
+    fn record(&mut self, line: &[u8], guard: &OutputGuard) {
+        if line.is_empty() {
             return;
         }
-        let Some(unscanned) = stdout.get(self.scanned..) else {
+        let Ok(value) = serde_json::from_slice::<Value>(line) else {
+            self.event("input_omitted");
             return;
         };
-        let harness = self.harness;
-        for (index, _) in unscanned
-            .iter()
-            .enumerate()
-            .filter(|(_, byte)| **byte == b'\n')
-        {
-            let end = self.scanned + index;
-            if self.records >= RECORDS_MAX {
-                self.truncated = true;
-                break;
-            }
-            self.records += 1;
-            let record = stdout.get(self.line_start..end).unwrap_or_default();
-            self.line_start = end + 1;
-            if record.is_empty() {
-                continue;
-            }
-            if record.len() > RECORD_BYTES_MAX {
-                self.event("input_omitted");
-            } else if let Ok(value) = serde_json::from_slice::<Value>(record) {
-                project(harness, &value, guard, |event| self.event(event));
-            } else {
-                self.event("input_omitted");
-            }
-            if self.truncated {
-                break;
-            }
+        if self.harness == "claude" && field(&value, "type") == "result" {
+            self.failure = claude_failure(field(&value, "subtype"));
         }
-        self.scanned = stdout.len();
+        project(self.harness, &value, guard, |event| self.event(event));
+    }
+
+    /// A fixed explanation when Claude reported a recognized terminal failure.
+    pub(crate) fn failure_hint(&self) -> Option<&'static str> {
+        self.failure
     }
 
     pub(crate) fn confirmed_exit(&mut self, reason: &'static str) {
         self.exit_reason = Some(reason);
+    }
+
+    /// Sequence 0 announces the start; the window and the terminal reason fill the rest.
+    fn chunks(&mut self, reason: &'static str) -> Vec<Chunk> {
+        let state = if self.dropped || self.skipping || !self.line.is_empty() {
+            "truncated"
+        } else if reason == "agent_exited" {
+            "finished"
+        } else {
+            "partial"
+        };
+        let mut events = Vec::from(std::mem::take(&mut self.events));
+        events.push(reason);
+        let mut chunks = vec![Chunk {
+            sequence: 0,
+            state: "open",
+            events: vec!["started"],
+        }];
+        // WINDOW_MAX guarantees the reason lands within the last sequence.
+        for (sequence, events) in (1..).zip(events.chunks(EVENTS_MAX)) {
+            chunks.push(Chunk {
+                sequence,
+                state: "open",
+                events: events.to_vec(),
+            });
+        }
+        if let Some(last) = chunks.last_mut() {
+            last.state = state;
+        }
+        chunks
     }
 
     /// The caller passes the whole execution result, including verifier destruction.
@@ -239,15 +252,7 @@ impl<'a> Recorder<'a> {
     }
 
     async fn publish(&mut self, reason: &'static str, reply: Option<&ApprovedReply>) -> Result<()> {
-        let state = if self.truncated || self.line_start < self.scanned {
-            "truncated"
-        } else if reason == "agent_exited" {
-            "finished"
-        } else {
-            "partial"
-        };
-        self.pending.push(reason);
-        self.push_chunk(state);
+        let chunks = self.chunks(reason);
         let production_url = format!("{}/internal/session", router::ROUTER_URL);
         #[cfg(not(test))]
         let url = production_url.as_str();
@@ -259,7 +264,6 @@ impl<'a> Recorder<'a> {
             .timeout(Duration::from_secs(3))
             .build()
             .map_err(|_| "cannot construct session client")?;
-        let chunks = std::mem::take(&mut self.chunks);
         tokio::time::timeout(Duration::from_secs(5), async {
             for chunk in chunks {
                 let timestamp = SystemTime::now()
@@ -375,7 +379,6 @@ fn project(harness: &str, record: &Value, guard: &OutputGuard, mut emit: impl Fn
             Some("error") => emit("harness_error"),
             _ => (),
         },
-        ("codex", "golem_session_omitted") => emit("input_omitted"),
         ("codex", "golem_session_tool") => {
             let category = match field(record, "category") {
                 "command_execution" => "tool:shell",
@@ -393,6 +396,16 @@ fn project(harness: &str, record: &Value, guard: &OutputGuard, mut emit: impl Fn
     }
 }
 
+fn claude_failure(subtype: &str) -> Option<&'static str> {
+    Some(match subtype {
+        "error_max_turns" => "Claude stopped at its turn limit",
+        "error_max_budget_usd" => "Claude stopped at its budget limit",
+        "error_during_execution" => "Claude failed during execution",
+        "error_max_structured_output_retries" => "Claude could not produce a valid report",
+        _ => return None,
+    })
+}
+
 fn tool_end(record: &Value, key: &str) -> &'static str {
     if record.get(key).and_then(Value::as_bool) == Some(true) {
         "tool_failed"
@@ -402,6 +415,7 @@ fn tool_end(record: &Value, key: &str) -> &'static str {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)] // Fixture failures must be loud.
 mod tests {
     use super::*;
 
@@ -484,28 +498,144 @@ mod tests {
         }
     }
 
+    const ASSISTANT: &[u8] =
+        b"{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\"}]}}\n";
+
+    fn recorder() -> Recorder<'static> {
+        Recorder::fixture("http://127.0.0.1:0/internal/session")
+    }
+
+    fn wire(chunks: &[Chunk]) -> Vec<(u8, &'static str, usize)> {
+        chunks
+            .iter()
+            .map(|chunk| (chunk.sequence, chunk.state, chunk.events.len()))
+            .collect()
+    }
+
     #[test]
-    fn recorder_keeps_whole_lines_and_reserves_final_chunk_at_capacity() {
+    fn recorder_reads_increments_split_anywhere() {
         let guard = OutputGuard::default();
-        let mut recorder = Recorder::fixture("http://127.0.0.1:0/internal/session");
-        let mut stream = Vec::new();
-        stream.extend_from_slice(b"{\"type\":\"result\"");
-        recorder.observe(&stream, &guard);
-        assert!(
-            recorder.pending.is_empty(),
-            "Never parse an unfinished line"
-        );
-        stream.extend_from_slice(b",\"subtype\":\"error_max_budget_usd\"}\n");
-        recorder.observe(&stream, &guard);
-        assert_eq!(recorder.pending, vec!["budget_limit"]);
-        for _ in 0..=(EVENTS_MAX * CHUNKS_MAX) {
-            stream.extend_from_slice(
-                b"{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\"}]}}\n",
+        let stream = [
+            "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"🧪\"}]}}\n",
+            "\n",
+            "{\"type\":\"result\",\"subtype\":\"error_max_turns\"}\n",
+        ]
+        .concat();
+        for split in 1..=7 {
+            let mut recorder = recorder();
+            for piece in stream.as_bytes().chunks(split) {
+                recorder.observe(piece, &guard);
+            }
+            assert_eq!(
+                recorder.events,
+                ["assistant", "turn_limit"],
+                "split {split}"
+            );
+            assert_eq!(
+                recorder.failure_hint(),
+                Some("Claude stopped at its turn limit")
             );
         }
-        recorder.observe(&stream, &guard);
-        assert!(recorder.truncated);
-        assert_eq!(recorder.chunks.len(), CHUNKS_MAX - 1);
-        assert_eq!(recorder.pending, [] as [&str; 0]);
+        let mut recorder = recorder();
+        recorder.observe(b"{\"type\":\"result\"", &guard);
+        assert!(recorder.events.is_empty(), "Never parse an unfinished line");
+        let chunks = recorder.chunks("agent_killed");
+        assert_eq!(chunks[1].events, ["agent_killed"]);
+        assert_eq!(chunks[1].state, "truncated");
+    }
+
+    #[test]
+    fn recorder_skips_oversized_lines_without_buffering_them() {
+        let guard = OutputGuard::default();
+        let mut recorder = recorder();
+        let filler = vec![b'x'; 64 * 1024];
+        recorder.observe(b"{\"type\":\"result\",\"padding\":\"", &guard);
+        for _ in 0..64 {
+            recorder.observe(&filler, &guard);
+            assert!(recorder.line.len() <= RECORD_BYTES_MAX);
+        }
+        recorder.observe(b"\"}\n", &guard);
+        recorder.observe(ASSISTANT, &guard);
+        recorder.observe(b"not json\n", &guard);
+        assert_eq!(
+            recorder.events,
+            ["input_omitted", "assistant", "input_omitted"]
+        );
+        assert_eq!(recorder.failure_hint(), None);
+        let chunks = recorder.chunks("agent_exited");
+        assert_eq!(wire(&chunks), [(0, "open", 1), (1, "finished", 4)]);
+    }
+
+    #[test]
+    fn recorder_keeps_latest_window_and_terminal_reason_within_wire_limits() {
+        let guard = OutputGuard::default();
+        let mut recorder = recorder();
+        recorder.observe(
+            b"{\"type\":\"result\",\"subtype\":\"error_max_budget_usd\"}\n",
+            &guard,
+        );
+        for _ in 0..(EVENTS_MAX * CHUNKS_MAX) {
+            recorder.observe(ASSISTANT, &guard);
+        }
+        recorder.observe(
+            b"{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false}\n",
+            &guard,
+        );
+        assert_eq!(
+            recorder.failure_hint(),
+            None,
+            "a later success clears the hint"
+        );
+        let chunks = recorder.chunks("agent_exited");
+        assert_eq!(chunks.len(), CHUNKS_MAX);
+        assert!(chunks.iter().all(|chunk| chunk.events.len() <= EVENTS_MAX));
+        assert!(
+            chunks[1..CHUNKS_MAX - 1]
+                .iter()
+                .all(|chunk| chunk.state == "open")
+        );
+        let last = chunks.last().unwrap();
+        assert_eq!((last.sequence, last.state), (15, "truncated"));
+        assert_eq!(last.events.last(), Some(&"agent_exited"));
+        assert_eq!(last.events[last.events.len() - 2], "result_reported");
+        let mut events = chunks.iter().flat_map(|chunk| &chunk.events);
+        assert!(!events.any(|event| *event == "budget_limit"));
+        for chunk in &chunks {
+            assert!(signed_chunk(&recorder.identity, chunk, recorder.key, 0, None).is_ok());
+        }
+    }
+
+    #[test]
+    fn failure_hint_covers_only_known_claude_subtypes() {
+        let guard = OutputGuard::default();
+        for (subtype, hint) in [
+            ("error_max_turns", Some("Claude stopped at its turn limit")),
+            (
+                "error_max_budget_usd",
+                Some("Claude stopped at its budget limit"),
+            ),
+            (
+                "error_during_execution",
+                Some("Claude failed during execution"),
+            ),
+            (
+                "error_max_structured_output_retries",
+                Some("Claude could not produce a valid report"),
+            ),
+            ("synthetic private", None),
+        ] {
+            let mut recorder = recorder();
+            recorder.observe(
+                format!("{{\"type\":\"result\",\"subtype\":\"{subtype}\"}}\n").as_bytes(),
+                &guard,
+            );
+            assert_eq!(recorder.failure_hint(), hint, "{subtype}");
+        }
+        let mut recorder = Recorder::with_identity("pi", "synthetic-signing-key", json!({}));
+        recorder.observe(
+            b"{\"type\":\"result\",\"subtype\":\"error_max_turns\"}\n",
+            &guard,
+        );
+        assert_eq!(recorder.failure_hint(), None);
     }
 }
