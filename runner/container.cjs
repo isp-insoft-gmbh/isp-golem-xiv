@@ -27,6 +27,7 @@ const targetEnv = {
   TMPDIR: '/tmp', XDG_CACHE_HOME: '/tmp/golem-cache',
   PLAYWRIGHT_BROWSERS_PATH: '/opt/golem/browsers',
   AGENT_BROWSER_EXECUTABLE_PATH: '/usr/local/bin/chromium',
+  AGENT_BROWSER_ARGS: '--no-sandbox',
   npm_config_cache: '/tmp/golem-npm-cache', PIP_CACHE_DIR: '/tmp/golem-pip-cache',
   GOCACHE: '/tmp/golem-go-cache',
   // /home/agent is noexec: uv-managed interpreters and tools must live under /tmp.

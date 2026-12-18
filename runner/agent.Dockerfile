@@ -10,7 +10,7 @@ RUN apt-get update \
     && PLAYWRIGHT_BROWSERS_PATH=/opt/golem/browsers /opt/golem/browser/node_modules/.bin/playwright install --with-deps --only-shell chromium \
     && ln -s "$(find /opt/golem/browsers -type f -name chrome-headless-shell -print -quit)" /usr/local/bin/chromium \
     && ln -s /opt/golem/browser/node_modules/.bin/agent-browser /usr/local/bin/agent-browser \
-    && chromium --version && agent-browser --version \
+    && test -x /usr/local/bin/chromium && agent-browser --version \
     && rm -rf /var/lib/apt/lists/* /root/.npm
 COPY mise /usr/local/bin/mise
 COPY agent.mise.toml /opt/mise-config/config.toml

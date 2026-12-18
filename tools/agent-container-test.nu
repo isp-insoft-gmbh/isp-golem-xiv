@@ -143,6 +143,7 @@ def exercise-image-cache [runner: path, mise: string, scratch: path] {
   let built = command-result $runner -- --prepare $mise $cache
   let cold = (date now) - $cold
   if $built.exit_code != 0 or not ($built.stdout | str contains "golem image: built, cached") or not ($cache | path exists) {
+    print --stderr ($built.stderr | lines | last 100 | str join (char nl))
     error make {msg: $"image build did not write a cache: exit ($built.exit_code)"}
   }
   if (image-label) != $digest { error make {msg: "built image label differs from the image key"} }
