@@ -206,7 +206,7 @@ pub struct Frontmatter {
     pub branch: Option<String>,
     pub timeout: Option<String>,
     pub verify: Option<String>,
-    pub runner: Option<String>,
+    pub image: Option<String>,
     #[serde(rename = "credentials", deserialize_with = "credential_profiles")]
     credential_profiles: Option<Vec<String>>,
 }
@@ -389,11 +389,17 @@ fn validate_frontmatter(front: &Frontmatter) -> Vec<String> {
     {
         errors.push("invalid branch".into());
     }
+    if front
+        .image
+        .as_deref()
+        .is_some_and(|image| image != "standard")
+    {
+        errors.push("unsupported image: use standard or omit image".into());
+    }
     for (label, value, limit) in [
         ("model", &front.model, 200),
         ("effort", &front.effort, 40),
         ("verify", &front.verify, 4096),
-        ("runner", &front.runner, 100),
     ] {
         if value.as_deref().is_some_and(|value| {
             value.trim().is_empty() || value.len() > limit || value.chars().any(char::is_control)

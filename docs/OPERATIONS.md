@@ -154,7 +154,7 @@ Common reasons:
 
 - `Mise release asset unavailable`, `Mise archive SHA-256 mismatch` or another Mise selection failure: check that the workspace's hard minimum names an exact official Linux x64 release with its published checksum; the runner does not fall back to an older executable.
 - `verification container execution failed` or `target preparation container execution failed`: the repository's own command failed; its output tail in the log shows why.
-- `container failed after a process in it was killed at its memory limit`: Docker recorded a memory kill (2 GiB per container); it may or may not have caused the failure.
+- `container failed after a process in it was killed at its memory limit`: the kernel recorded a memory kill; check the VM’s available memory and concurrent processes before retrying.
 - `container killed before its time budget`: the container ended with SIGKILL before its time ran out.
 - `snapshot file limit exceeded` or `snapshot byte limit exceeded`: a file or the total was over the bounds, 4 MiB per file and 64 MiB in total for the repository snapshot, 64 MiB and 512 MiB for the workspace after the agent or the verification.
 - `verification mutated workspace; publication blocked`: the verification command changed files the agent produced.

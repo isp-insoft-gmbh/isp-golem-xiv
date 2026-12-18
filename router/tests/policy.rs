@@ -1480,7 +1480,7 @@ fn strict_frontmatter_preserves_valid_metadata_and_reports_disabled_entries() {
     let valid = parse_golem(
         "hello",
         &document(
-            "harness: claude\nprovider: anthropic\nmodel: sonnet\ntimeout: 5h\nbranch: golems/hello\nverify: 'test -s file'\n",
+            "harness: claude\nprovider: anthropic\nmodel: sonnet\ntimeout: 5h\nimage: standard\nbranch: golems/hello\nverify: 'test -s file'\n",
         ),
     );
     assert!(valid.errors.is_empty(), "{:?}", valid.errors);
@@ -1491,6 +1491,8 @@ fn strict_frontmatter_preserves_valid_metadata_and_reports_disabled_entries() {
     assert_eq!(empty.timeout_seconds(), Some(1800));
     for fields in [
         "unknown: value\n",
+        "runner: ubuntu-26.04\n",
+        "image: registry.example.org/untrusted:latest\n",
         "harness: claude\nharness: pi\n",
         "timeout: 30\n",
         "timeout: 6h\n",
