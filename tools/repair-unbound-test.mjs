@@ -21,7 +21,7 @@ historicalText = historicalText.replace(currentMiseLine, '          version: 202
 const currentRunnerLabel = '    runs-on: blacksmith-2vcpu-ubuntu-2404\n';
 assert.equal(historicalText.split(currentRunnerLabel).length - 1, 1, 'unexpected live runner label drift');
 historicalText = historicalText.replace(currentRunnerLabel, '    runs-on: ubuntu-24.04\n');
-historicalText = removeOnce(historicalText, '          RUNNER_SHA256: 06c292158781a956c0ea7b624ee2ca5301102acdf0b0f3958b4422eba9fccb5a\n');
+historicalText = removeOnce(historicalText, '          RUNNER_SHA256: 3aeafb1a8bf50565b5ac01ec1dc4e54829362ecae8bb65656374fcbffe8111e6\n');
 historicalText = removeOnce(historicalText, [
   '      - name: Name the agent image cache\n',
   '        id: image\n',
