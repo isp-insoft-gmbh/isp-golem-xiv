@@ -68,7 +68,7 @@ class Fixture {
   row(id) { return this.queue().records.find(row => row.id === id); }
   async github(req) {
     this.apiCalls = (this.apiCalls ?? 0) + 1;
-    assert.equal(req.headers.get('X-GitHub-Api-Version'), '2022-11-28');
+    assert.equal(req.headers.get('X-GitHub-Api-Version'), req.url.endsWith('/dispatches') ? '2026-03-10' : '2022-11-28');
     this.origins ??= [];
     this.origins.push(new URL(req.url).origin);
     assert.equal(new URL(req.url).origin, 'https://api.github.com');
@@ -193,7 +193,8 @@ class Fixture {
       assert.equal(this.row(sent.delivery_id).state, 'dispatching');
       assert.equal(sent.queue_generation, this.row(sent.delivery_id).generation);
       this.dispatches.push(sent);
-      return json(this.dispatchStatus);
+      assert.equal(body.return_run_details, true);
+      return json(this.dispatchStatus, this.dispatchResult);
     }
     const runMatch = p.match(/\/actions\/runs\/(\d+)(\/cancel)?$/);
     if (runMatch) {
@@ -1308,7 +1309,21 @@ await scenario('bootstrap branch publication with lost response restores existin
   assert.equal(f.row(a.delivery_id).state, 'dispatching');
 });
 
-await scenario('2022 dispatch contract requires 204, unexpected 200 remains uncertain', async f => {
+await scenario('startup failure before bind repairs the check and frees the seat after restart', async f => {
+  f.dispatchStatus = 200;
+  f.dispatchResult = {workflow_run_id: 7000};
+  const req = request(); await f.enqueue(req);
+  assert.equal(f.row(req.delivery_id).run_id, 7000);
+  assert.equal(f.row(req.delivery_id).state, 'dispatching');
+  f.runs.set(7000, {id: 7000, run_attempt: 1, status: 'completed', conclusion: 'failure',
+    event: 'workflow_dispatch', head_branch: 'trunk', path: '.github/workflows/runner.yml', display_title: `${req.repository} ${req.golem}`});
+  await f.restart(); await f.call('tick');
+  assert.equal(f.row(req.delivery_id).state, 'terminal');
+  assert.equal(f.checkState.get(req.check_run_id).conclusion, 'failure');
+  assert.equal(f.dispatches.length, 1);
+});
+
+await scenario('dispatch response missing workflow ID remains uncertain', async f => {
   f.dispatchStatus = 200;
   const req = request(); await f.enqueue(req);
   assert.equal(f.row(req.delivery_id).state, 'dispatch_uncertain');

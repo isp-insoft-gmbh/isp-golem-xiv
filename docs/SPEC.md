@@ -98,6 +98,8 @@ A golem with invalid frontmatter is disabled and reported; the rest keep working
 The names `stop`, `seat`, and `help` are reserved and invalid as golem names.
 
 A golem keeps its branch name across work cycles.
+With an open PR, scheduled runs get its title and description and should continue only that change or report no change.
+Updates land as commits with a PR comment, leaving the original description and human edits intact.
 Closing or merging its marked PR ends the cycle; the router may retire the branch at that exact commit so the next run starts from the default branch.
 The agent does not manage branch cleanup.
 
