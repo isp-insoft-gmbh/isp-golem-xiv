@@ -9,10 +9,10 @@ const issuer = 'https://token.actions.githubusercontent.com';
 const bodyLimit = 65536;
 const journalLimit = 131072;
 // Three PUT attempts and their readbacks per save. Check again after reservation:
-// the irreversible intent must leave room for its worst-case save plus the dispatch fetch.
+// the irreversible intent must leave room for both journal saves and the dispatch fetch.
 const saveCallsMax = 6;
 const preflightHeadroom = 2 + saveCallsMax;
-const intentHeadroom = saveCallsMax + 1;
+const intentHeadroom = 2 * saveCallsMax + 1;
 // A stopped, dispatched row with no persisted bind may retire only after its workflow
 // had time to appear and no matching runner run remains active to bind it.
 const fenceGraceMs = 15 * 60000;
@@ -138,17 +138,17 @@ export class Coordinator {
   }
   async api(path, method = 'GET', body, missing = false, jwt = false, expectedStatus = null) {
     if (++this.calls > 45 || Date.now() >= this.deadline) throw new Failure(503, 'upstream');
-    const credentialDispatch = path === `${ops}/actions/workflows/credential-runner.yml/dispatches`;
+    const dispatch = path.endsWith("/dispatches");
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), Math.max(1, Math.min(10000, this.deadline - Date.now())));
     try {
       const response = await fetch(`https://api.github.com${path}`, {
         method, redirect: 'manual', signal: controller.signal,
-        headers: {Authorization: `Bearer ${jwt ? this.jwt : this.token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': credentialDispatch ? '2026-03-10' : '2022-11-28', 'User-Agent': 'isp-golem-xiv', 'Content-Type': 'application/json'},
+        headers: {Authorization: `Bearer ${jwt ? this.jwt : this.token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': dispatch ? '2026-03-10' : '2022-11-28', 'User-Agent': 'isp-golem-xiv', 'Content-Type': 'application/json'},
         body: body === undefined ? undefined : JSON.stringify(body),
       });
       if (response.status === 404 && missing) { await response.body?.cancel(); return null; }
-      if (!response.ok || (expectedStatus !== null && response.status !== expectedStatus) || (path.endsWith('/dispatches') && response.status !== (credentialDispatch ? 200 : 204))) { await response.body?.cancel(); throw new Failure(response.status === 409 || response.status === 422 ? 409 : 503, 'upstream', response.status); }
+      if (!response.ok || (expectedStatus !== null && response.status !== expectedStatus) || (dispatch && response.status !== 200 && response.status !== 204)) { await response.body?.cancel(); throw new Failure(response.status === 409 || response.status === 422 ? 409 : 503, 'upstream', response.status); }
       if (response.status === 204) return null;
       return JSON.parse(await bounded(response, 524288));
     } finally { clearTimeout(timer); }
@@ -510,15 +510,19 @@ export class Coordinator {
       row.dispatched = true;
       await this.save(); // A crash after this point must never redispatch.
       try {
-        if (row.credential) {
-          const {profiles, credential_revision, created_ms, workflow_sha, ...wire} = request;
-          const dispatchedRun = await this.api(`${ops}/actions/workflows/credential-runner.yml/dispatches`, 'POST', {ref:'trunk', return_run_details:true, inputs:{repo:request.repository, golem:request.golem, request:JSON.stringify(wire)}});
-          if (!positive(dispatchedRun?.workflow_run_id) || this.queue.records.some(other => other !== row && other.run_id === dispatchedRun.workflow_run_id)) throw new Failure(503);
-          row.run_id = dispatchedRun.workflow_run_id;
+        const workflow = row.credential ? 'credential-runner.yml' : 'runner.yml';
+        const {profiles, credential_revision, created_ms, workflow_sha, ...wire} = request;
+        const result = await this.api(`${ops}/actions/workflows/${workflow}/dispatches`, 'POST', {
+          ref: 'trunk', return_run_details: true,
+          inputs: {repo: request.repository, golem: request.golem, request: JSON.stringify(row.credential ? wire : request)},
+        });
+        // Track the workflow even if startup fails before the runner can bind.
+        // A legacy 204 still needs the ordinary runner's authenticated callback.
+        if (result !== null || row.credential) {
+          if (!positive(result?.workflow_run_id) || this.queue.records.some(other => other !== row && other.run_id === result.workflow_run_id)) throw new Failure(503);
+          row.run_id = result.workflow_run_id;
           row.attempt = 1;
           await this.save();
-        } else {
-          await this.api(`${ops}/actions/workflows/runner.yml/dispatches`, 'POST', {ref: 'trunk', inputs: {repo: request.repository, golem: request.golem, request: JSON.stringify(request)}});
         }
       } catch {
         row.state = 'dispatch_uncertain';
@@ -769,7 +773,7 @@ export class Coordinator {
     let checked = 0;
     let retired = null;
     // An audit uses at most ten ordinary calls with immutable request reads reused.
-    // Leave the closing save + five legacy listings + reserve retries + seven intent calls.
+    // Leave the closing save + five legacy listings + reserve retries + dispatch and its receipt.
     // A resource-blocked successor needs reconciliation, not dispatch headroom yet.
     const dispatchWaiting = rows.some(dispatchEligible);
     const maintenanceLimit = dispatchWaiting ? 14 : 30;

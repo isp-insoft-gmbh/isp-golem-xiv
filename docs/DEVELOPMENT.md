@@ -162,6 +162,7 @@ The runner validates the request against the golem definition at `head_sha` and 
 One SQLite Durable Object `Coordinator` (`router/src/coordinator.js`) arbitrates seat and repository/golem resources together, so queued runs use no Actions runner.
 The authoritative queue is a bounded JSON journal `queue.json` on the ops branch `golem-state`, written with compare-and-swap on its blob SHA; immutable request bodies live in annotated `golem-request/<id>` tags of a blob, and SQLite is a rebuildable projection.
 The Durable Object answers `enqueue`, `bind`, `complete`, `stop` and `tick`; the native runner reaches `bind` and `complete` through `POST /internal/queue`, signed with `X-Golem-Signature-256` (HMAC-SHA256 over the exact body, keyed with the trimmed App PEM) and a timestamp within 60 seconds.
+The coordinator records the Actions run ID returned by dispatch so it can reconcile startup failures even when the runner never calls back.
 The runner binds before any agent access and sends `complete` only after agent and verifier containers are destroyed and publication is done; reconciliation then writes the run's `golem-admin/<id>` audit and retires the row with a `golem-terminal/<id>` receipt.
 
 Worker bindings are `APP_PRIVATE_KEY`, `APP_CLIENT_SECRET`, `WEBHOOK_SECRET`, `VERSION`, the Durable Object `COORDINATOR` and the private D1 database `SESSION_CACHE`.

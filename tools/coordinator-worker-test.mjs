@@ -50,7 +50,7 @@ async function githubFixture(request) {
   assert.ok(++calls <= 600, "bounded fixture API calls");
   const url = new URL(request.url);
   assert.equal(url.origin, "https://api.github.com", "no external network");
-  assert.equal(request.headers.get("X-GitHub-Api-Version"), "2022-11-28");
+  assert.equal(request.headers.get("X-GitHub-Api-Version"), request.url.endsWith("/dispatches") ? "2026-03-10" : "2022-11-28");
   const path = url.pathname, method = request.method;
   const body = (["POST", "PUT", "PATCH"].includes(method) || (method === "DELETE" && path.includes("/contents/"))) ? await request.json() : null;
   if (path.startsWith(`${ops}/contents/`) && ["PUT", "DELETE"].includes(method) && body?.branch === "golem-state" && !refs.has("refs/heads/golem-state")) return json(404, { message: "Branch not found" });
@@ -162,7 +162,8 @@ async function githubFixture(request) {
     assert.equal(durable.dispatched, true);
     assert.equal(sent.queue_generation, durable.generation);
     dispatches.push(sent);
-    return json(204);
+    assert.equal(body.return_run_details, true);
+    return json(200, {workflow_run_id: 1000 + dispatches.length});
   }
   const run = path.match(/\/actions\/runs\/(\d+)$/);
   if (run) return runs.has(Number(run[1])) ? json(200, runs.get(Number(run[1]))) : json(404);

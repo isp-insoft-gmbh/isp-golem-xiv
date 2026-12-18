@@ -568,9 +568,13 @@ impl Github {
         )?))
     }
 
-    pub async fn branch_snapshot(&self, request: &DispatchV1, token: &str) -> Result<String> {
+    pub async fn branch_snapshot(
+        &self,
+        request: &DispatchV1,
+        token: &str,
+    ) -> Result<(String, Option<String>)> {
         let Some(sha) = self.branch_sha(request, token).await? else {
-            return Ok(request.head_sha.clone());
+            return Ok((request.head_sha.clone(), None));
         };
         let pull = self
             .owned_pull(request, token)
@@ -579,7 +583,15 @@ impl Github {
         if pull.pointer("/head/sha").and_then(Value::as_str) != Some(sha.as_str()) {
             return Err("branch changed during ownership validation");
         }
-        Ok(sha)
+        let title = pull
+            .get("title")
+            .and_then(Value::as_str)
+            .ok_or("missing pull request title")?;
+        let body = pull
+            .get("body")
+            .and_then(Value::as_str)
+            .ok_or("missing pull request body")?;
+        Ok((sha, Some(format!("{title}\n{body}"))))
     }
 
     pub async fn snapshot(&self, request: &DispatchV1, token: &str) -> Result<Vec<u8>> {
@@ -705,15 +717,15 @@ impl Github {
                 .and_then(Value::as_u64)
                 .and_then(std::num::NonZeroU64::new)
                 .ok_or("missing pull request number")?;
-            let result = self
-                .json(
-                    Method::PATCH,
-                    &format!("/repos/{}/pulls/{number}", request.repository),
-                    token,
-                    Some(json!({"body":publication.pull_body})),
-                )
-                .await?;
-            (result, Some(number))
+            // Keep the original scope and any maintainer edits intact.
+            self.json(
+                Method::POST,
+                &format!("/repos/{}/issues/{number}/comments", request.repository),
+                token,
+                Some(json!({"body":publication.pull_body})),
+            )
+            .await?;
+            (pull, Some(number))
         } else {
             let result = self
                 .json(

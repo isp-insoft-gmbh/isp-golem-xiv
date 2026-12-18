@@ -88,7 +88,7 @@ fn reference(sha: &str) -> Value {
 }
 
 fn pull(request: &DispatchV1, sha: &str) -> Value {
-    json!({"number":1, "title":"golem/hello", "body":Github::ownership_marker(request), "user":{"login":"isp-golem-xiv[bot]"}, "head":{"ref":"golems/hello", "sha":sha, "repo":{"id":123}}})
+    json!({"number":1, "title":"golem/hello", "base":{"repo":{"id":request.repository_id,"full_name":request.repository}}, "body":Github::ownership_marker(request), "user":{"login":"isp-golem-xiv[bot]"}, "head":{"ref":"golems/hello", "sha":sha, "repo":{"id":123}}})
 }
 
 #[tokio::test]
@@ -104,7 +104,13 @@ async fn snapshot_selects_only_an_owned_real_branch_and_preserves_dispatch_head(
             .branch_snapshot(&request, "read-token")
             .await
             .unwrap(),
-        sha
+        (
+            sha.clone(),
+            Some(format!(
+                "golem/hello\n{}",
+                Github::ownership_marker(&request)
+            ))
+        )
     );
     assert_eq!(request.head_sha, "a".repeat(40));
     assert_eq!(seen.join().unwrap().len(), 2);
@@ -140,7 +146,7 @@ async fn snapshot_selects_only_an_owned_real_branch_and_preserves_dispatch_head(
             .branch_snapshot(&request, "read-token")
             .await
             .unwrap(),
-        request.head_sha
+        (request.head_sha, None)
     );
     seen.join().unwrap();
 }
@@ -430,7 +436,8 @@ async fn publishing_uses_git_objects_nonforce_ref_and_reuses_owned_pull() {
     assert_eq!(seen[7].1["parents"], json!([sha]));
     assert_eq!(seen[7].1["message"], "Update fixture");
     assert_eq!(seen[9].1["force"], false);
-    assert!(seen[10].0.starts_with("PATCH "));
+    assert!(seen[10].0.starts_with("POST "));
+    assert!(seen[10].0.contains("/issues/1/comments"));
     assert!(seen[10].1.get("title").is_none());
     assert!(
         seen[10].1["body"]
