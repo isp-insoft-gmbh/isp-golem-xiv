@@ -3,6 +3,9 @@
 use crate::{OutputGuard, Result, codex::CodexAuth};
 use base64::{Engine as _, engine::general_purpose};
 
+/// Setup token formats `claude setup-token` issues; newer Claude Code releases may issue oat02.
+const SETUP_TOKEN_PREFIXES: [&str; 2] = ["sk-ant-oat01-", "sk-ant-oat02-"];
+
 pub enum Seat {
     /// A Claude subscription setup token; never changes during a run.
     Token(String),
@@ -17,7 +20,9 @@ impl Seat {
         match provider {
             "anthropic" => {
                 let token = value.trim();
-                if !token.starts_with("sk-ant-oat01-")
+                if !SETUP_TOKEN_PREFIXES
+                    .iter()
+                    .any(|prefix| token.starts_with(prefix))
                     || token.len() < 32
                     || token.len() > 4096
                     || token.bytes().any(|byte| byte.is_ascii_whitespace())
@@ -155,9 +160,27 @@ mod tests {
     #[test]
     fn seat_parsing_follows_the_provider() {
         let token = format!("sk-ant-oat01-{}", "x".repeat(40));
-        assert!(
-            matches!(Seat::parse("anthropic", &format!(" {token}\n")), Ok(Seat::Token(t)) if t == token)
-        );
+        // Literal prefixes, not SETUP_TOKEN_PREFIXES, so dropping one from the list fails here.
+        for prefix in ["sk-ant-oat01-", "sk-ant-oat02-"] {
+            let accepted = format!("{prefix}{}", "x".repeat(40));
+            assert!(
+                matches!(Seat::parse("anthropic", &format!(" {accepted}\n")), Ok(Seat::Token(t)) if t == accepted),
+                "{prefix}"
+            );
+        }
+        for rejected in [
+            "sk-ant-api03-",
+            "sk-ant-oat03-",
+            "sk-ant-oat-",
+            "sk-ant-",
+            "SK-ANT-OAT02-",
+        ] {
+            let value = format!("{rejected}{}", "x".repeat(40));
+            assert!(Seat::parse("anthropic", &value).is_err(), "{rejected}");
+        }
+        assert!(Seat::parse("anthropic", "sk-ant-oat02-short").is_err());
+        assert!(Seat::parse("anthropic", &format!("sk-ant-oat02-{}", "x".repeat(4096))).is_err());
+        assert!(Seat::parse("anthropic", &format!("sk-ant-oat02-{} x", "x".repeat(40))).is_err());
         assert!(Seat::parse("openai-codex", &token).is_err());
         assert!(Seat::parse("anthropic", "{}").is_err());
         assert!(Seat::parse("unknown-provider", &token).is_err());
@@ -171,5 +194,24 @@ mod tests {
             Ok(Seat::Codex(_))
         ));
         assert!(Seat::parse("anthropic", &auth).is_err());
+    }
+
+    #[test]
+    fn oat02_setup_tokens_are_guarded_in_publication_text() {
+        let token = format!("sk-ant-oat02-{}", "y".repeat(40));
+        let mut guard = OutputGuard::default();
+        Seat::parse("anthropic", &token).unwrap().guard(&mut guard);
+        assert!(guard.check("nothing secret here").is_ok());
+        assert!(guard.check(&format!("leaked {token} here")).is_err());
+        let base64 = general_purpose::STANDARD.encode(&token);
+        assert!(
+            guard.check(&base64).is_err(),
+            "encoded forms are guarded too"
+        );
+        let unseen = format!("sk-ant-oat02-{}", "z".repeat(40));
+        assert!(
+            OutputGuard::default().check(&unseen).is_err(),
+            "an unhandled oat02 token is still recognized"
+        );
     }
 }
