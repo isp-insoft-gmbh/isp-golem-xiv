@@ -160,7 +160,8 @@ mod tests {
     #[test]
     fn seat_parsing_follows_the_provider() {
         let token = format!("sk-ant-oat01-{}", "x".repeat(40));
-        for prefix in SETUP_TOKEN_PREFIXES {
+        // Literal prefixes, not SETUP_TOKEN_PREFIXES, so dropping one from the list fails here.
+        for prefix in ["sk-ant-oat01-", "sk-ant-oat02-"] {
             let accepted = format!("{prefix}{}", "x".repeat(40));
             assert!(
                 matches!(Seat::parse("anthropic", &format!(" {accepted}\n")), Ok(Seat::Token(t)) if t == accepted),
