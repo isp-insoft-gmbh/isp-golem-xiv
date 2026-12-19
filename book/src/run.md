@@ -17,6 +17,10 @@ Eyes mean the App saw your mention; a rocket means it dispatched the run.
 Read the `golem/<name>` check for the outcome.
 If it says `blocked`, read the `reason:` line before retrying.
 If it says `incomplete`, review any verified work already published.
+If it says `retrying`, the provider was temporarily unavailable or the paying seat hit its usage limit before anything was published.
+A fresh run with its own check follows on the same commit, and the **Golems** issue says when, in UTC.
+A mention gets its reply only from that final run.
+If the retries run out, the check ends `blocked` and the reply says `provider temporarily unavailable` or `seat usage limit reached`.
 To stop a run, comment `@isp-golem-xiv stop` in its thread; acknowledgement is not confirmation that it has ended.
 
 ## What happens to the branch

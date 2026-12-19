@@ -60,6 +60,10 @@ A run first prepares the agent image: usually it loads a cached image within abo
 The ops `agent-image` workflow fills that cache on a miss after any trunk change to `runner.yml` or `agent-image.yml`, daily at 00:05 UTC, and when started by hand before an important run.
 
 A `retrying` check means the runner reported a transient failure or a used-up quota before publishing anything.
+Its `reason:` line is `provider temporarily unavailable` or `seat usage limit reached`; the agent container reduces provider errors to such a fixed class, and the provider's own text never reaches a check, reply or log.
+The runner asks for a retry after every such failure and the coordinator decides within the request's budgets; legacy read-only Claude runs never bind and never retry.
+When the coordinator refuses, the run ends `blocked`: a mention gets the usual blocked reply with the runner's reason, and the check ends with the coordinator's reason, such as `transient failure; retry not scheduled (retries exhausted)`.
+A refused quota stop still pauses the seat.
 A fresh run with its own `golem/<name>` check on the original commit follows, at most twice per request after transient failures, about 5 and then 20 minutes later; the dashboard says when, in UTC.
 A used-up quota pauses that seat until the provider's reset, at most seven days and an hour when unknown or already past, and its queued runs wait; the request then resumes once, keeping its transient retries.
 While the seat is paused, new runs for it are refused at once with `seat paused until <UTC time>`: a mention or run box gets a refusal reply, other runs a `blocked` check; there is no early resume.
@@ -178,6 +182,10 @@ Common reasons:
 - `verification mutated workspace; publication blocked`: verification changed a candidate file or restored a deletion.
   The verifier starts from the proposed tree, not the agent’s build directory.
   New files ignored by the original snapshot are discarded before verification and excluded from publication.
+- `transient failure; retry not scheduled (<why>)`: the provider stayed overloaded, rate limited or unreachable, or Codex was still reconnecting when the budget ran out, and the request's two transient retries were used up (`retries exhausted`) or could not be scheduled; the reply says `provider temporarily unavailable`; check the provider's status, then start the golem again.
+- `provider quota used up; run not resumed (<why>)`: the paying seat hit its subscription limit after its one resumption (`quota already resumed once`), or the resumption could not be scheduled; the seat stays paused until the reset, and the reply says `seat usage limit reached`; wait for the reset or let another seat pay.
+- `provider temporarily unavailable` or `seat usage limit reached` on a check: the runner's own reason, shown until coordinator maintenance closes the check with one of the two reasons above.
+- `seat sign-in rejected by provider; register the seat again`: the provider refused the stored sign-in; register a fresh one through Seats.
 - `agent reported task blocked`: the golem itself declined.
   If requester feedback is authorized, the reply quotes the golem's explanation and the target check may show its first safe line as literal text.
   Otherwise the check keeps the generic reason.
@@ -203,7 +211,8 @@ Read-only runs print the snapshot, Mise selection and agent phases and end with 
 - `golem startup:` target installation token or validation failure; `golem GitHub:` reports the HTTP method and rejection status without the URL or body.
 - `golem mise: using verified <version>` appears only when using a checked per-run upgrade.
 - `golem phase:` precedes each step reached: snapshot, Mise selection, target preparation, agent, agent result, agent workspace scan, verification, verified workspace scan (only after a passing verification), publication (only when there are changes); an error after a phase line belongs to that phase.
-- `golem dashboard:` whether the repository dashboard was updated, before publication_complete.
+- `golem dashboard:` whether the repository dashboard was updated, before publication_complete; for a run asking for a retry, after reservation_released, because the dashboard names when the fresh run is due.
+- `golem retry:` after reservation_released, `fresh run due <UTC minute>` or `not scheduled`; the latter is followed by the normal blocked check, label and reply, and maintenance later replaces the check's reason with the coordinator's.
 - `golem container:` each container's stage, exit code, duration and output sizes, and whether a memory kill was recorded.
 - `golem target preparation` and `golem verification` print the last lines (at most 200 or 16 KiB) of each output stream on every run, or that the stream was empty; a tail containing a registered credential is withheld entirely, and agent output is never printed.
 - `golem seat:` for OpenAI Codex seats, also under Pi: unchanged, refreshed, or write-back failed; a failed write-back also appears in the check summary, and the next run may need a fresh sign-in; Anthropic seats print no seat line.

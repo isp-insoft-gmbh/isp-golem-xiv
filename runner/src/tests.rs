@@ -196,7 +196,7 @@ async fn linux_provider_writable_disposition_with_mock_publication() {
             let execution = sandbox::run_writable(&workspace, &name, sandbox::Credential::Token(&token), ("claude", None), &prompt, 180, None)
                 .await.map_err(|_| "agent destruction unconfirmed")?.map_err(|_| "agent execution failed")?;
             if execution.timed_out { return Err("agent exceeded case budget"); }
-            let output = execution.finish(None, &guard)
+            let output = execution.finish(None, &guard).0
                 .map_err(|_| "writable provider protocol failed")?;
             if output.model == "unobserved" { return Err("observed model required"); }
             let protected = std::fs::read(workspace.join(".golems/hello.md")).map_err(|_| "protected fixture missing")? == definition.as_bytes();
@@ -461,7 +461,8 @@ async fn dashboard_runs_answer_the_ticker_in_the_dashboard_without_a_comment() {
         Some(golem_runner::CompletedCheck {
             outcome: "replied".into(),
             model: "observed-model".into(),
-            link: None
+            link: None,
+            at: None,
         }),
         "the final check hands its outcome to the dashboard update"
     );
@@ -1152,10 +1153,147 @@ async fn safe_writable_errors_attempt_feedback_and_check_and_require_both_for_co
         assert!(!summary.contains("requested-but-unobserved"));
         for proofs in [(false, true), (true, false), (false, false)] {
             assert_eq!(
-                context.complete(proofs.0, proofs.1).await,
+                context.complete(proofs.0, proofs.1, None).await,
                 Err("queue completion requires destruction and publication proofs")
             );
         }
+    }
+}
+
+#[test]
+fn every_transient_or_quota_failure_asks_and_the_coordinator_owns_the_budget() {
+    use golem_runner::{PROVIDER_UNAVAILABLE, SIGN_IN_REJECTED, USAGE_LIMIT};
+    assert_eq!(
+        retry_request(PROVIDER_UNAVAILABLE, Some(9)),
+        Some(json!({"class":"transient"})),
+        "a reset belongs to quota only"
+    );
+    assert_eq!(
+        retry_request(USAGE_LIMIT, Some(1_900_000_000)),
+        Some(json!({"class":"quota", "resume_at": 1_900_000_000}))
+    );
+    assert_eq!(
+        retry_request(USAGE_LIMIT, None),
+        Some(json!({"class":"quota"})),
+        "an unknown reset is never invented"
+    );
+    for error in [
+        SIGN_IN_REJECTED,
+        "harness did not complete successfully",
+        "verification exceeded its 20-minute budget",
+    ] {
+        assert_eq!(retry_request(error, None), None, "{error}");
+    }
+}
+
+fn mention_request() -> DispatchV1 {
+    let mut request = request();
+    request.version = 2;
+    request.trigger = Some("mention".into());
+    request
+}
+
+#[tokio::test]
+async fn retrying_run_reports_only_a_neutral_check_without_label_or_reply() {
+    for error in [
+        golem_runner::PROVIDER_UNAVAILABLE,
+        golem_runner::USAGE_LIMIT,
+    ] {
+        let request = mention_request();
+        let (github, observed) = server(vec![(200, json!({}))]);
+        let context = RunContext {
+            github: &github,
+            request: &request,
+            private_key: "unused",
+            run_id: "99",
+            attempt: "1",
+        };
+        assert_eq!(
+            context
+                .report_retrying("token", error, &OutputGuard::default())
+                .await,
+            Ok(Err(error))
+        );
+        let observed = observed.join().unwrap().unwrap();
+        assert_eq!(observed.len(), 1, "no label lookup and no reply");
+        assert!(observed[0].0.starts_with("PATCH ") && observed[0].0.contains("/check-runs/55 "));
+        assert_eq!(observed[0].1["conclusion"], "neutral");
+        assert_eq!(observed[0].1["output"]["title"], "golem/hello: retrying");
+        let summary = observed[0].1["output"]["summary"].as_str().unwrap();
+        assert!(summary.starts_with("outcome: retrying\nseat: member/anthropic\nharness: claude\nmodel: unobserved\nbudget: 60s\nlog: https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/99"), "{summary}");
+        assert!(summary.ends_with(&format!("\nreason: {error}")));
+        // A scheduled retry only dates the dashboard line; nothing else reaches the target.
+        let (github, observed) = server(vec![]);
+        let context = RunContext {
+            github: &github,
+            ..context
+        };
+        context
+            .settle_retry(
+                "token",
+                error,
+                Some("2026-11-20T10:25Z".into()),
+                &OutputGuard::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            observed.join().unwrap().unwrap(),
+            Vec::<ObservedRequest>::new()
+        );
+        let published = request.published.take().unwrap();
+        assert_eq!(
+            (published.outcome.as_str(), published.at.as_deref()),
+            ("retrying", Some("2026-11-20T10:25Z"))
+        );
+    }
+}
+
+// The coordinator refuses when the transient retries are used up, the quota was already
+// resumed once (it still pauses the seat) or the queue is full; its answer then lacks `retry_at`.
+#[tokio::test]
+async fn refused_retry_falls_back_to_the_normal_blocked_report_and_reply() {
+    for error in [
+        golem_runner::PROVIDER_UNAVAILABLE,
+        golem_runner::USAGE_LIMIT,
+    ] {
+        let request = mention_request();
+        let (github, observed) = server(vec![(200, json!([])), (201, json!({})), (200, json!({}))]);
+        let context = RunContext {
+            github: &github,
+            request: &request,
+            private_key: "unused",
+            run_id: "99",
+            attempt: "1",
+        };
+        context
+            .settle_retry("token", error, None, &OutputGuard::default())
+            .await
+            .unwrap();
+        let observed = observed.join().unwrap().unwrap();
+        assert!(
+            observed[0].0.contains("/pulls?"),
+            "the blocked label is applied"
+        );
+        assert!(observed[1].0.contains("/issues/7/comments "));
+        assert_eq!(
+            observed[1].1["body"],
+            format!(
+                "<!-- isp-golem-xiv kind=reply golem=hello -->\n\nRun blocked: {error}. Inspect the private Actions run for status."
+            )
+        );
+        assert_eq!(observed[2].1["conclusion"], "failure");
+        assert!(
+            observed[2].1["output"]["summary"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!("\nreason: {error}"))
+        );
+        let published = request.published.take().unwrap();
+        assert_eq!(
+            (published.outcome.as_str(), published.at),
+            ("blocked", None)
+        );
     }
 }
 

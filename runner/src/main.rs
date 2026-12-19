@@ -390,16 +390,35 @@ async fn admit_target(
     target.await
 }
 
+/// The retry a final provider failure asks the coordinator for; `None` makes it final.
+/// The coordinator owns the budgets: it grants or refuses, and a refused quota stop still
+/// pauses the seat. Only an unpublished run's own failure qualifies.
+fn retry_request(error: &str, resume_at: Option<u64>) -> Option<serde_json::Value> {
+    match error {
+        golem_runner::PROVIDER_UNAVAILABLE => Some(serde_json::json!({"class": "transient"})),
+        golem_runner::USAGE_LIMIT => Some(match resume_at {
+            Some(at) => serde_json::json!({"class": "quota", "resume_at": at}),
+            None => serde_json::json!({"class": "quota"}),
+        }),
+        _ => None,
+    }
+}
+
 impl RunContext<'_> {
     async fn run_writable(&self, seat: Result<Seat>, guard: &mut OutputGuard) -> Result<()> {
         let token = admit_target(
-            github::queue(
-                self.request,
-                self.private_key,
-                self.run_id,
-                self.attempt,
-                "bind",
-            ),
+            async {
+                github::queue(
+                    self.request,
+                    self.private_key,
+                    self.run_id,
+                    self.attempt,
+                    "bind",
+                    None,
+                )
+                .await
+                .map(drop)
+            },
             initial_target(self.github, self.request, self.private_key, guard),
         )
         .await?;
@@ -437,14 +456,25 @@ impl RunContext<'_> {
                 .github
                 .token(self.private_key, self.request, true, guard)
                 .await;
+            // The agent failed before verification, so nothing was or will be published.
+            let retry = match &result {
+                Err(error) => {
+                    retry_request(error, self.request.resume_at.get()).map(|retry| (*error, retry))
+                }
+                Ok(_) => None,
+            };
             let mut approved_reply = None;
-            let outcome = match &token {
-                Ok(token) => {
+            let outcome = match (&token, &retry) {
+                (Ok(token), Some((error, _))) => {
+                    println!("golem lifecycle: publication_credentials_minted");
+                    self.report_retrying(token, error, guard).await
+                }
+                (Ok(token), None) => {
                     println!("golem lifecycle: publication_credentials_minted");
                     self.publish_writable(token, result, guard, &mut approved_reply)
                         .await
                 }
-                Err(error) => Err(*error),
+                (Err(error), _) => Err(*error),
             };
             // Only confirmed destruction reaches here. Wait for authorization, publication and
             // checks with the refreshed seat and late-minted credentials registered in the guard.
@@ -454,22 +484,84 @@ impl RunContext<'_> {
                     .await?;
             }
             let token = token?;
-            // Only after a final check; never alters the outcome or queue completion.
-            if let Some(completed) = self.request.published.take() {
-                let status = self
-                    .github
-                    .update_dashboard(self.request, &token, &completed, self.run_id, guard)
-                    .await;
-                println!("golem dashboard: {status}");
+            // A retry's dashboard line needs the time the coordinator answers with.
+            if retry.is_none() {
+                self.update_dashboard(&token, guard).await;
             }
             // Feedback/check failures retain the queue claim for coordinator repair.
             let terminal = outcome?;
             println!("golem lifecycle: publication_complete");
-            self.complete(true, true).await?;
+            let retry_at = self
+                .complete(true, true, retry.as_ref().map(|(_, retry)| retry))
+                .await?;
             println!("golem lifecycle: reservation_released");
+            if let Some((error, _)) = retry {
+                self.settle_retry(&token, error, retry_at, guard).await?;
+                self.update_dashboard(&token, guard).await;
+            }
             terminal
         })
         .await
+    }
+
+    /// Only after a final check; never alters the outcome or queue completion.
+    async fn update_dashboard(&self, token: &str, guard: &OutputGuard) {
+        if let Some(completed) = self.request.published.take() {
+            let status = self
+                .github
+                .update_dashboard(self.request, token, &completed, self.run_id, guard)
+                .await;
+            println!("golem dashboard: {status}");
+        }
+    }
+
+    /// A failure the coordinator may retry gets only a neutral check before `complete`: no
+    /// `blocked` label and no reply, since the fresh run answers the person. Written first so a
+    /// runner lost before `complete` leaves a `retrying` check reconciliation closes as blocked.
+    /// Outer error: the check is incomplete, so the queue claim stays for repair.
+    async fn report_retrying(
+        &self,
+        token: &str,
+        error: &'static str,
+        guard: &OutputGuard,
+    ) -> Result<Result<()>> {
+        self.github
+            .check_reason(
+                self.request,
+                token,
+                "retrying",
+                "unobserved",
+                self.run_id,
+                Some(error),
+                guard,
+            )
+            .await?;
+        Ok(Err(error))
+    }
+
+    /// After `complete`: a scheduled fresh run shows when it is due. Without `retry_at` the
+    /// coordinator refused the retry (budget used, queue full; a quota stop still paused the
+    /// seat), and the failure gets the normal blocked report and reply with its fixed reason.
+    /// Coordinator maintenance later closes the check again with its own refusal reason.
+    async fn settle_retry(
+        &self,
+        token: &str,
+        error: &'static str,
+        retry_at: Option<String>,
+        guard: &OutputGuard,
+    ) -> Result<()> {
+        if let Some(at) = retry_at {
+            println!("golem retry: fresh run due {at}");
+            if let Some(completed) = self.request.published.borrow_mut().as_mut() {
+                completed.at = Some(at);
+            }
+            return Ok(());
+        }
+        println!("golem retry: not scheduled");
+        let _reported = self
+            .report_blocked(token, error, None, "unobserved", guard, &mut None)
+            .await?;
+        Ok(())
     }
 
     /// Never fails the run: a failed write-back becomes a check summary note instead.
@@ -526,18 +618,31 @@ impl RunContext<'_> {
         self.request.seat_note.set(Some(failure));
     }
 
-    async fn complete(&self, containers_destroyed: bool, publication_complete: bool) -> Result<()> {
+    /// The UTC minute a fresh run is due, when `retry` was asked for and granted.
+    async fn complete(
+        &self,
+        containers_destroyed: bool,
+        publication_complete: bool,
+        retry: Option<&serde_json::Value>,
+    ) -> Result<Option<String>> {
         if !containers_destroyed || !publication_complete {
             return Err("queue completion requires destruction and publication proofs");
         }
-        github::queue(
+        let answer = github::queue(
             self.request,
             self.private_key,
             self.run_id,
             self.attempt,
             "complete",
+            retry,
         )
-        .await
+        .await?;
+        Ok(retry.and_then(|_| {
+            answer
+                .get("retry_at")
+                .and_then(serde_json::Value::as_str)
+                .and_then(github::retry_minute)
+        }))
     }
 
     /// Private workspace, snapshot, prompt and baseline scan; no container yet.
@@ -646,7 +751,9 @@ impl RunContext<'_> {
             };
             println!("golem phase: agent result");
             let timed_out = execution.timed_out;
-            let output = match execution.finish(self.request.model.as_deref(), guard) {
+            let (output, reset) = execution.finish(self.request.model.as_deref(), guard);
+            self.request.resume_at.set(reset);
+            let output = match output {
                 Ok(output) => output,
                 Err(error) => return Ok(Err(error)),
             };

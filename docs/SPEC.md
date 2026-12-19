@@ -201,6 +201,8 @@ The golem prepares the changes and the full commit message according to reposito
 A run started by a person always answers that person; `no_change` is the outcome of runs without a person to answer.
 
 A run is retried only as a fresh run, and only when the runner itself reports a transient failure or a used-up quota after its containers were destroyed and before anything was published.
+Provider errors are reduced to a fixed class, transient, quota, sign-in or other; the provider's own text never appears in a check or reply.
+The runner asks for a retry after every such failure and the coordinator decides within the budgets below; a refused retry ends `blocked`, and a person's reply names a fixed reason such as `provider temporarily unavailable` or `seat usage limit reached`.
 An outcome inferred after a run vanished, a stopped run and an operator's release are never retried.
 The failed run ends as `retrying` with a neutral check and frees its seat at once.
 The fresh run is a new request with its own `golem/<name>` check on the original run's commit, even if the default branch moved since, with the same seat, trigger and instructions.

@@ -165,8 +165,9 @@ The Durable Object answers `enqueue`, `bind`, `complete`, `stop` and `tick`; the
 The coordinator records the Actions run ID returned by dispatch so it can reconcile startup failures even when the runner never calls back.
 The runner binds before any agent access and sends `complete` only after agent and verifier containers are destroyed and publication is done; reconciliation then writes the run's `golem-admin/<id>` audit and retires the row with a `golem-terminal/<id>` receipt.
 
-A granted bind answers `{state: "granted", retries_left, quota_resumable}`: the transient retries left (0 to 2) and whether a quota stop would still resume once, so the runner knows before agent work whether to hold back a final reply.
-Without `retry_at` in the `complete` answer the runner posts the normal final reply.
+A granted bind answers `{state: "granted", retries_left, quota_resumable}`: the transient retries left (0 to 2) and whether a quota stop would still resume once.
+The runner does not read them: it sends `retry` after every transient or quota failure that published nothing, so the coordinator alone decides, and a refused quota stop still pauses the seat.
+Without `retry_at` in the `complete` answer the runner posts the normal blocked reply with its fixed reason; maintenance then closes the check with the coordinator's refusal reason.
 A `complete` may carry `retry: {class: "transient", after_s?}` or `retry: {class: "quota", resume_at?}`; `after_s` and `resume_at` (Unix seconds, not milliseconds) are positive integers, and any other shape, including 0, answers 400 without a journal write; the field itself attests that nothing was published, since `publication_complete` only says publication attempts ended.
 Only the first completion of a `bound` row is honoured: a replay, a `stop_requested` row, an operator release or a row reconciliation already ended never retries, and the answer stays `{state: "terminal"}`, with `retry_at` when a retry is pending.
 The two budgets are separate: at most two transient retries and one quota resumption per original request, so at most four runs.

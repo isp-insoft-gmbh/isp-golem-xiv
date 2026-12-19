@@ -822,7 +822,7 @@ impl Github {
         let conclusion = match outcome {
             "running" => None,
             "changed" | "replied" | "no_change" => Some("success"),
-            "incomplete" => Some("neutral"),
+            "incomplete" | "retrying" => Some("neutral"),
             "blocked" => Some("failure"),
             "stopped" => Some("cancelled"),
             _ => return Err("invalid check outcome"),
@@ -868,6 +868,7 @@ impl Github {
                                 outcome: outcome.to_owned(),
                                 model: model.to_owned(),
                                 link,
+                                at: None,
                             }));
                     }
                     return Ok(());
@@ -918,7 +919,10 @@ impl Github {
             provider: request.provider.clone(),
             harness: request.harness.clone(),
             model: completed.model.clone(),
-            at: router::utc_minute(now),
+            at: completed
+                .at
+                .clone()
+                .unwrap_or_else(|| router::utc_minute(now)),
             run_id: run_id.parse().map_err(|_| "invalid run identity")?,
             destination: completed
                 .link
@@ -1178,9 +1182,10 @@ fn queue_body(
     run_id: &str,
     attempt: &str,
     action: &str,
+    retry: Option<&Value>,
     timestamp_ms: u128,
 ) -> Result<Vec<u8>> {
-    if !matches!(action, "bind" | "complete") {
+    if !matches!(action, "bind" | "complete") || (retry.is_some() && action != "complete") {
         return Err("invalid queue identity or action");
     }
     let mut body = runner_identity(request, run_id, attempt)?;
@@ -1191,8 +1196,24 @@ fn queue_body(
         // Calling complete is the native supervisor's attestation, never container input.
         object.insert("containers_destroyed".to_owned(), json!(true));
         object.insert("publication_complete".to_owned(), json!(true));
+        // Attests that nothing was published and asks for a fresh run or a quota resumption.
+        if let Some(retry) = retry {
+            object.insert("retry".to_owned(), retry.clone());
+        }
     }
     serde_json::to_vec(&body).map_err(|_| "cannot encode queue request")
+}
+
+/// The coordinator's `retry_at` (`Date.toISOString`, UTC) as the dashboard's UTC minute,
+/// rounded up so the stated time is never early.
+pub(crate) fn retry_minute(at: &str) -> Option<String> {
+    let seconds = router::admin::timestamp(at)?;
+    let fraction = at
+        .get(20..23)
+        .is_some_and(|milliseconds| milliseconds != "000");
+    Some(router::utc_minute(
+        (seconds + u64::from(fraction)).div_ceil(60) * 60,
+    ))
 }
 
 pub(crate) fn queue_signature(key: &str, body: &[u8]) -> Result<String> {
@@ -1213,23 +1234,26 @@ pub(crate) fn queue_signature(key: &str, body: &[u8]) -> Result<String> {
 
 /// Bind before agent access; call `complete` only after confirmed destruction of
 /// every agent/verifier container and completion of all publication attempts.
-/// Never retry execution after a denied or uncertain bind.
+/// Never retry execution after a denied or uncertain bind. Answers the validated response:
+/// a grant's retry budgets, or a completion's `retry_at` when a fresh run is scheduled.
 pub async fn queue(
     request: &DispatchV1,
     key: &str,
     run_id: &str,
     attempt: &str,
     action: &str,
-) -> Result<()> {
+    retry: Option<&Value>,
+) -> Result<Value> {
     let client = Client::builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(60))
         .build()
         .map_err(|_| "cannot construct queue client")?;
-    queue_with_client(&client, QUEUE, request, key, run_id, attempt, action).await
+    queue_with_client(&client, QUEUE, request, key, run_id, attempt, action, retry).await
 }
 
+#[allow(clippy::too_many_arguments)] // The signed identity plus the transport under test.
 async fn queue_with_client(
     client: &Client,
     url: &str,
@@ -1238,14 +1262,16 @@ async fn queue_with_client(
     run_id: &str,
     attempt: &str,
     action: &str,
-) -> Result<()> {
+    retry: Option<&Value>,
+) -> Result<Value> {
     const REQUESTS_MAX: u8 = 3;
-    for retry in 0..REQUESTS_MAX {
+    // A replayed completion is answered like the first, including a pending `retry_at`.
+    for request_index in 0..REQUESTS_MAX {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| "invalid clock")?
             .as_millis();
-        let body = queue_body(request, run_id, attempt, action, timestamp)?;
+        let body = queue_body(request, run_id, attempt, action, retry, timestamp)?;
         let signature = queue_signature(key, &body)?;
         let response = client
             .post(url)
@@ -1259,7 +1285,8 @@ async fn queue_with_client(
             Ok(response) if response.status().is_success() => {
                 let value: Value = serde_json::from_slice(&bounded_body(response, 4096).await?)
                     .map_err(|_| "invalid queue response")?;
-                return validate_queue_response(action, &value);
+                validate_queue_response(action, &value)?;
+                return Ok(value);
             }
             Ok(response) => {
                 let status = response.status();
@@ -1276,7 +1303,7 @@ async fn queue_with_client(
                 }
             }
         };
-        if retry + 1 == REQUESTS_MAX {
+        if request_index + 1 == REQUESTS_MAX {
             return Err(error);
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1292,6 +1319,12 @@ fn validate_queue_response(action: &str, value: &Value) -> Result<()> {
     };
     if value.get("state").and_then(Value::as_str) != Some(expected) {
         return Err("queue ownership not confirmed");
+    }
+    if value
+        .get("retry_at")
+        .is_some_and(|at| at.as_str().and_then(retry_minute).is_none())
+    {
+        return Err("invalid queue response");
     }
     Ok(())
 }
@@ -1398,7 +1431,7 @@ mod queue_retry_tests {
             .build()
             .unwrap();
         let request = request();
-        queue_with_client(&client, &url, &request, "key", "123", "1", "bind")
+        queue_with_client(&client, &url, &request, "key", "123", "1", "bind", None)
             .await
             .unwrap();
         let seen = seen.join().unwrap();
@@ -1448,7 +1481,17 @@ mod queue_retry_tests {
             let count = responses.len();
             let (url, seen) = serve(responses);
             assert_eq!(
-                queue_with_client(&client, &url, &request(), "key", "123", "1", "complete").await,
+                queue_with_client(
+                    &client,
+                    &url,
+                    &request(),
+                    "key",
+                    "123",
+                    "1",
+                    "complete",
+                    None
+                )
+                .await,
                 Err(expected)
             );
             let seen = seen.join().unwrap();
@@ -1458,6 +1501,75 @@ mod queue_retry_tests {
             assert_eq!(body["publication_complete"], true);
             assert_eq!(body["run_id"], json!(123));
             assert_eq!(body["attempt"], json!(1));
+            assert!(body.get("retry").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_carries_a_retry_and_returns_only_a_well_formed_retry_time() {
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let retry = json!({"class":"quota","resume_at":1_900_000_000});
+        for (answer, expected) in [
+            (
+                r#"{"state":"terminal","retry_at":"2026-11-20T10:05:00.000Z"}"#,
+                Ok(Some("2026-11-20T10:05Z")),
+            ),
+            (r#"{"state":"terminal"}"#, Ok(None)),
+            (
+                r#"{"state":"terminal","retry_at":1900000000}"#,
+                Err("invalid queue response"),
+            ),
+            (
+                r#"{"state":"terminal","retry_at":"2026-02-30T10:05:00.000Z"}"#,
+                Err("invalid queue response"),
+            ),
+        ] {
+            let (url, seen) = serve(vec![Some((200, answer))]);
+            let result = queue_with_client(
+                &client,
+                &url,
+                &request(),
+                "key",
+                "123",
+                "1",
+                "complete",
+                Some(&retry),
+            )
+            .await;
+            assert_eq!(
+                result.map(|value| value
+                    .get("retry_at")
+                    .and_then(Value::as_str)
+                    .and_then(retry_minute)),
+                expected.map(|minute| minute.map(str::to_owned))
+            );
+            let seen = seen.join().unwrap();
+            let body: Value = serde_json::from_slice(&seen[0].1).unwrap();
+            assert_eq!(body["retry"], retry);
+            assert_eq!(body["action"], "complete");
+        }
+        assert_eq!(
+            queue_body(&request(), "123", "1", "bind", Some(&retry), 1),
+            Err("invalid queue identity or action"),
+            "only a completion asks for a retry"
+        );
+    }
+
+    #[test]
+    fn retry_minutes_round_up_so_the_dashboard_is_never_early() {
+        for (at, minute) in [
+            ("2026-11-20T10:05:00.000Z", Some("2026-11-20T10:05Z")),
+            ("2026-11-20T10:05:00.001Z", Some("2026-11-20T10:06Z")),
+            ("2026-12-31T23:59:30.000Z", Some("2027-01-01T00:00Z")),
+            ("2026-11-20T10:05:00Z", Some("2026-11-20T10:05Z")),
+            ("2026-11-20 10:05", None),
+            ("", None),
+        ] {
+            assert_eq!(retry_minute(at).as_deref(), minute, "{at}");
         }
     }
 }

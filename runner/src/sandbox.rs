@@ -41,17 +41,29 @@ pub struct Execution {
     counts: [u64; 2],
     protocol: Option<golem_runner::HarnessStream>,
     pub timed_out: bool,
+    /// A writable harness exited unsuccessfully; its stream may still name a provider failure.
+    exit_failure: Option<&'static str>,
 }
 
 impl Execution {
+    /// The judged result, plus the provider's quota reset for a usage-limit failure.
     pub fn finish(
         self,
         model: Option<&str>,
         guard: &OutputGuard,
-    ) -> Result<golem_runner::AgentOutput> {
-        self.protocol
-            .ok_or("missing harness stream")?
-            .finish(model, self.timed_out, guard)
+    ) -> (Result<golem_runner::AgentOutput>, Option<u64>) {
+        let Some(protocol) = self.protocol else {
+            return (Err("missing harness stream"), None);
+        };
+        let (result, reset) = protocol.finish_with_reset(model, self.timed_out, guard);
+        match self.exit_failure {
+            // A failed exit never publishes; a classified provider failure names it best.
+            Some(failure) => match result {
+                Err(error) if golem_runner::provider_failure(error) => (Err(error), reset),
+                _ => (Err(failure), None),
+            },
+            None => (result, reset),
+        }
     }
 }
 
@@ -176,6 +188,7 @@ async fn capture(
         counts: [0; 2],
         protocol,
         timed_out: false,
+        exit_failure: None,
     };
     let [out_count, err_count] = &mut execution.counts;
     let operation = async {
@@ -630,11 +643,17 @@ async fn lifecycle(
             return Err(KILLED);
         }
         if !execution.timed_out && !status.is_some_and(|status| status.success()) {
-            return Err(report
+            let failure = report
                 .recorder
                 .as_ref()
                 .and_then(|(r, _)| r.failure_hint())
-                .unwrap_or(report.execution_failure));
+                .unwrap_or(report.execution_failure);
+            // Writable harnesses exit non-zero on provider failures too; keep the stream so
+            // its classified failure wins over this generic reason in `Execution::finish`.
+            if report.harness.is_none() {
+                return Err(failure);
+            }
+            execution.exit_failure = Some(failure);
         }
         Ok(execution)
     };
@@ -650,6 +669,7 @@ async fn lifecycle(
     // Keep only the reason here. The supervisor still owes destruction proof for any verifier.
     if let Some((recorder, _)) = report.recorder {
         let reason = match &result {
+            Ok(execution) if execution.exit_failure.is_some() => "agent_failed",
             Ok(execution) if execution.timed_out => "agent_timeout",
             Ok(_) => "agent_exited",
             Err(error) if *error == MEMORY_LIMIT => "agent_memory_limit",
@@ -1657,6 +1677,295 @@ mod tests {
         );
     }
 
+    /// Records through the image's own filter, as `container.cjs` applies it to harness stdout.
+    fn filtered(filter: &str, records: &[serde_json::Value]) -> String {
+        use std::io::Write as _;
+        let mut child = std::process::Command::new("node")
+            .args([
+                "-e",
+                "const filter = require(process.argv[1])[process.argv[2]];
+                 for (const line of require('node:fs').readFileSync(0, 'utf8').split('\\n').filter(Boolean)) {
+                   const kept = filter(line);
+                   if (kept !== undefined) process.stdout.write(kept + '\\n');
+                 }",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/container.cjs"),
+                filter,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = String::new();
+        for record in records {
+            input.push_str(&record.to_string());
+            input.push('\n');
+        }
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    const PRIVATE: &str = "PRIVATE-PROVIDER-TEXT";
+
+    /// The runner's judgment of a harness stream after the image's filter; provider text
+    /// marked `PRIVATE` must never reach it.
+    fn judge(
+        harness: &str,
+        records: &[serde_json::Value],
+        timed_out: bool,
+    ) -> (Option<&'static str>, Option<u64>) {
+        let projected = filtered(&format!("{harness}Record"), records);
+        assert!(!projected.contains(PRIVATE), "{projected}");
+        let mut stream = golem_runner::HarnessStream::new(harness);
+        stream.feed(projected.as_bytes());
+        let (result, reset) = stream.finish_with_reset(None, timed_out, &OutputGuard::default());
+        (result.err(), reset)
+    }
+
+    #[test]
+    fn codex_failures_leave_the_container_only_as_fixed_classes() {
+        use golem_runner::{PROVIDER_UNAVAILABLE, SIGN_IN_REJECTED, USAGE_LIMIT};
+        use serde_json::json;
+        let start = [
+            json!({"type":"thread.started","thread_id":"01a1cb6c-24f6-71c1-abec-4be3972260c7"}),
+            json!({"type":"turn.started"}),
+        ];
+        let failed = |message: &str| {
+            let mut records = start.to_vec();
+            records.push(
+                json!({"type":"turn.failed","error":{"message":format!("{message} {PRIVATE}")}}),
+            );
+            records
+        };
+        // Captured from codex-cli 0.166.0 with an invented sign-in the provider refused.
+        let refused = "Your access token could not be refreshed. Please log out and sign in again.";
+        let mut captured = start.to_vec();
+        captured.push(json!({"type":"error","message":refused}));
+        captured.push(json!({"type":"turn.failed","error":{"message":refused}}));
+        assert_eq!(
+            judge("codex", &captured, false),
+            (Some(SIGN_IN_REJECTED), None)
+        );
+        assert_eq!(
+            judge("codex", &captured, true),
+            (Some(SIGN_IN_REJECTED), None)
+        );
+        for (message, expected) in [
+            ("unexpected status 401 Unauthorized", SIGN_IN_REJECTED),
+            (
+                "stream disconnected before completion: error sending request",
+                PROVIDER_UNAVAILABLE,
+            ),
+            (
+                "unexpected status 503 Service Unavailable",
+                PROVIDER_UNAVAILABLE,
+            ),
+            (
+                "exceeded retry limit, last status: 429 Too Many Requests",
+                PROVIDER_UNAVAILABLE,
+            ),
+            (
+                "You’ve hit your usage limit. Upgrade to Pro or try again at 3:05 PM.",
+                USAGE_LIMIT,
+            ),
+            ("429 insufficient_quota", USAGE_LIMIT),
+            (
+                "tool sandbox denied",
+                "harness did not complete successfully",
+            ),
+            // A transient class spends retry runs: a bare number is no status code.
+            (
+                "Codex ran out of room in the model's context window after 500 tool calls",
+                "harness did not complete successfully",
+            ),
+            // Codex's own tools never fail a turn, so a timeout there is the provider's
+            // stream; deliberately transient.
+            (
+                "stream idle timeout waiting for the response",
+                PROVIDER_UNAVAILABLE,
+            ),
+        ] {
+            assert_eq!(
+                judge("codex", &failed(message), false),
+                (Some(expected), None),
+                "{message}"
+            );
+        }
+        let reconnect = |n: u8| json!({"type":"error","message":format!("Reconnecting... {n}/5 (stream disconnected before completion: {PRIVATE})")});
+        let answer = json!({"type":"item.completed","item":{"id":"item_1","type":"agent_message",
+            "text":json!({"disposition":"completed","message":"done","commit_message":null}).to_string()}});
+        // Reconnected, rerouted and finished; the reroute's reason never leaves the container.
+        let mut recovered = start.to_vec();
+        recovered.extend([
+            reconnect(1),
+            json!({"type":"item.completed","item":{"id":"item_2","type":"error",
+                "message":format!("model rerouted: gpt-5.5 -> gpt-5.5-mini ({PRIVATE})")}}),
+            json!({"type":"item.completed","item":{"id":"item_3","type":"error",
+                "message":format!("config warning: {PRIVATE}")}}),
+            answer,
+            json!({"type":"turn.completed","usage":{}}),
+        ]);
+        assert_eq!(judge("codex", &recovered, false), (None, None));
+        let projected = filtered("codexRecord", &recovered);
+        assert!(
+            projected.contains(r#""rerouted":"gpt-5.5-mini""#),
+            "{projected}"
+        );
+        // A target that is not one model token passes nothing.
+        let prose = json!({"type":"item.completed","item":{"id":"item_4","type":"error",
+            "message":format!("model rerouted: gpt-5.5 -> leaked {PRIVATE} words")}});
+        let projected = filtered("codexRecord", &[prose]);
+        assert!(
+            !projected.contains(PRIVATE) && !projected.contains("rerouted"),
+            "{projected}"
+        );
+        // Out of time while still reconnecting.
+        let mut cut = start.to_vec();
+        cut.extend([reconnect(1), reconnect(2)]);
+        assert_eq!(
+            judge("codex", &cut, true),
+            (Some(PROVIDER_UNAVAILABLE), None)
+        );
+    }
+
+    #[test]
+    fn claude_failures_leave_the_container_only_as_fixed_classes() {
+        use golem_runner::{PROVIDER_UNAVAILABLE, SIGN_IN_REJECTED, USAGE_LIMIT};
+        use serde_json::json;
+        let assistant = |fields: serde_json::Value, text: &str| {
+            let mut record = json!({"type":"assistant","message":{"model":"claude-observed",
+                "content":[{"type":"text","text":format!("{text} {PRIVATE}")}]}});
+            record
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            record
+        };
+        let failed = |subtype: &str, text: &str| {
+            json!({"type":"result","subtype":subtype,"is_error":true,
+                "result":format!("{text} {PRIVATE}"),"modelUsage":{}})
+        };
+        let rejected = json!({"type":"rate_limit_event",
+            "rate_limit_info":{"status":"rejected","resetsAt":1_900_000_000}});
+        let limit = "You’ve hit your session limit · resets 3pm (Europe/Berlin)";
+        for (records, expected) in [
+            // The subscription window was rejected; only its structured reset passes on.
+            (
+                vec![
+                    rejected.clone(),
+                    assistant(json!({"error":"rate_limit","api_error_status":429}), limit),
+                    failed("success", limit),
+                ],
+                (Some(USAGE_LIMIT), Some(1_900_000_000)),
+            ),
+            // The same limit text without a structured reset invents none.
+            (
+                vec![failed("success", "Claude AI usage limit reached")],
+                (Some(USAGE_LIMIT), None),
+            ),
+            (
+                vec![
+                    assistant(
+                        json!({"api_error_status":529,"api_error_type":"overloaded_error"}),
+                        "API Error: 529",
+                    ),
+                    failed("success", "API Error: 529"),
+                ],
+                (Some(PROVIDER_UNAVAILABLE), None),
+            ),
+            // A plain rate limit is transient, and a pending window reset is not its reset.
+            (
+                vec![
+                    rejected.clone(),
+                    assistant(
+                        json!({"error":{"type":"rate_limit_error"}}),
+                        "API Error: 429",
+                    ),
+                    failed("success", "API Error: 429"),
+                ],
+                (Some(PROVIDER_UNAVAILABLE), None),
+            ),
+            (
+                vec![
+                    assistant(json!({"error":"authentication_failed"}), "Not logged in"),
+                    failed("success", "Not logged in · Please run /login"),
+                ],
+                (Some(SIGN_IN_REJECTED), None),
+            ),
+            // A later ordinary answer clears an earlier API error.
+            (
+                vec![
+                    assistant(json!({"api_error_status":500}), "API Error: 500"),
+                    assistant(json!({}), "working"),
+                    failed("error_max_turns", "stopped"),
+                ],
+                (Some("harness did not complete successfully"), None),
+            ),
+        ] {
+            assert_eq!(judge("claude", &records, false), expected, "{records:?}");
+        }
+        let success = json!({"type":"result","subtype":"success","is_error":false,
+            "result":PRIVATE,"modelUsage":{"claude-observed":{}},
+            "structured_output":{"disposition":"completed","message":"done"}});
+        let projected = filtered("claudeRecord", &[rejected, success]);
+        assert!(!projected.contains("failure") && !projected.contains(PRIVATE));
+    }
+
+    #[test]
+    fn pi_failures_leave_the_container_only_as_fixed_classes() {
+        use golem_runner::{PROVIDER_UNAVAILABLE, USAGE_LIMIT};
+        use serde_json::json;
+        let end = |error: &str| {
+            json!({"type":"message_end","message":{"role":"assistant","model":"m",
+                "stopReason":"error","errorMessage":format!("{error} {PRIVATE}"),"content":[]}})
+        };
+        let retried = |error: Option<&str>| {
+            json!({"type":"auto_retry_end","success":error.is_none(),"attempt":3,
+                "finalError":error.map(|error| format!("{error} {PRIVATE}"))})
+        };
+        let settled = json!({"type":"agent_settled","aborted":false});
+        for (records, expected) in [
+            (
+                vec![end("429 insufficient_quota"), settled.clone()],
+                USAGE_LIMIT,
+            ),
+            (
+                vec![end("503 upstream connect error"), settled.clone()],
+                PROVIDER_UNAVAILABLE,
+            ),
+            (
+                vec![
+                    end("terminated"),
+                    retried(Some("529 overloaded")),
+                    settled.clone(),
+                ],
+                PROVIDER_UNAVAILABLE,
+            ),
+            // A recovered retry leaves no class behind.
+            (
+                vec![
+                    retried(Some("529 overloaded")),
+                    retried(None),
+                    end("invalid tool schema"),
+                    settled.clone(),
+                ],
+                "harness did not complete successfully",
+            ),
+        ] {
+            assert_eq!(
+                judge("pi", &records, false),
+                (Some(expected), None),
+                "{records:?}"
+            );
+        }
+    }
+
     #[test]
     fn image_entrypoint_uses_a_trusted_timeout_before_claude() {
         let dockerfile = include_str!("../agent.Dockerfile");
@@ -1762,6 +2071,7 @@ mod tests {
         assert_eq!(
             execution
                 .finish(None, &OutputGuard::default())
+                .0
                 .unwrap()
                 .text,
             "done"
@@ -1831,6 +2141,13 @@ mod tests {
                 "echo \"$3\"",
             ),
             ("memory-limit", "echo id", "exit 1", "echo \"$3\""),
+            // Writable harnesses exit 1 on provider failures; the filtered stream names it.
+            (
+                "classified-failure",
+                "echo id",
+                r#"printf '%s\n' '{"type":"result","subtype":"success","is_error":true,"result":"","failure":"quota","resume_at":1900000000}'; exit 1"#,
+                "echo \"$3\"",
+            ),
             // Docker missed the kill; the image's last stderr line carries the kernel count.
             (
                 "kernel-memory-limit",
@@ -1943,6 +2260,7 @@ mod tests {
         let failed = matches!(
             scenario,
             "start-failure"
+                | "classified-failure"
                 | "start-remove-failure"
                 | "start-remove-mismatch"
                 | "killed"
@@ -2003,7 +2321,7 @@ mod tests {
                 Err("container destruction acknowledgment mismatch; publication prohibited")
             )),
             "create-failure" => assert!(matches!(result, Ok(Err("Docker command failed")))),
-            "start-failure" => {
+            "start-failure" | "classified-failure" => {
                 assert!(matches!(
                     result,
                     Ok(Err("harness container execution failed"))
@@ -2182,11 +2500,21 @@ mod tests {
             )
             .await
             .map(|result| {
-                result.map(|execution| {
+                result.and_then(|execution| {
                     assert_eq!(
                         execution.timed_out,
                         scenario == "timeout-after-memory-limit"
                     );
+                    if execution.exit_failure.is_none() {
+                        return Ok(());
+                    }
+                    let (result, reset) = execution.finish(None, &OutputGuard::default());
+                    // A reset passes only with the usage limit it belongs to.
+                    assert_eq!(
+                        reset,
+                        (scenario == "classified-failure").then_some(1_900_000_000)
+                    );
+                    result.map(|_| ())
                 })
             }),
             "verify" => verify(&workspace, "golem-test", Some(""), &OutputGuard::default()).await,
@@ -2203,6 +2531,14 @@ mod tests {
             "start-failure" => Ok(Err(match phase {
                 "prepare" => "target preparation container execution failed",
                 "v1" | "writable" => "harness container execution failed",
+                "verify" => "verification container execution failed",
+                _ => unreachable!(),
+            })),
+            // Only the writable harness stream is judged after a failed exit.
+            "classified-failure" => Ok(Err(match phase {
+                "prepare" => "target preparation container execution failed",
+                "v1" => "harness container execution failed",
+                "writable" => golem_runner::USAGE_LIMIT,
                 "verify" => "verification container execution failed",
                 _ => unreachable!(),
             })),
