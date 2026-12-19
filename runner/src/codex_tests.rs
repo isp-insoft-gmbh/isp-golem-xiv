@@ -570,8 +570,8 @@ fn codex_result_is_the_last_typed_agent_message_of_one_completed_turn() {
     ]);
     assert_eq!(parse(&interim, None).unwrap().text, "final");
     let notices = turn(&[
-        json!({"type":"item.completed","item":{"id":"item_2","type":"error","message":"config warning: something deprecated"}}),
-        json!({"type":"item.completed","item":{"id":"item_3","type":"error","message":"model rerouted: gpt-5.5 -> gpt-5.5-mini (HighRiskCyberActivity)"}}),
+        json!({"type":"item.completed","item":{"id":"item_2","type":"error"}}),
+        json!({"type":"item.completed","item":{"id":"item_3","type":"error","rerouted":"gpt-5.5-mini"}}),
         answer("completed", "done"),
     ]);
     assert_eq!(
@@ -690,37 +690,102 @@ fn codex_streams_without_exactly_one_clean_turn_fail_closed() {
 }
 
 #[test]
-fn failed_turns_and_rejected_sign_ins_fail_closed() {
+fn failed_turns_are_named_only_by_the_class_the_container_passed() {
     let guard = OutputGuard::default();
-    // Captured from codex-cli 0.166.0 with an invented sign-in the provider refused.
-    let rejected = br#"{"type":"thread.started","thread_id":"01a1cb6c-24f6-71c1-abec-4be3972260c7"}
-{"type":"turn.started"}
-{"type":"error","message":"Your access token could not be refreshed. Please log out and sign in again."}
-{"type":"turn.failed","error":{"message":"Your access token could not be refreshed. Please log out and sign in again."}}
-"#;
-    let expected = Err("seat sign-in rejected by provider; register the seat again");
-    assert_eq!(writable_result(rejected, &guard, None), expected);
-    assert_eq!(partial_result(rejected, &guard, None), expected);
-    let unauthorized = stream(&[
+    let failed = |failure: serde_json::Value| {
+        stream(&[
+            json!({"type":"thread.started","thread_id":"t"}),
+            json!({"type":"turn.started"}),
+            json!({"type":"error","failure":failure}),
+            json!({"type":"turn.failed","failure":failure}),
+        ])
+    };
+    for (failure, expected) in [
+        (json!("auth"), crate::SIGN_IN_REJECTED),
+        (json!("quota"), crate::USAGE_LIMIT),
+        (json!("transient"), crate::PROVIDER_UNAVAILABLE),
+        (json!("other"), "harness did not complete successfully"),
+        (json!(null), "harness did not complete successfully"),
+    ] {
+        assert_eq!(
+            writable_result(&failed(failure.clone()), &guard, None),
+            Err(expected),
+            "{failure}"
+        );
+        assert_eq!(
+            partial_result(&failed(failure.clone()), &guard, None),
+            Err(expected),
+            "{failure}"
+        );
+    }
+    // Text is never judged on the host, even if an unfiltered record arrived.
+    let raw = stream(&[
         json!({"type":"thread.started","thread_id":"t"}),
         json!({"type":"turn.started"}),
         json!({"type":"turn.failed","error":{"message":"unexpected status 401 Unauthorized"}}),
     ]);
-    assert_eq!(writable_result(&unauthorized, &guard, None), expected);
-    let other = stream(&[
-        json!({"type":"thread.started","thread_id":"t"}),
-        json!({"type":"turn.started"}),
-        json!({"type":"turn.failed","error":{"message":"stream disconnected before completion"}}),
-    ]);
     assert_eq!(
-        writable_result(&other, &guard, None),
+        writable_result(&raw, &guard, None),
         Err("harness did not complete successfully")
     );
-    // A fatal stream error poisons an otherwise complete turn.
+    // Only the final turn.failed decides, not an earlier notice of any class.
+    let mut noticed = turn(&[answer("completed", "x")]);
+    noticed.insert(3, json!({"type":"error","failure":"auth"}));
+    assert_eq!(
+        writable_result(&stream(&noticed), &guard, None)
+            .unwrap()
+            .text,
+        "x"
+    );
+}
+
+#[test]
+fn codex_is_judged_by_its_final_outcome_not_by_reconnect_notices() {
+    let guard = OutputGuard::default();
+    let reconnect = json!({"type":"error","failure":"transient"});
+    // Codex reconnected and finished: the turn's typed answer counts.
+    let mut recovered = turn(&[answer("completed", "done")]);
+    recovered.splice(3..3, [reconnect.clone(), reconnect.clone()]);
+    assert_eq!(
+        writable_result(&stream(&recovered), &guard, None)
+            .unwrap()
+            .text,
+        "done"
+    );
+    // A notice after completion still poisons the turn.
     let mut late = turn(&[answer("completed", "x")]);
-    late.insert(3, json!({"type":"error","message":"reconnecting failed"}));
+    late.push(reconnect.clone());
     assert_eq!(
         writable_result(&stream(&late), &guard, None),
+        Err("harness did not complete successfully")
+    );
+    let deadline = |records: &[serde_json::Value]| {
+        let mut harness = crate::HarnessStream::new("codex");
+        harness.feed(&stream(records));
+        let (result, stop) = harness.finish_with_provider(Some("gpt-5.5"), true, &guard);
+        (
+            result.unwrap().text,
+            stop.at_deadline == Some(crate::PROVIDER_UNAVAILABLE),
+        )
+    };
+    let incomplete = "Budget exhausted before a final answer was observed.".to_owned();
+    // Out of time while still reconnecting is incomplete like any timeout, so verified partial
+    // work still publishes; the stop tells the runner the provider was failing.
+    let mut cut = turn(&[message("partial")]);
+    cut.truncate(4);
+    cut.extend([reconnect.clone(), reconnect.clone()]);
+    assert_eq!(deadline(&cut), (incomplete.clone(), true));
+    // Reconnecting earlier but working again at the deadline is an ordinary timeout.
+    cut.push(message("working again"));
+    assert_eq!(deadline(&cut), (incomplete.clone(), false));
+    // A last notice of another class at the deadline is an ordinary timeout too.
+    cut.push(json!({"type":"error","failure":"other"}));
+    assert_eq!(deadline(&cut), (incomplete, false));
+    // Without a timeout a dangling notice is no result either.
+    let mut dangling = stream(&turn(&[])[..2]);
+    dangling.extend(stream(&[reconnect]));
+    assert_eq!(
+        writable_result(&dangling, &guard, None),
         Err("harness did not complete successfully")
     );
 }

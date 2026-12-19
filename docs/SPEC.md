@@ -201,14 +201,18 @@ The golem prepares the changes and the full commit message according to reposito
 A run started by a person always answers that person; `no_change` is the outcome of runs without a person to answer.
 
 A run is retried only as a fresh run, and only when the runner itself reports a transient failure or a used-up quota after its containers were destroyed and before anything was published.
+Provider errors are reduced to a fixed class, transient, quota, sign-in or other; the provider's own text never appears in a check or reply.
+The runner asks for a retry after every such failure and the coordinator decides within the budgets below; a refused retry ends `blocked`, and a person's reply names a fixed reason such as `provider temporarily unavailable` or `seat usage limit reached`.
 An outcome inferred after a run vanished, a stopped run and an operator's release are never retried.
 The failed run ends as `retrying` with a neutral check and frees its seat at once.
 The fresh run is a new request with its own `golem/<name>` check on the original run's commit, even if the default branch moved since, with the same seat, trigger and instructions.
 Transient failures and quota have separate budgets, so a request makes at most four runs.
 After a transient failure a request is retried at most twice, after about 5 and 20 minutes.
-A used-up quota pauses that seat until the provider's reset, at most seven days and an hour when the reset is unknown or already past; the request resumes once after the reset.
+A used-up quota pauses that seat until the provider's reset, at most five hours because the run itself reports it, and an hour when the reset is unknown or already past; the request resumes once after the reset.
 While a seat is paused, runs already queued for it wait, and new runs for it are refused at once: a person is told `seat paused until <UTC time>`, and unattended runs end `blocked` with that reason.
 A resumed run keeps the transient retries it has left; if it uses up the quota again, it ends `blocked` with that reason while the seat still pauses.
+A run whose time budget runs out keeps the timeout promise instead: if it left changes, it ends `incomplete` and publishes what passed `verify`, asks for no retry and pauses no seat, whatever its final provider failure, transient, a used-up quota or a rejected sign-in; the seat then pauses on its next quota stop.
+Only without changes does it end in that failure, retried when transient or quota.
 Each scheduled retry keeps a place in the queue: new requests are refused while queued requests and scheduled retries together reach the queue's limit, so a scheduled retry always finds room.
 A run that ends while the queue is full cannot schedule its retry and ends `blocked` with that reason, like any retry beyond its budget.
 A person who started the run gets no reply until the final result.

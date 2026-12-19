@@ -91,6 +91,58 @@ function execute(executable, args, env, filter) {
   });
   child.stdout.on('end', () => { if (parts.length) emit(Buffer.concat(parts)); });
 }
+// Provider failures leave the container only as a fixed class: transient | quota | auth | other.
+// Quota first: a 429 that names a used-up quota or limit is no passing rate limit.
+const quotaText = /insufficient_quota|quota exceeded|billing|usage limit|hit your (?:\w+ )?limit|out of credits|spend cap|spend limit/i;
+// A transient class costs retry runs, so a status code counts only where a message leads with
+// one or names it as a status, never as any number in the text.
+const transientText = /^\s*(?:429|5\d\d)\b|status(?: code)?:? (?:429|5\d\d)\b|rate.?limit|overloaded|timeout|timed out|econnreset|connection reset|stream disconnected|reconnecting|upstream|temporarily unavailable|server error/i;
+function textFailure(text) {
+  if (typeof text !== 'string') return 'other';
+  if (quotaText.test(text)) return 'quota';
+  return transientText.test(text) ? 'transient' : 'other';
+}
+// Codex reports refused or unrefreshable sign-ins only as text.
+const codexAuthText = /unauthorized|sign in again|refresh token|access token/i;
+// Messages of codex-rs 0.179.0 `protocol/src/error.rs` that a later attempt can outlive.
+const codexTransientText = /rate limit exceeded|at capacity|capacity (?:is )?unavailable|high demand|reading the server response|connection failed|stream disconnected|request timed out|overloaded|upstream|temporarily unavailable|server error|econnreset|connection reset/i;
+// HTTP failures lead with their status ("unexpected status 503 …: <provider body>", "exceeded retry
+// limit, last status: 429 …"); then that status decides, never words in the provider body. Other
+// messages are matched whole, so a provider sentence embedded in one can still pick a class; so can
+// a provider's `user_message`, which Codex shows instead of the status line (as for
+// STRONG_SESSION_REQUIRED rejections).
+function codexFailure(text) {
+  if (typeof text !== 'string') return 'other';
+  // "Reconnecting... n/m (<error>)" and "Reconnecting... waiting for network (<error>)" notices.
+  if (/^Reconnecting\.\.\./.test(text)) return 'transient';
+  // A filtered response reads "stream disconnected" too, but a fresh run meets the same filter.
+  if (/reason: content_filter/.test(text)) return 'other';
+  const status = /\b(?:unexpected status|last status:) (\d{3})\b/.exec(text)?.[1];
+  if (status) return status === '401' ? 'auth' : status === '429' || status.startsWith('5') ? 'transient' : 'other';
+  if (codexAuthText.test(text)) return 'auth';
+  if (quotaText.test(text)) return 'quota';
+  return codexTransientText.test(text) ? 'transient' : 'other';
+}
+// Claude Code's subscription limit notices, beside the shared quota words. Not "context limit
+// reached", which a fresh run meets again.
+const claudeLimitText = /5-hour limit|weekly limit|(?<!context )limit reached/i;
+// Claude Code's own API error fields first, then its usage-limit notices; undefined if neither.
+function claudeFailure(record, text) {
+  if (quotaText.test(text) || claudeLimitText.test(text)) return 'quota';
+  const kind = typeof record.api_error_type === 'string' ? record.api_error_type : record.error?.type;
+  const status = record.api_error_status;
+  if (kind === 'authentication_error' || record.error === 'authentication_failed' || status === 401) return 'auth';
+  const rateLimited = kind === 'rate_limit_error' || record.error === 'rate_limit' || status === 429;
+  // A rate limit while Claude reports its subscription window rejected is that window's limit.
+  if (rateLimited && claudeResetAt !== undefined) return 'quota';
+  if (rateLimited || ['overloaded_error', 'api_error'].includes(kind) || record.error === 'server_error'
+    || (Number.isInteger(status) && status >= 500 && status <= 599)) return 'transient';
+  return undefined;
+}
+// Class of the latest assistant API error; a later ordinary answer clears it.
+let claudeError;
+// Reset of a rejected subscription window, Unix seconds, only from Claude's structured event.
+let claudeResetAt;
 // Only explicit reports carry public prose. Never forward tool output, prompts or
 // intermediate text to the host just to count tools or attribute a model.
 function claudeRecord(line) {
@@ -98,8 +150,21 @@ function claudeRecord(line) {
   try { record = JSON.parse(line); } catch { return line; }
   if (!record || typeof record.type !== 'string') return line;
   const { type, message, subtype, is_error, structured_output, modelUsage } = record;
+  if (type === 'rate_limit_event') {
+    const info = record.rate_limit_info;
+    claudeResetAt = info?.status === 'rejected' && Number.isSafeInteger(info.resetsAt) && info.resetsAt > 0 ? info.resetsAt : undefined;
+    return undefined;
+  }
   if (type === 'result') {
-    return JSON.stringify({ type, subtype, is_error, structured_output, modelUsage, result: '' });
+    const failure = is_error !== false || subtype !== 'success'
+      ? claudeFailure(record, typeof record.result === 'string' ? record.result : '') ?? claudeError ?? 'other' : undefined;
+    return JSON.stringify({ type, subtype, is_error, structured_output, modelUsage, result: '', failure,
+      resume_at: failure === 'quota' ? claudeResetAt : undefined });
+  }
+  if (type === 'assistant') {
+    const text = Array.isArray(message?.content) ? message.content.map(block => typeof block?.text === 'string' ? block.text : '').join('\n') : '';
+    const apiError = record.error !== undefined || record.api_error_status !== undefined || record.api_error_type !== undefined;
+    claudeError = apiError ? claudeFailure(record, text) ?? 'other' : undefined;
   }
   if (type === 'assistant' || type === 'user') {
     const content = Array.isArray(message?.content) ? message.content.map(block => ({
@@ -109,6 +174,8 @@ function claudeRecord(line) {
   }
 }
 
+// Class of Pi's final error after its automatic retries gave up; cleared when a retry recovers.
+let piRetryFailure;
 function piRecord(line) {
   let record;
   try { record = JSON.parse(line); } catch { return line; }
@@ -116,15 +183,20 @@ function piRecord(line) {
   const { type, message, toolCallId, toolName } = record;
   if (type === 'message_end' && message?.role === 'assistant') {
     const content = Array.isArray(message.content) ? message.content.filter(block => block?.type === 'text').map(() => ({ type: 'text' })) : [];
-    return JSON.stringify({ type, message: { role: 'assistant', model: message.model, responseModel: message.responseModel, stopReason: message.stopReason, content } });
+    const failure = message.stopReason === 'error' ? textFailure(message.errorMessage) : undefined;
+    return JSON.stringify({ type, message: { role: 'assistant', model: message.model, responseModel: message.responseModel, stopReason: message.stopReason, content }, failure });
+  }
+  if (type === 'auto_retry_end') {
+    piRetryFailure = record.success === false ? textFailure(record.finalError) : undefined;
+    return undefined;
   }
   if (type === 'tool_execution_start') return JSON.stringify({ type, toolCallId, toolName, args: toolName === 'golem_report' ? record.args : undefined });
   if (type === 'tool_execution_end') return JSON.stringify({ type, toolCallId, toolName, isError: record.isError });
-  if (type === 'agent_settled') return JSON.stringify({ type, aborted: record.aborted });
+  if (type === 'agent_settled') return JSON.stringify({ type, aborted: record.aborted, failure: piRetryFailure });
   return undefined;
 }
 // Codex's JSONL repeats command output and file changes. Keep only what the runner judges:
-// thread and turn lifecycle, failures, agent messages and non-fatal notices.
+// thread and turn lifecycle, failure classes, agent messages and the model of a reroute notice.
 // Session hints record tool categories without command IO or arguments.
 // Malformed lines pass unchanged so the runner fails closed.
 function codexRecord(line) {
@@ -133,10 +205,16 @@ function codexRecord(line) {
   if (record === null || typeof record !== 'object' || Array.isArray(record)) return line;
   const { type, item } = record;
   if (type === 'thread.started' || type === 'turn.started' || type === 'turn.completed') return JSON.stringify({ type });
-  if (type === 'turn.failed') return JSON.stringify({ type, error: { message: record.error?.message } });
-  if (type === 'error') return JSON.stringify({ type, message: record.message });
+  if (type === 'turn.failed') return JSON.stringify({ type, failure: codexFailure(record.error?.message) });
+  // "Reconnecting... n/5 (...)" notices; the class tells the runner a reconnect was under way.
+  if (type === 'error') return JSON.stringify({ type, failure: codexFailure(record.message) });
   if (type === 'item.completed' && item?.type === 'agent_message') return JSON.stringify({ type, item: { id: item.id, type: item.type, text: item.text } });
-  if (type === 'item.completed' && item?.type === 'error') return JSON.stringify({ type, item: { id: item.id, type: item.type, message: item.message } });
+  if (type === 'item.completed' && item?.type === 'error') {
+    // "model rerouted: <from> -> <to> (<reason>)" changes attribution; only a model-shaped <to>
+    // leaves, nothing else of a notice.
+    const rerouted = typeof item.message === 'string' ? /^model rerouted: [^\n]*? -> ([A-Za-z0-9._-]{1,128})(?: \(|$)/.exec(item.message)?.[1] : undefined;
+    return JSON.stringify({ type, item: { id: item.id, type: item.type, rerouted } });
+  }
   if ((type === 'item.started' || type === 'item.completed') &&
       ['command_execution', 'file_change', 'mcp_tool_call', 'web_search'].includes(item?.type)) {
     const finished = type === 'item.completed';
@@ -155,6 +233,11 @@ function harnessEntry(entry, args, env, filter) {
   fs.closeSync(fd);
   const javascript = magic.subarray(0, count).toString().startsWith('#!') && magic.subarray(0, count).toString().split('\n')[0].includes('node');
   execute(javascript ? '/usr/local/bin/node' : entry, javascript ? [entry, ...args] : args, env, filter);
+}
+// Tests load the record filters without starting a harness.
+if (require.main !== module) {
+  module.exports = { claudeRecord, piRecord, codexRecord };
+  return;
 }
 const args = process.argv.slice(2);
 if (args[0] === '--prepare-target') {

@@ -335,7 +335,7 @@ fn queue_signs_exact_bytes_normalizes_pem_and_requires_explicit_grant() {
         assert!(validate_queue_response("bind", &value).is_err());
     }
     for action in ["stop", "enqueue", "", "complete "] {
-        assert!(queue_body(&request(), "99", "1", action, 1000).is_err());
+        assert!(queue_body(&request(), "99", "1", action, None, 1000).is_err());
     }
     for (run, attempt) in [
         ("", "1"),
@@ -344,10 +344,10 @@ fn queue_signs_exact_bytes_normalizes_pem_and_requires_explicit_grant() {
         ("-1", "1"),
         ("9007199254740992", "1"),
     ] {
-        assert!(queue_body(&request(), run, attempt, "bind", 1000).is_err());
+        assert!(queue_body(&request(), run, attempt, "bind", None, 1000).is_err());
     }
     let body: Value =
-        serde_json::from_slice(&queue_body(&request(), "99", "1", "complete", 1000).unwrap())
+        serde_json::from_slice(&queue_body(&request(), "99", "1", "complete", None, 1000).unwrap())
             .unwrap();
     assert_eq!(body["request_id"], request().delivery_id);
     assert_eq!(body["generation"], request().queue_generation.unwrap());
@@ -577,6 +577,7 @@ fn queue_body_serializes_run_id_and_attempt_as_json_numbers_within_safe_integer(
             &run_id.to_string(),
             &expected_attempt.to_string(),
             action,
+            None,
             1_700_000_000_000u128,
         )
         .unwrap();
@@ -615,7 +616,15 @@ fn queue_body_serializes_run_id_and_attempt_as_json_numbers_within_safe_integer(
     // Reject run_id that exceeds safe integer.
     let too_large = (9_007_199_254_740_992u64).to_string();
     assert!(
-        queue_body(&request, &too_large, "1", "bind", 1_700_000_000_000u128).is_err(),
+        queue_body(
+            &request,
+            &too_large,
+            "1",
+            "bind",
+            None,
+            1_700_000_000_000u128
+        )
+        .is_err(),
         "run_id exceeding 2^53-1 must be rejected"
     );
 }
@@ -751,7 +760,38 @@ fn completed(outcome: &str, model: &str) -> golem_runner::CompletedCheck {
         outcome: outcome.into(),
         model: model.into(),
         link: None,
+        at: None,
     }
+}
+
+#[tokio::test]
+async fn retrying_dashboard_result_names_when_the_fresh_run_is_due() {
+    let request = request();
+    let body = dashboard_body();
+    let (github, seen) = server(vec![
+        (200, json!([dashboard(&body)])),
+        (200, dashboard(&body)),
+        (200, json!({})),
+    ]);
+    let mut retrying = completed("retrying", "unobserved");
+    retrying.at = Some("2026-11-20T10:25Z".into());
+    assert_eq!(
+        github
+            .update_dashboard(&request, "token", &retrying, "7", &OutputGuard::default())
+            .await,
+        "updated"
+    );
+    let patched = seen.join().unwrap()[2].1["body"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        patched.contains("retrying at 2026-11-20 10:25 UTC"),
+        "{patched}"
+    );
+    let results = router::parse_last_results(&patched);
+    assert_eq!(results[0].1.outcome, "retrying");
+    assert_eq!(results[0].1.at, "2026-11-20T10:25Z");
 }
 
 #[tokio::test]

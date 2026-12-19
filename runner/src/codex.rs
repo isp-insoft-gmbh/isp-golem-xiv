@@ -403,25 +403,13 @@ pub(super) struct Stream {
     threads: usize,
     turns: usize,
     completed: usize,
-    failed: bool,
-    sign_in_rejected: bool,
+    /// Fixed reason of the last `turn.failed`; Codex is judged by its final outcome.
+    failure: Option<&'static str>,
+    /// The last relevant record was a reconnect notice, a top-level `error`.
+    reconnecting: bool,
     after_completion: bool,
     last_message: Option<String>,
     rerouted: Option<String>,
-}
-
-// Codex reports refused or unrefreshable sign-ins only as text.
-fn sign_in_rejected(message: &str) -> bool {
-    let message = message.to_ascii_lowercase();
-    [
-        "401",
-        "unauthorized",
-        "sign in again",
-        "refresh token",
-        "access token",
-    ]
-    .iter()
-    .any(|needle| message.contains(needle))
 }
 
 impl Stream {
@@ -447,19 +435,19 @@ impl Stream {
         ) {
             return Ok(());
         }
+        // A late notice after completion still poisons the turn.
         self.after_completion |= self.completed > 0;
+        // The agent container passes only a fixed class of Codex's error text.
+        let failure =
+            crate::failure_reason(value.get("failure").and_then(serde_json::Value::as_str));
+        self.reconnecting = kind == "error" && failure == Some(crate::PROVIDER_UNAVAILABLE);
         match kind.as_str() {
             "thread.started" => self.threads += 1,
             "turn.started" => self.turns += 1,
             "turn.completed" => self.completed += 1,
-            "turn.failed" | "error" => {
-                self.failed = true;
-                let message = value
-                    .pointer("/error/message")
-                    .or_else(|| value.get("message"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default();
-                self.sign_in_rejected |= sign_in_rejected(message);
+            // "Reconnecting... n/5" notices are not failures; only the turn's end decides.
+            "turn.failed" => {
+                self.failure = Some(failure.unwrap_or("harness did not complete successfully"));
             }
             "item.started" | "item.updated" | "item.completed" => {
                 let item = value
@@ -473,15 +461,11 @@ impl Stream {
                     Some("agent_message") => {
                         self.last_message = Some(text(item, "text").ok_or("invalid harness item")?);
                     }
-                    // Non-fatal notices; only a model reroute changes attribution.
+                    // Non-fatal notices; only a model reroute, as the container read it,
+                    // changes attribution.
                     Some("error") => {
-                        if let Some(rerouted) = text(item, "message")
-                            .as_deref()
-                            .and_then(|message| message.strip_prefix("model rerouted: "))
-                            .and_then(|rest| rest.split_once(" -> "))
-                            .map(|(_, to)| to.split_once(" (").map_or(to, |(model, _)| model))
-                        {
-                            self.rerouted = Some(rerouted.to_owned());
+                        if let Some(rerouted) = text(item, "rerouted") {
+                            self.rerouted = Some(rerouted);
                         }
                     }
                     Some(_) => {}
@@ -493,9 +477,14 @@ impl Stream {
         Ok(())
     }
 
+    /// The last relevant record was a reconnect notice.
+    pub(super) fn reconnecting(&self) -> bool {
+        self.reconnecting
+    }
+
     /// Codex never reports the model it used; this is the requested one or `default`,
     /// unless Codex announced a reroute.
-    fn model(&self, requested: Option<&str>) -> Result<String> {
+    pub(super) fn model(&self, requested: Option<&str>) -> Result<String> {
         let model = self.rerouted.as_deref().or(requested).unwrap_or("default");
         if !valid_model(model) {
             return Err("invalid observed model");
@@ -506,12 +495,8 @@ impl Stream {
     /// One thread, one turn completed last, no failure, and its final agent message is the
     /// strictly typed answer. Interim agent messages are normal; only the last one counts.
     fn completed(self, guard: &OutputGuard, requested: Option<&str>) -> Result<AgentOutput> {
-        if self.failed {
-            return Err(if self.sign_in_rejected {
-                "seat sign-in rejected by provider; register the seat again"
-            } else {
-                "harness did not complete successfully"
-            });
+        if let Some(failure) = self.failure {
+            return Err(failure);
         }
         if self.threads != 1 || self.turns != 1 || self.completed != 1 || self.after_completion {
             return Err("harness did not complete successfully");
@@ -542,7 +527,8 @@ impl Stream {
         requested: Option<&str>,
         timed_out: bool,
     ) -> Result<AgentOutput> {
-        if timed_out && self.completed == 0 && !self.failed {
+        // Out of time is incomplete even while reconnecting: verified partial work still counts.
+        if timed_out && self.completed == 0 && self.failure.is_none() {
             return crate::incomplete(self.model(requested)?, guard);
         }
         self.completed(guard, requested)

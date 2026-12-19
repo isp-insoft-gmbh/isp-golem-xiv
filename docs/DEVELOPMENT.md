@@ -165,8 +165,11 @@ The Durable Object answers `enqueue`, `bind`, `complete`, `stop` and `tick`; the
 The coordinator records the Actions run ID returned by dispatch so it can reconcile startup failures even when the runner never calls back.
 The runner binds before any agent access and sends `complete` only after agent and verifier containers are destroyed and publication is done; reconciliation then writes the run's `golem-admin/<id>` audit and retires the row with a `golem-terminal/<id>` receipt.
 
-A granted bind answers `{state: "granted", retries_left, quota_resumable}`: the transient retries left (0 to 2) and whether a quota stop would still resume once, so the runner knows before agent work whether to hold back a final reply.
-Without `retry_at` in the `complete` answer the runner posts the normal final reply.
+A granted bind answers `{state: "granted", retries_left, quota_resumable}`: the transient retries left (0 to 2) and whether a quota stop would still resume once.
+The runner does not read them: it sends `retry` after every transient or quota failure that published nothing, so the coordinator alone decides, and a refused quota stop still pauses the seat.
+Without `retry_at` in the `complete` answer the check has one writer, the coordinator: a stopped row's check is already `stopped`, which the runner reads back and then neither labels nor answers; otherwise maintenance closes the refused retry's check, and the runner only adds the `blocked` label and the reply with its fixed reason.
+A quota `resume_at` comes from the agent's own stream, so the runner caps it at five hours from now and omits a past one, leaving the coordinator's hour.
+A run out of time with a final transient, quota or sign-in failure, or while Codex reconnects, is judged `incomplete` and publishes its verified work without a retry or a seat pause; only when the agent left no candidate changes does it end in that failure, sending `retry` for a transient or quota one.
 A `complete` may carry `retry: {class: "transient", after_s?}` or `retry: {class: "quota", resume_at?}`; `after_s` and `resume_at` (Unix seconds, not milliseconds) are positive integers, and any other shape, including 0, answers 400 without a journal write; the field itself attests that nothing was published, since `publication_complete` only says publication attempts ended.
 Only the first completion of a `bound` row is honoured: a replay, a `stop_requested` row, an operator release or a row reconciliation already ended never retries, and the answer stays `{state: "terminal"}`, with `retry_at` when a retry is pending.
 The two budgets are separate: at most two transient retries and one quota resumption per original request, so at most four runs.

@@ -196,7 +196,7 @@ async fn linux_provider_writable_disposition_with_mock_publication() {
             let execution = sandbox::run_writable(&workspace, &name, sandbox::Credential::Token(&token), ("claude", None), &prompt, 180, None)
                 .await.map_err(|_| "agent destruction unconfirmed")?.map_err(|_| "agent execution failed")?;
             if execution.timed_out { return Err("agent exceeded case budget"); }
-            let output = execution.finish(None, &guard)
+            let output = execution.finish(None, &guard).0
                 .map_err(|_| "writable provider protocol failed")?;
             if output.model == "unobserved" { return Err("observed model required"); }
             let protected = std::fs::read(workspace.join(".golems/hello.md")).map_err(|_| "protected fixture missing")? == definition.as_bytes();
@@ -461,7 +461,8 @@ async fn dashboard_runs_answer_the_ticker_in_the_dashboard_without_a_comment() {
         Some(golem_runner::CompletedCheck {
             outcome: "replied".into(),
             model: "observed-model".into(),
-            link: None
+            link: None,
+            at: None,
         }),
         "the final check hands its outcome to the dashboard update"
     );
@@ -1152,10 +1153,443 @@ async fn safe_writable_errors_attempt_feedback_and_check_and_require_both_for_co
         assert!(!summary.contains("requested-but-unobserved"));
         for proofs in [(false, true), (true, false), (false, false)] {
             assert_eq!(
-                context.complete(proofs.0, proofs.1).await,
+                context.complete(proofs.0, proofs.1, None).await,
                 Err("queue completion requires destruction and publication proofs")
             );
         }
+    }
+}
+
+#[test]
+fn every_transient_or_quota_failure_asks_and_the_coordinator_owns_the_budget() {
+    use golem_runner::{PROVIDER_UNAVAILABLE, SIGN_IN_REJECTED, USAGE_LIMIT};
+    let now = 1_800_000_000;
+    assert_eq!(
+        retry_request(PROVIDER_UNAVAILABLE, Some(now + 60), now),
+        Some(json!({"class":"transient"})),
+        "a reset belongs to quota only"
+    );
+    assert_eq!(
+        retry_request(USAGE_LIMIT, Some(now + 3600), now),
+        Some(json!({"class":"quota", "resume_at": now + 3600}))
+    );
+    // The reset comes from the agent's own stream: at most five hours, never a past one.
+    assert_eq!(
+        retry_request(USAGE_LIMIT, Some(now + 7 * 86_400), now),
+        Some(json!({"class":"quota", "resume_at": now + 5 * 3600}))
+    );
+    for reset in [None, Some(now), Some(now - 60)] {
+        assert_eq!(
+            retry_request(USAGE_LIMIT, reset, now),
+            Some(json!({"class":"quota"})),
+            "{reset:?}: the coordinator's hour applies"
+        );
+    }
+    for error in [
+        SIGN_IN_REJECTED,
+        "harness did not complete successfully",
+        "verification exceeded its 20-minute budget",
+    ] {
+        assert_eq!(retry_request(error, None, now), None, "{error}");
+    }
+}
+
+fn mention_request() -> DispatchV1 {
+    let mut request = request();
+    request.version = 2;
+    request.trigger = Some("mention".into());
+    request
+}
+
+fn board(request: &DispatchV1) -> Value {
+    json!({
+        "number": 12, "title": router::DASHBOARD_TITLE, "user": {"login": router::BOT},
+        "body": router::dashboard_body(&request.repository, &[router::parse_golem("hello", "---\n---\nHi.")], None, &[])
+    })
+}
+
+/// A retry's whole publication after confirmed destruction: the neutral check, then
+/// `complete` through `answer`, then what follows it. Returns the requests GitHub saw and
+/// the retry `complete` carried.
+async fn retried(
+    request: &DispatchV1,
+    error: &'static str,
+    responses: Vec<(u16, Value)>,
+    answer: Result<Option<String>>,
+) -> (Result<()>, Vec<ObservedRequest>, Option<Value>) {
+    let mut all = vec![(200, json!({}))];
+    all.extend(responses);
+    let (github, observed) = server(all);
+    let context = RunContext {
+        github: &github,
+        request,
+        private_key: "unused",
+        run_id: "99",
+        attempt: "1",
+    };
+    let guard = OutputGuard::default();
+    let retry = retry_request(error, None, 0).map(|retry| (error, retry));
+    let outcome = context.report_retrying("token", error, &guard).await;
+    let sent = std::cell::RefCell::new(None);
+    let result = context
+        .release(
+            "token",
+            outcome,
+            retry,
+            &guard,
+            async |retry: Option<&Value>| {
+                // The neutral check is complete before the coordinator hears of the retry.
+                assert_eq!(
+                    request
+                        .published
+                        .borrow()
+                        .as_ref()
+                        .map(|check| check.outcome.as_str()),
+                    Some("retrying")
+                );
+                *sent.borrow_mut() = retry.cloned();
+                answer
+            },
+        )
+        .await;
+    (result, observed.join().unwrap().unwrap(), sent.into_inner())
+}
+
+#[tokio::test]
+async fn granted_retry_checks_retrying_then_completes_then_dates_the_dashboard() {
+    for (error, class) in [
+        (golem_runner::PROVIDER_UNAVAILABLE, "transient"),
+        (golem_runner::USAGE_LIMIT, "quota"),
+    ] {
+        let request = mention_request();
+        let board = board(&request);
+        let (result, observed, sent) = retried(
+            &request,
+            error,
+            vec![(200, json!([board])), (200, board), (200, json!({}))],
+            Ok(Some("2026-11-20T10:25Z".into())),
+        )
+        .await;
+        assert_eq!(result, Err(error));
+        assert_eq!(sent, Some(json!({"class": class})));
+        let lines: Vec<_> = observed.iter().map(|(line, _)| line.as_str()).collect();
+        assert!(lines[0].starts_with("PATCH ") && lines[0].contains("/check-runs/55 "));
+        assert_eq!(observed[0].1["conclusion"], "neutral");
+        let summary = observed[0].1["output"]["summary"].as_str().unwrap();
+        assert!(summary.starts_with("outcome: retrying\nseat: member/anthropic\nharness: claude\nmodel: unobserved\nbudget: 60s\nlog: https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/99"), "{summary}");
+        assert!(summary.ends_with(&format!("\nreason: {error}")));
+        // No label lookup and no reply: the fresh run answers the person.
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(lines[1].starts_with("GET ") && lines[1].contains("/issues?state=open"));
+        assert!(lines[3].starts_with("PATCH ") && lines[3].contains("/issues/12 "));
+        let patched = observed[3].1["body"].as_str().unwrap();
+        assert!(
+            patched.contains("retrying at 2026-11-20 10:25 UTC"),
+            "{patched}"
+        );
+    }
+}
+
+// The coordinator refuses when the transient retries are used up, the quota was already
+// resumed once (it still pauses the seat) or the queue is full; its answer then lacks `retry_at`.
+#[tokio::test]
+async fn refused_retry_leaves_the_check_to_the_coordinator_and_replies_blocked() {
+    for error in [
+        golem_runner::PROVIDER_UNAVAILABLE,
+        golem_runner::USAGE_LIMIT,
+    ] {
+        let request = mention_request();
+        let board = board(&request);
+        let (result, observed, _) = retried(
+            &request,
+            error,
+            vec![
+                (
+                    200,
+                    json!({"id":55, "status":"completed", "conclusion":"neutral"}),
+                ),
+                (200, json!([])),
+                (201, json!({})),
+                (200, json!([board])),
+                (200, board),
+                (200, json!({})),
+            ],
+            Ok(None),
+        )
+        .await;
+        assert_eq!(result, Err(error));
+        let lines: Vec<_> = observed.iter().map(|(line, _)| line.as_str()).collect();
+        assert!(lines[1].starts_with("GET ") && lines[1].contains("/check-runs/55 "));
+        assert!(lines[2].contains("/pulls?"), "the blocked label is applied");
+        assert!(lines[3].starts_with("POST ") && lines[3].contains("/issues/7/comments "));
+        assert_eq!(
+            observed[3].1["body"],
+            format!(
+                "<!-- isp-golem-xiv kind=reply golem=hello -->\n\nRun blocked: {error}. Inspect the private Actions run for status."
+            )
+        );
+        // One writer per check state: the coordinator's maintenance closes it as blocked.
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("PATCH ") && line.contains("/check-runs/"))
+                .count(),
+            1,
+            "{lines:?}"
+        );
+        let patched = observed[6].1["body"].as_str().unwrap();
+        assert!(patched.contains("[blocked: see check]"), "{patched}");
+    }
+}
+
+#[tokio::test]
+async fn stopped_run_gets_neither_blocked_label_nor_reply_after_its_retry_request() {
+    let request = mention_request();
+    let board = board(&request);
+    let (result, observed, _) = retried(
+        &request,
+        golem_runner::PROVIDER_UNAVAILABLE,
+        vec![
+            (
+                200,
+                json!({"id":55, "status":"completed", "conclusion":"cancelled"}),
+            ),
+            (200, json!([board])),
+            (200, board),
+            (200, json!({})),
+        ],
+        Ok(None),
+    )
+    .await;
+    assert_eq!(result, Err(golem_runner::PROVIDER_UNAVAILABLE));
+    let lines: Vec<_> = observed.iter().map(|(line, _)| line.as_str()).collect();
+    assert_eq!(lines.len(), 5, "{lines:?}");
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.contains("/pulls?") || line.contains("/comments"))
+    );
+    assert!(
+        observed[4].1["body"]
+            .as_str()
+            .unwrap()
+            .contains("outcome=stopped")
+    );
+}
+
+#[tokio::test]
+async fn failed_completion_after_a_retrying_check_answers_nobody() {
+    let request = mention_request();
+    let (result, observed, _) = retried(
+        &request,
+        golem_runner::PROVIDER_UNAVAILABLE,
+        vec![],
+        Err("queue server error"),
+    )
+    .await;
+    assert_eq!(result, Err("queue server error"));
+    assert_eq!(observed.len(), 1, "only the retrying check");
+}
+
+/// Filtered streams of runs out of time while the provider failed, with the failure each names.
+fn deadline_streams() -> [(&'static str, &'static [u8], &'static str); 7] {
+    [
+        // Codex 0.179 still reconnecting at the deadline.
+        (
+            "codex",
+            b"{\"type\":\"thread.started\"}\n{\"type\":\"turn.started\"}\n{\"type\":\"error\",\"failure\":\"transient\"}\n",
+            golem_runner::PROVIDER_UNAVAILABLE,
+        ),
+        // Final failure records as the budget ran out.
+        (
+            "codex",
+            b"{\"type\":\"thread.started\"}\n{\"type\":\"turn.started\"}\n{\"type\":\"turn.failed\",\"failure\":\"transient\"}\n",
+            golem_runner::PROVIDER_UNAVAILABLE,
+        ),
+        (
+            "claude",
+            b"{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"\",\"failure\":\"transient\",\"modelUsage\":{\"claude-observed\":{}}}\n",
+            golem_runner::PROVIDER_UNAVAILABLE,
+        ),
+        (
+            "pi",
+            b"{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"model\":\"pi-observed\",\"stopReason\":\"error\",\"content\":[]},\"failure\":\"transient\"}\n{\"type\":\"agent_settled\",\"aborted\":false}\n",
+            golem_runner::PROVIDER_UNAVAILABLE,
+        ),
+        (
+            "codex",
+            b"{\"type\":\"thread.started\"}\n{\"type\":\"turn.started\"}\n{\"type\":\"turn.failed\",\"failure\":\"quota\"}\n",
+            golem_runner::USAGE_LIMIT,
+        ),
+        // Claude's final result named the usage limit and its structured reset.
+        (
+            "claude",
+            b"{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"\",\"failure\":\"quota\",\"resume_at\":1900000000,\"modelUsage\":{\"claude-observed\":{}}}\n",
+            golem_runner::USAGE_LIMIT,
+        ),
+        (
+            "codex",
+            b"{\"type\":\"thread.started\"}\n{\"type\":\"turn.started\"}\n{\"type\":\"turn.failed\",\"failure\":\"auth\"}\n",
+            golem_runner::SIGN_IN_REJECTED,
+        ),
+    ]
+}
+
+#[test]
+fn out_of_time_provider_failures_end_in_failure_only_without_candidate_changes() {
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("file.txt");
+    std::fs::write(&file, "original").unwrap();
+    let before = golem_runner::changes::scan(workspace.path()).unwrap();
+    let guard = OutputGuard::default();
+    let now = 1_899_990_000;
+    let request = mention_request();
+    let (github, _) = server(vec![]);
+    let context = RunContext {
+        github: &github,
+        request: &request,
+        private_key: "unused",
+        run_id: "99",
+        attempt: "1",
+    };
+    for (harness, bytes, failure) in deadline_streams() {
+        // Nothing could publish: the run ends in its failure, which the coordinator retries or
+        // pauses the seat for; a sign-in failure is never retried and blocks as usual.
+        let execution = sandbox::Execution::from_stream(harness, bytes, true);
+        assert_eq!(
+            context.agent_output(execution, workspace.path(), &before, &guard),
+            Err(failure),
+            "{harness}"
+        );
+        let expected = match failure {
+            golem_runner::USAGE_LIMIT => Some(match request.resume_at.get() {
+                Some(at) => json!({"class":"quota", "resume_at": at}),
+                None => json!({"class":"quota"}),
+            }),
+            golem_runner::PROVIDER_UNAVAILABLE => Some(json!({"class":"transient"})),
+            _ => None,
+        };
+        assert_eq!(
+            retry_request(failure, request.resume_at.get(), now),
+            expected,
+            "{harness}: {failure}"
+        );
+        // Partial work takes the incomplete path, without retry or seat pause.
+        std::fs::write(&file, "partial work").unwrap();
+        let execution = sandbox::Execution::from_stream(harness, bytes, true);
+        let output = context
+            .agent_output(execution, workspace.path(), &before, &guard)
+            .unwrap();
+        assert_eq!(
+            (output.text.as_str(), output.disposition),
+            ("Budget exhausted before a final answer was observed.", None),
+            "{harness}: {failure}"
+        );
+        std::fs::write(&file, "original").unwrap();
+    }
+    // The Claude quota stop keeps its structured reset for the seat pause.
+    let execution = sandbox::Execution::from_stream("claude", deadline_streams()[5].1, true);
+    assert_eq!(
+        context.agent_output(execution, workspace.path(), &before, &guard),
+        Err(golem_runner::USAGE_LIMIT)
+    );
+    assert_eq!(request.resume_at.get(), Some(1_900_000_000));
+    // A plain timeout stays incomplete, changes or not.
+    let plain = b"{\"type\":\"thread.started\"}\n{\"type\":\"turn.started\"}\n";
+    let execution = sandbox::Execution::from_stream("codex", plain, true);
+    assert!(
+        context
+            .agent_output(execution, workspace.path(), &before, &guard)
+            .is_ok()
+    );
+    // Without an observed model there is no incomplete result, and no deadline stop either.
+    let mut stream = golem_runner::HarnessStream::new("claude");
+    stream.feed(b"{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"\",\"failure\":\"quota\",\"resume_at\":1900000000,\"modelUsage\":{\"bad model\":{}}}\n");
+    assert_eq!(
+        stream.finish_with_provider(None, true, &guard),
+        (
+            Err("invalid observed model"),
+            golem_runner::ProviderStop::default()
+        )
+    );
+}
+
+#[tokio::test]
+async fn out_of_time_provider_failures_with_changes_publish_incomplete() {
+    for (harness, bytes, failure) in deadline_streams() {
+        let mut request = mention_request();
+        if harness == "codex" {
+            request.provider = "openai-codex".into();
+            request.harness = "codex".into();
+        }
+        let guard = OutputGuard::default();
+        let mut stream = golem_runner::HarnessStream::new(harness);
+        stream.feed(bytes);
+        let (output, stop) = stream.finish_with_provider(None, true, &guard);
+        assert_eq!(stop.at_deadline, Some(failure));
+        let (github, observed) = server(vec![
+            (200, json!({"default_branch":"trunk"})),
+            (404, json!({})),
+            (200, json!([])),
+            (200, json!({"tree":{"sha":"b".repeat(40)}})),
+            (201, json!({"sha":"c".repeat(40)})),
+            (201, json!({"sha":"d".repeat(40)})),
+            (201, json!({"sha":"e".repeat(40)})),
+            (404, json!({})),
+            (201, json!({})),
+            (
+                201,
+                json!({"number":43,"base":{"repo":{"id":request.repository_id,"full_name":request.repository}}}),
+            ),
+            (201, json!({})),
+            (200, json!({})),
+        ]);
+        let context = RunContext {
+            github: &github,
+            request: &request,
+            private_key: "unused",
+            run_id: "99",
+            attempt: "1",
+        };
+        // An `Ok` result never reaches `retry_request`: no retry and no seat pause.
+        context
+            .publish_writable(
+                "test-write-token",
+                Ok(WritableResult {
+                    base_sha: request.head_sha.clone(),
+                    changes: Ok(vec![golem_runner::changes::Change {
+                        path: "file.txt".into(),
+                        file: Some(golem_runner::changes::FileState {
+                            bytes: b"partial change".to_vec(),
+                            executable: false,
+                            link: false,
+                        }),
+                    }]),
+                    output: output.unwrap(),
+                    timed_out: true,
+                }),
+                &guard,
+                &mut None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let observed = observed.join().unwrap().unwrap();
+        assert_eq!(observed[6].1["message"], "golem/hello: incomplete run");
+        assert!(
+            observed[10].1["body"]
+                .as_str()
+                .unwrap()
+                .contains("Run incomplete"),
+            "{failure}"
+        );
+        assert_eq!(observed[11].1["conclusion"], "neutral");
+        assert!(
+            observed[11].1["output"]["summary"]
+                .as_str()
+                .unwrap()
+                .contains("outcome: incomplete")
+        );
     }
 }
 

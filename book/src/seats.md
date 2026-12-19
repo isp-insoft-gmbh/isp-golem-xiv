@@ -13,6 +13,15 @@ API keys are not supported.
 | Event caused by an organization member | The member’s seat if available, otherwise the golem owner’s. |
 | Schedule, bot or CI event | The golem owner’s. |
 
+## Usage limits
+
+When a run hits your subscription's usage limit, your seat pauses until the provider's reset, at most five hours, or for an hour when the reset is unknown.
+Only Claude reports its reset in a form golems read; Codex and Pi runs pause the seat for the hour.
+The run resumes once after the reset; runs already queued on your seat wait.
+New runs on your seat are refused meanwhile with `seat paused until <UTC time>`.
+If the resumed run hits the limit again, it ends `blocked`, the reply says `seat usage limit reached`, and your seat pauses again until the next reset.
+A run that hits the limit just as its time runs out ends `incomplete` and publishes its verified work instead, if it left any; your seat then pauses on its next limit hit.
+
 ## Which provider runs
 
 Provider, harness and model are preferences.
