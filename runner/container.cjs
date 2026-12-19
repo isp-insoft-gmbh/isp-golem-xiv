@@ -107,8 +107,10 @@ const codexAuthText = /unauthorized|sign in again|refresh token|access token/i;
 // Messages of codex-rs 0.179.0 `protocol/src/error.rs` that a later attempt can outlive.
 const codexTransientText = /rate limit exceeded|at capacity|capacity (?:is )?unavailable|high demand|reading the server response|connection failed|stream disconnected|request timed out|overloaded|upstream|temporarily unavailable|server error|econnreset|connection reset/i;
 // HTTP failures lead with their status ("unexpected status 503 …: <provider body>", "exceeded retry
-// limit, last status: 429 …"); only that status decides, never words in the provider body. Other
-// messages are matched whole, so a provider sentence embedded in one can still pick a class.
+// limit, last status: 429 …"); then that status decides, never words in the provider body. Other
+// messages are matched whole, so a provider sentence embedded in one can still pick a class; so can
+// a provider's `user_message`, which Codex shows instead of the status line (as for
+// STRONG_SESSION_REQUIRED rejections).
 function codexFailure(text) {
   if (typeof text !== 'string') return 'other';
   // "Reconnecting... n/m (<error>)" and "Reconnecting... waiting for network (<error>)" notices.

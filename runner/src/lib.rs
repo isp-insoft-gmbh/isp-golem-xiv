@@ -35,13 +35,13 @@ pub(crate) fn failure_reason(class: Option<&str>) -> Option<&'static str> {
 /// What the provider did at the end of an agent run, beside the judged result.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ProviderStop {
-    /// The provider failure a run out of time ended in; the result is then the ordinary
-    /// incomplete one, so verified partial work still publishes, and the runner asks for a
-    /// retry instead only when the agent left no candidate changes.
-    /// [`PROVIDER_UNAVAILABLE`]: Codex 0.179 retries a lost connection without bound, so a
-    /// timeout can end it while it is still reconnecting. A timeout of the other harnesses
-    /// stays a plain incomplete result, even during their own provider retries.
-    /// [`USAGE_LIMIT`]: the final failure record of any harness named the usage limit.
+    /// The provider failure a run out of time ended in: [`PROVIDER_UNAVAILABLE`],
+    /// [`USAGE_LIMIT`] or [`SIGN_IN_REJECTED`] from any harness's final failure record, or
+    /// [`PROVIDER_UNAVAILABLE`] when Codex 0.179, which retries a lost connection without bound,
+    /// was still reconnecting. The result is then the ordinary incomplete one, as the timeout
+    /// promise says, so verified partial work still publishes. Only when the agent left no
+    /// candidate changes does the run end in this failure instead: a transient or quota one is
+    /// retried, a sign-in one blocks. Other failures at the deadline keep their error.
     pub at_deadline: Option<&'static str>,
     /// The provider's quota reset in Unix seconds for a usage-limit result, including one at the
     /// deadline: only structured data the agent container passed, never inferred from text.
@@ -687,24 +687,29 @@ impl HarnessStream {
             matches!(&self.protocol, Protocol::Codex(stream) if stream.reconnecting());
         let observed = timed_out.then(|| self.observed_model(model));
         let result = self.complete(model, timed_out, guard, true);
-        let quota = result == Err(USAGE_LIMIT);
         let at_deadline = match &result {
             // Codex judges this incomplete itself.
             Ok(output) if timed_out && reconnecting && output.disposition.is_none() => {
                 Some(PROVIDER_UNAVAILABLE)
             }
-            Err(USAGE_LIMIT) if timed_out => Some(USAGE_LIMIT),
+            Err(error) if timed_out && provider_failure(error) => Some(*error),
             _ => None,
         };
-        let result = match (at_deadline, observed) {
-            (Some(USAGE_LIMIT), Some(observed)) => {
-                observed.and_then(|model| incomplete(model, guard))
-            }
-            _ => result,
-        };
-        let stop = ProviderStop {
+        let mut stop = ProviderStop {
             at_deadline,
-            resume_at: reset.filter(|_| quota),
+            resume_at: reset
+                .filter(|_| result == Err(USAGE_LIMIT) || at_deadline == Some(USAGE_LIMIT)),
+        };
+        let result = match (result, observed) {
+            (Err(_), Some(observed)) if at_deadline.is_some() => {
+                let output = observed.and_then(|model| incomplete(model, guard));
+                // Without an observed model there is no incomplete result to stand in for.
+                if output.is_err() {
+                    stop = ProviderStop::default();
+                }
+                output
+            }
+            (result, _) => result,
         };
         (result, stop)
     }

@@ -1392,7 +1392,7 @@ async fn failed_completion_after_a_retrying_check_answers_nobody() {
 }
 
 /// Filtered streams of runs out of time while the provider failed, with the failure each names.
-fn deadline_streams() -> [(&'static str, &'static [u8], &'static str); 3] {
+fn deadline_streams() -> [(&'static str, &'static [u8], &'static str); 7] {
     [
         // Codex 0.179 still reconnecting at the deadline.
         (
@@ -1400,7 +1400,22 @@ fn deadline_streams() -> [(&'static str, &'static [u8], &'static str); 3] {
             b"{\"type\":\"thread.started\"}\n{\"type\":\"turn.started\"}\n{\"type\":\"error\",\"failure\":\"transient\"}\n",
             golem_runner::PROVIDER_UNAVAILABLE,
         ),
-        // Codex's final turn failed on the usage limit as the budget ran out.
+        // Final failure records as the budget ran out.
+        (
+            "codex",
+            b"{\"type\":\"thread.started\"}\n{\"type\":\"turn.started\"}\n{\"type\":\"turn.failed\",\"failure\":\"transient\"}\n",
+            golem_runner::PROVIDER_UNAVAILABLE,
+        ),
+        (
+            "claude",
+            b"{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"\",\"failure\":\"transient\",\"modelUsage\":{\"claude-observed\":{}}}\n",
+            golem_runner::PROVIDER_UNAVAILABLE,
+        ),
+        (
+            "pi",
+            b"{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"model\":\"pi-observed\",\"stopReason\":\"error\",\"content\":[]},\"failure\":\"transient\"}\n{\"type\":\"agent_settled\",\"aborted\":false}\n",
+            golem_runner::PROVIDER_UNAVAILABLE,
+        ),
         (
             "codex",
             b"{\"type\":\"thread.started\"}\n{\"type\":\"turn.started\"}\n{\"type\":\"turn.failed\",\"failure\":\"quota\"}\n",
@@ -1412,65 +1427,91 @@ fn deadline_streams() -> [(&'static str, &'static [u8], &'static str); 3] {
             b"{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"\",\"failure\":\"quota\",\"resume_at\":1900000000,\"modelUsage\":{\"claude-observed\":{}}}\n",
             golem_runner::USAGE_LIMIT,
         ),
+        (
+            "codex",
+            b"{\"type\":\"thread.started\"}\n{\"type\":\"turn.started\"}\n{\"type\":\"turn.failed\",\"failure\":\"auth\"}\n",
+            golem_runner::SIGN_IN_REJECTED,
+        ),
     ]
 }
 
 #[test]
-fn out_of_time_provider_failures_retry_only_without_candidate_changes() {
+fn out_of_time_provider_failures_end_in_failure_only_without_candidate_changes() {
     let workspace = tempfile::tempdir().unwrap();
-    std::fs::write(workspace.path().join("file.txt"), "original").unwrap();
+    let file = workspace.path().join("file.txt");
+    std::fs::write(&file, "original").unwrap();
     let before = golem_runner::changes::scan(workspace.path()).unwrap();
     let guard = OutputGuard::default();
     let now = 1_899_990_000;
+    let request = mention_request();
+    let (github, _) = server(vec![]);
+    let context = RunContext {
+        github: &github,
+        request: &request,
+        private_key: "unused",
+        run_id: "99",
+        attempt: "1",
+    };
     for (harness, bytes, failure) in deadline_streams() {
-        let mut stream = golem_runner::HarnessStream::new(harness);
-        stream.feed(bytes);
-        let (output, stop) = stream.finish_with_provider(None, true, &guard);
-        assert_eq!(stop.at_deadline, Some(failure), "{harness}");
-        let output = output.unwrap();
-        assert_eq!(output.disposition, None, "judged incomplete, not failed");
+        // Nothing could publish: the run ends in its failure, which the coordinator retries or
+        // pauses the seat for; a sign-in failure is never retried and blocks as usual.
+        let execution = sandbox::Execution::from_stream(harness, bytes, true);
         assert_eq!(
-            deadline_retry(stop, workspace.path(), &before, &guard),
-            Some(failure),
-            "nothing could publish: the coordinator retries or pauses the seat"
+            context.agent_output(execution, workspace.path(), &before, &guard),
+            Err(failure),
+            "{harness}"
         );
-        let expected = if failure == golem_runner::USAGE_LIMIT {
-            match stop.resume_at {
+        let expected = match failure {
+            golem_runner::USAGE_LIMIT => Some(match request.resume_at.get() {
                 Some(at) => json!({"class":"quota", "resume_at": at}),
                 None => json!({"class":"quota"}),
-            }
-        } else {
-            json!({"class":"transient"})
+            }),
+            golem_runner::PROVIDER_UNAVAILABLE => Some(json!({"class":"transient"})),
+            _ => None,
         };
-        assert_eq!(retry_request(failure, stop.resume_at, now), Some(expected));
-    }
-    assert_eq!(
-        deadline_retry(
-            golem_runner::ProviderStop::default(),
-            workspace.path(),
-            &before,
-            &guard
-        ),
-        None
-    );
-    // The Claude quota stop keeps its structured reset for the seat pause.
-    let mut stream = golem_runner::HarnessStream::new("claude");
-    stream.feed(deadline_streams()[2].1);
-    assert_eq!(
-        stream.finish_with_provider(None, true, &guard).1.resume_at,
-        Some(1_900_000_000)
-    );
-    std::fs::write(workspace.path().join("file.txt"), "partial work").unwrap();
-    for (harness, bytes, failure) in deadline_streams() {
-        let mut stream = golem_runner::HarnessStream::new(harness);
-        stream.feed(bytes);
-        let (_, stop) = stream.finish_with_provider(None, true, &guard);
         assert_eq!(
-            deadline_retry(stop, workspace.path(), &before, &guard),
-            None,
-            "{failure}: partial work takes the incomplete path, without retry or seat pause"
+            retry_request(failure, request.resume_at.get(), now),
+            expected,
+            "{harness}: {failure}"
         );
+        // Partial work takes the incomplete path, without retry or seat pause.
+        std::fs::write(&file, "partial work").unwrap();
+        let execution = sandbox::Execution::from_stream(harness, bytes, true);
+        let output = context
+            .agent_output(execution, workspace.path(), &before, &guard)
+            .unwrap();
+        assert_eq!(
+            (output.text.as_str(), output.disposition),
+            ("Budget exhausted before a final answer was observed.", None),
+            "{harness}: {failure}"
+        );
+        std::fs::write(&file, "original").unwrap();
     }
+    // The Claude quota stop keeps its structured reset for the seat pause.
+    let execution = sandbox::Execution::from_stream("claude", deadline_streams()[5].1, true);
+    assert_eq!(
+        context.agent_output(execution, workspace.path(), &before, &guard),
+        Err(golem_runner::USAGE_LIMIT)
+    );
+    assert_eq!(request.resume_at.get(), Some(1_900_000_000));
+    // A plain timeout stays incomplete, changes or not.
+    let plain = b"{\"type\":\"thread.started\"}\n{\"type\":\"turn.started\"}\n";
+    let execution = sandbox::Execution::from_stream("codex", plain, true);
+    assert!(
+        context
+            .agent_output(execution, workspace.path(), &before, &guard)
+            .is_ok()
+    );
+    // Without an observed model there is no incomplete result, and no deadline stop either.
+    let mut stream = golem_runner::HarnessStream::new("claude");
+    stream.feed(b"{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"\",\"failure\":\"quota\",\"resume_at\":1900000000,\"modelUsage\":{\"bad model\":{}}}\n");
+    assert_eq!(
+        stream.finish_with_provider(None, true, &guard),
+        (
+            Err("invalid observed model"),
+            golem_runner::ProviderStop::default()
+        )
+    );
 }
 
 #[tokio::test]

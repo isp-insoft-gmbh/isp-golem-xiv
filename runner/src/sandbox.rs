@@ -46,6 +46,21 @@ pub struct Execution {
 }
 
 impl Execution {
+    /// A finished agent container whose filtered stdout was `stream`.
+    #[cfg(test)]
+    pub fn from_stream(harness: &str, stream: &[u8], timed_out: bool) -> Self {
+        let mut protocol = golem_runner::HarnessStream::new(harness);
+        protocol.feed(stream);
+        Self {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            counts: [0; 2],
+            protocol: Some(protocol),
+            timed_out,
+            exit_failure: None,
+        }
+    }
+
     /// The judged result, plus what the provider did at the end.
     pub fn finish(
         self,
@@ -1763,12 +1778,21 @@ mod tests {
         let mut captured = start.to_vec();
         captured.push(json!({"type":"error","message":refused}));
         captured.push(json!({"type":"turn.failed","error":{"message":refused}}));
-        for timed_out in [false, true] {
-            assert_eq!(
-                judge("codex", &captured, timed_out),
-                (Some(SIGN_IN_REJECTED), ProviderStop::default())
-            );
-        }
+        assert_eq!(
+            judge("codex", &captured, false),
+            (Some(SIGN_IN_REJECTED), ProviderStop::default())
+        );
+        // At the deadline the run is incomplete; the runner blocks it only without changes.
+        assert_eq!(
+            judge("codex", &captured, true),
+            (
+                None,
+                ProviderStop {
+                    at_deadline: Some(SIGN_IN_REJECTED),
+                    resume_at: None
+                }
+            )
+        );
         // Messages as codex-rs rust-v0.179.0 `protocol/src/error.rs` and `login/src/auth/manager.rs`
         // write them; `PRIVATE` stands for provider text inside them.
         for (message, expected) in [

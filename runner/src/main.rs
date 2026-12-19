@@ -415,12 +415,13 @@ fn retry_request(error: &str, resume_at: Option<u64>, now: u64) -> Option<serde_
     }
 }
 
-/// The run ran out of time while the provider failed: Codex still reconnecting, or a final
-/// usage-limit failure. With no candidate changes nothing can publish, so that failure goes to
-/// the coordinator for a retry or a seat pause instead of an incomplete report. With changes, or
-/// when the workspace cannot be checked, the ordinary incomplete path verifies and publishes;
-/// no retry follows and the seat pauses only on its next quota hit.
-fn deadline_retry(
+/// The run ran out of time while the provider failed (see [`golem_runner::ProviderStop`]).
+/// With no candidate changes nothing can publish, so the run ends in that failure instead of an
+/// incomplete report: `retry_request` asks the coordinator for a retry or a seat pause on a
+/// transient or quota one, and a sign-in one blocks as usual. With changes, or when the
+/// workspace cannot be checked, the ordinary incomplete path verifies and publishes; no retry
+/// follows and the seat pauses only on its next quota hit.
+fn deadline_failure(
     stop: golem_runner::ProviderStop,
     workspace: &Path,
     before: &golem_runner::changes::Files,
@@ -860,7 +861,7 @@ impl RunContext<'_> {
     }
 
     /// The judged agent result. A provider failure at the deadline without candidate changes
-    /// stays that failure, so the coordinator may retry; see [`deadline_retry`].
+    /// stays that failure; see [`deadline_failure`].
     fn agent_output(
         &self,
         execution: sandbox::Execution,
@@ -871,7 +872,7 @@ impl RunContext<'_> {
         let (output, stop) = execution.finish(self.request.model.as_deref(), guard);
         self.request.resume_at.set(stop.resume_at);
         let output = output?;
-        deadline_retry(stop, workspace, before, guard).map_or(Ok(output), Err)
+        deadline_failure(stop, workspace, before, guard).map_or(Ok(output), Err)
     }
 
     /// The agent's checked changes after the target's own verification left them unchanged.

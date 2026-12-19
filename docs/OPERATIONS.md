@@ -65,9 +65,10 @@ The runner asks for a retry after every such failure and the coordinator decides
 When the coordinator refuses, the run ends `blocked`: the runner adds the `blocked` label and, for a mention, the usual blocked reply with its own reason, and coordinator maintenance closes the check with the coordinator's reason, such as `transient failure; retry not scheduled (retries exhausted)`; until then the check still reads `retrying`.
 A refused quota stop still pauses the seat.
 A run stopped meanwhile keeps its `stopped` check and gets neither label nor reply.
+To tell the two apart the runner reads the check back; if that read fails, the run ends without label, reply or dashboard update rather than risk answering a stopped run, and maintenance still closes the check.
 If the runner cannot reach the coordinator after writing the `retrying` check, nobody is answered: reconciliation closes that check as `blocked` with `execution/publication outcome unconfirmed`.
-A run that ends on its time budget is `incomplete` and publishes its verified work as usual, even if Codex was still reconnecting to the provider or the final failure was a used-up quota; it then asks for no retry and pauses no seat, which pauses on its next quota hit.
-Only such a run that left no candidate changes asks instead: a transient retry after Codex reconnecting, a quota stop with its capped reset after a used-up quota.
+A run that ends on its time budget is `incomplete` and publishes its verified work as usual, whatever its final provider failure: transient, Codex still reconnecting, a used-up quota or a rejected sign-in; it then asks for no retry and pauses no seat, which pauses on its next quota hit.
+Only such a run that left no candidate changes ends in its failure instead: a transient retry, a quota stop with its capped reset, or for a rejected sign-in the usual `blocked`.
 A fresh run with its own `golem/<name>` check on the original commit follows, at most twice per request after transient failures, about 5 and then 20 minutes later; the dashboard says when, in UTC.
 A used-up quota pauses that seat until the provider's reset, at most five hours (the runner caps what the run reports; the coordinator itself allows seven days) and an hour when unknown or already past, and its queued runs wait; the request then resumes once, keeping its transient retries.
 While the seat is paused, new runs for it are refused at once with `seat paused until <UTC time>`: a mention or run box gets a refusal reply, other runs a `blocked` check; there is no early resume.
