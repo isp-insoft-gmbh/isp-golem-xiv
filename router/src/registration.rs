@@ -362,7 +362,7 @@ fn document(title: &str, body: &str) -> String {
 #[must_use]
 pub fn seats_page(login: &str, seats: &[&str], preferred: Option<&str>, csrf: &str) -> String {
     let mut body = format!(
-        "<meta name=\"golem-csrf\" content=\"{csrf}\">\n<script src=\"/seats.js\" defer></script>\n</head>\n<body>\n<main>\n<h1>Seats</h1>\n<p>Signed in as <strong>@{login}</strong>. Only your own seats are shown.</p>\n<h2>Your seats</h2>\n"
+        "<meta name=\"golem-csrf\" content=\"{csrf}\">\n<link rel=\"stylesheet\" href=\"/seats.css\">\n<script src=\"/seats.js\" defer></script>\n</head>\n<body>\n<main>\n<h1>Seats</h1>\n<p>Signed in as <strong>@{login}</strong>. Only your own seats are shown.</p>\n<h2>Your seats</h2>\n"
     );
     if seats.is_empty() {
         body.push_str("<p>You have no seats yet.</p>\n");
@@ -377,7 +377,7 @@ pub fn seats_page(login: &str, seats: &[&str], preferred: Option<&str>, csrf: &s
     for provider in PROVIDERS {
         let _ = write!(
             body,
-            "<form class=\"seat\" data-provider=\"{provider}\">\n<h3><code>{provider}</code></h3>\n<p>{}</p>\n<label>Sign-in for <code>{provider}</code><br><textarea name=\"credential\" rows=\"4\" cols=\"60\" required autocomplete=\"off\" spellcheck=\"false\"></textarea></label>\n<p><button type=\"submit\">Encrypt and register</button></p>\n</form>\n",
+            "<form class=\"seat\" data-provider=\"{provider}\">\n<h3><code>{provider}</code></h3>\n<p>{}</p>\n<label>Sign-in for <code>{provider}</code><br><textarea name=\"credential\" rows=\"4\" required autocomplete=\"off\" spellcheck=\"false\"></textarea></label>\n<p><button type=\"submit\">Encrypt and register</button></p>\n</form>\n",
             sign_in_help(provider)
         );
     }

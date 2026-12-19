@@ -194,6 +194,8 @@ async function github(request) {
     if (method === 'GET') return previous ? answer(200, {...previous, encoding:'base64'}) : answer(404, {});
     assert.equal(body.branch, 'golem-state');
     if (method === 'PUT' && !previous && state.failInitialDocument === path) {state.failInitialDocument = null; state.failedInitialDocument = path; return answer(503,{});}
+    // Another writer on golem-state: GitHub refuses with 409 although this file is unchanged.
+    if (method === 'PUT' && state.branchConflicts > 0) {state.branchConflicts--; return answer(409, {});}
     if (body.sha !== previous?.sha) return answer(409, {});
     if (method === 'DELETE') {state.documents.delete(path); return answer(200, {});}
     const sha = String(state.tagId++).padStart(40, '0');
@@ -1015,6 +1017,13 @@ try {
   assert.equal(admittedMention.trigger,'mention');
   assert.equal(admittedMention.seat_login,'member');
   assert.equal(state.queue.filter(req => req.delivery_id === mentionDeliveryId).length,1,'restarted mention admits exactly once');
+  // Branch-level write races retry in the webhook itself; no cron recovery is needed.
+  state.branchConflicts = 2;
+  const racedId = deliveryId('v2-mention-branch-race');
+  assert.equal((await deliver('v2-mention-branch-race',payload())).status,202);
+  await eventually(() => state.queue.some(req => req.delivery_id === racedId),'branch race retried within the webhook');
+  assert.equal(state.branchConflicts,0);
+  assert.equal(state.queue.filter(req => req.delivery_id === racedId).length,1,'retried write admits exactly once');
   files.clear();
   files.set('echo.md','---\ntriggers: [issue_comment.created]\nowner: member\n---\nQuote the triggering comment.');
   await eventually(() => !state.documents.has(mentionPath) && !state.refs.has(`refs/tags/golem-event/${mentionDeliveryId}`),'previous mention fully retires before side-effect snapshot');
@@ -1494,7 +1503,7 @@ async function seatRegistration() {
     const readsBefore = state.secretReads.length;
     const seats = await worker.dispatchFetch(`${base}/seats`, {headers:{Cookie:session}});
     assert.equal(seats.status, 200);
-    assert.equal(seats.headers.get('Content-Security-Policy'), policy);
+    assert.equal(seats.headers.get('Content-Security-Policy'), `${policy}; style-src 'self'`);
     assert.match(seats.headers.get('Cache-Control'), /no-store/);
     assert.deepEqual(state.secretReads.slice(readsBefore), ['SEAT_MEMBER__ANTHROPIC', 'SEAT_MEMBER__OPENAI_CODEX'], 'only own seat names are read');
     return seats.text();
@@ -1560,6 +1569,11 @@ async function seatRegistration() {
   const css = await adminStyle.text();
   assert.ok(css.includes('.table-region') && css.includes('overflow-x: auto') && css.includes('.metrics'));
   assert.equal((await worker.dispatchFetch(`${base}/admin.css`, {method:'POST'})).status, 405);
+  const seatStyle = await worker.dispatchFetch(`${base}/seats.css`);
+  assert.equal(seatStyle.status, 200);
+  assert.match(seatStyle.headers.get('Content-Type'), /^text\/css/);
+  assert.equal(seatStyle.headers.get('Content-Security-Policy'), policy);
+  assert.ok((await seatStyle.text()).includes('overflow-x: auto'), 'long setup commands scroll inside their block');
   // Consumer boundary: real Worker auth, metadata projection, pagination and no credential reads.
   const adminScript = await worker.dispatchFetch(`${base}/admin.js`);
   assert.match(adminScript.headers.get('Cache-Control'),/no-store/);

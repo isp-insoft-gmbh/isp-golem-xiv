@@ -222,17 +222,23 @@ pub(crate) async fn run(request: &DispatchV1) -> Result<()> {
     std::fs::create_dir(&workspace).map_err(|_| "cannot create snapshot workspace")?;
     let name = format!("golem-{run}-1");
     let (names, prompt, seconds) = prepare(request, &workspace, &mut guard).await?;
-    let prepare_container = sandbox::prepare_target_mount(&workspace, &name, &guard, false);
-    Box::pin(supervise_workspace(temp, prepare_container, || async {
-        let mut input = match sealed_input(request, run, &names, &prompt).await {
-            Ok(input) => input,
-            Err(error) => return Ok(Err(error)),
-        };
-        let result =
-            sandbox::run_credential(&workspace, &name, request, &seat, &input, seconds).await;
-        input.fill(0);
-        result
-    }))
+    let prepare_container =
+        sandbox::prepare_target_mount(&workspace, &name, &guard, false, seconds);
+    let (workspace, name, names, prompt, seat) = (&workspace, &name, &names, &prompt, &seat);
+    Box::pin(supervise_workspace(
+        temp,
+        prepare_container,
+        |seconds| async move {
+            let mut input = match sealed_input(request, run, names, prompt).await {
+                Ok(input) => input,
+                Err(error) => return Ok(Err(error)),
+            };
+            let result =
+                sandbox::run_credential(workspace, name, request, seat, &input, seconds).await;
+            input.fill(0);
+            result
+        },
+    ))
     .await
 }
 
@@ -253,12 +259,13 @@ async fn sealed_input(
 
 async fn supervise_workspace<F: Future<Output = Result<Result<()>>>>(
     temporary: tempfile::TempDir,
-    prepare: impl Future<Output = Result<Result<()>>>,
-    agent: impl FnOnce() -> F,
+    prepare: impl Future<Output = Result<Result<u64>>>,
+    agent: impl FnOnce(u64) -> F,
 ) -> Result<()> {
     let result = match prepare.await {
-        Ok(Ok(())) => agent().await,
-        other => other,
+        Ok(Ok(seconds)) => agent(seconds).await,
+        Ok(Err(error)) => Ok(Err(error)),
+        Err(error) => Err(error),
     };
     match result {
         Err(error) => {
@@ -444,14 +451,15 @@ mod tests {
         let failed_but_destroyed = "execution failed";
         for (prep, agent, expected_agent, retained) in [
             (Err(unconfirmed), Ok(Ok(())), false, true),
-            (Ok(Ok(())), Err(unconfirmed), true, true),
+            (Ok(Ok(60)), Err(unconfirmed), true, true),
             (Ok(Err(failed_but_destroyed)), Ok(Ok(())), false, false),
-            (Ok(Ok(())), Ok(Err(failed_but_destroyed)), true, false),
+            (Ok(Ok(60)), Ok(Err(failed_but_destroyed)), true, false),
         ] {
             let temporary = tempfile::tempdir().unwrap();
             let path = temporary.path().to_owned();
             let attempted = std::cell::Cell::new(false);
-            let result = supervise_workspace(temporary, std::future::ready(prep), || {
+            let result = supervise_workspace(temporary, std::future::ready(prep), |seconds| {
+                assert_eq!(seconds, 60, "agent receives the time preparation left");
                 attempted.set(true);
                 std::future::ready(agent)
             })

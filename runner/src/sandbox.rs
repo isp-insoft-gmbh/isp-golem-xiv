@@ -12,7 +12,11 @@ use tokio::{
 
 const IMAGE: &str = "isp-golem-xiv-agent:v0";
 const FORBIDDEN_READ_ROOTS: [&str; 6] = ["proc", "sys", "dev", "home", "tmp", "run"];
-const TARGET_TIMEOUT_SECONDS: u64 = 600;
+/// Verification runs after the agent with its own budget, so a timed-out agent can still
+/// publish verified partial work. The ops job timeout reserves this headroom.
+pub const VERIFY_TIMEOUT_SECONDS: u64 = 1200;
+const VERIFY_TIMED_OUT: &str = "verification exceeded its 20-minute budget";
+const PREPARATION_TIMED_OUT: &str = "target preparation used the whole run budget";
 /// The in-image watchdog starts after the host deadline and kills with exit 137, so the host
 /// always times out first: an exit 137 before then is another kill, never the time budget.
 const KILLED: &str = "container killed before its time budget";
@@ -1018,13 +1022,15 @@ pub async fn run_credential(
 ///
 /// # Errors
 /// Outer error means destruction is unconfirmed; prohibit publication.
-/// Inner error means validation, installation, or the ten-minute budget failed.
+/// Inner error means validation, installation, or the run budget failed.
+/// Preparation is charged to the run budget; success returns the seconds left for the agent.
 pub async fn prepare_target(
     workspace: &Path,
     name: &str,
     guard: &OutputGuard,
-) -> Result<Result<()>> {
-    prepare_target_mount(workspace, name, guard, true).await
+    seconds: u64,
+) -> Result<Result<u64>> {
+    prepare_target_mount(workspace, name, guard, true, seconds).await
 }
 
 pub async fn prepare_target_mount(
@@ -1032,7 +1038,9 @@ pub async fn prepare_target_mount(
     name: &str,
     guard: &OutputGuard,
     writable: bool,
-) -> Result<Result<()>> {
+    seconds: u64,
+) -> Result<Result<u64>> {
+    let start = std::time::Instant::now();
     let tools = match toolchain_path(workspace) {
         Ok(tools) => tools,
         Err(error) => return Ok(Err(error)),
@@ -1053,14 +1061,7 @@ pub async fn prepare_target_mount(
     if std::os::unix::fs::chown(&tools, Some(uid), Some(gid)).is_err() {
         return Ok(Err("cannot set target toolchain owner"));
     }
-    let mut create = match create_container(
-        workspace,
-        name,
-        writable,
-        true,
-        true,
-        TARGET_TIMEOUT_SECONDS,
-    ) {
+    let mut create = match create_container(workspace, name, writable, true, true, seconds) {
         Ok(create) => create,
         Err(error) => return Ok(Err(error)),
     };
@@ -1069,7 +1070,7 @@ pub async fn prepare_target_mount(
         create,
         name,
         None,
-        TARGET_TIMEOUT_SECONDS,
+        seconds,
         Report {
             stage: "target preparation",
             harness: None,
@@ -1080,10 +1081,11 @@ pub async fn prepare_target_mount(
     )
     .await?
     .and_then(|execution| {
-        if execution.timed_out {
-            Err("target preparation timed out")
+        let remaining = seconds.saturating_sub(start.elapsed().as_secs());
+        if execution.timed_out || remaining == 0 {
+            Err(PREPARATION_TIMED_OUT)
         } else {
-            Ok(())
+            Ok(remaining)
         }
     }))
 }
@@ -1092,7 +1094,7 @@ pub async fn prepare_target_mount(
 ///
 /// # Errors
 /// Outer error means destruction is unconfirmed; prohibit publication.
-/// Inner error means validation, command execution, or the ten-minute budget failed.
+/// Inner error means validation, command execution, or the verification budget failed.
 pub async fn verify(
     workspace: &Path,
     name: &str,
@@ -1104,7 +1106,7 @@ pub async fn verify(
         return Ok(Err("invalid verification command"));
     }
     let mut create =
-        match create_container(workspace, name, true, true, false, TARGET_TIMEOUT_SECONDS) {
+        match create_container(workspace, name, true, true, false, VERIFY_TIMEOUT_SECONDS) {
             Ok(create) => create,
             Err(error) => return Ok(Err(error)),
         };
@@ -1113,7 +1115,7 @@ pub async fn verify(
         create,
         name,
         Some(command.as_bytes()),
-        TARGET_TIMEOUT_SECONDS,
+        VERIFY_TIMEOUT_SECONDS,
         Report {
             stage: "verification",
             harness: None,
@@ -1125,7 +1127,7 @@ pub async fn verify(
     .await?
     .and_then(|execution| {
         if execution.timed_out {
-            Err("verification timed out")
+            Err(VERIFY_TIMED_OUT)
         } else {
             Ok(())
         }
@@ -1200,7 +1202,7 @@ mod tests {
             std::fs::remove_dir(tools).unwrap();
             let guard = OutputGuard::default();
             let id = std::process::id();
-            prepare_target(&workspace, &format!("golem-mise-prepare-{id}"), &guard)
+            prepare_target(&workspace, &format!("golem-mise-prepare-{id}"), &guard, 600)
                 .await
                 .unwrap()
                 .unwrap();
@@ -2161,7 +2163,9 @@ mod tests {
             std::fs::create_dir(toolchain_path(&workspace).unwrap()).unwrap();
         }
         let result = match phase {
-            "prepare" => prepare_target(&workspace, "golem-test", &OutputGuard::default()).await,
+            "prepare" => prepare_target(&workspace, "golem-test", &OutputGuard::default(), 600)
+                .await
+                .map(|result| result.map(|_| ())),
             "v1" => run(&workspace, "golem-test", "secret-seat", None, "", 60)
                 .await
                 .map(|result| result.map(|_| ())),
@@ -2210,10 +2214,10 @@ mod tests {
                 _ => unreachable!(),
             })),
             "timeout-after-memory-limit" => match phase {
-                "prepare" => Ok(Err("target preparation timed out")),
+                "prepare" => Ok(Err(PREPARATION_TIMED_OUT)),
                 "v1" => Ok(Err("agent wall-clock budget exhausted")),
                 "writable" => Ok(Ok(())),
-                "verify" => Ok(Err("verification timed out")),
+                "verify" => Ok(Err(VERIFY_TIMED_OUT)),
                 _ => unreachable!(),
             },
             "success" => Ok(Ok(())),

@@ -618,11 +618,17 @@ impl RunContext<'_> {
                 Err(error) => return Ok(Err(error)),
             };
             println!("golem phase: target preparation");
-            if let Err(error) =
-                sandbox::prepare_target(&workspace, &format!("{name}-prepare"), guard).await?
+            let seconds = match sandbox::prepare_target(
+                &workspace,
+                &format!("{name}-prepare"),
+                guard,
+                seconds,
+            )
+            .await?
             {
-                return Ok(Err(error));
-            }
+                Ok(seconds) => seconds,
+                Err(error) => return Ok(Err(error)),
+            };
             println!("golem phase: agent");
             let execution = match sandbox::run_writable(
                 &workspace,

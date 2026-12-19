@@ -15,15 +15,7 @@ pub(super) async fn page(request: &Request, env: &Env) -> Result<Response> {
     }
     let csrf =
         registration::csrf(request, env)?.ok_or_else(|| failure("missing dashboard session"))?;
-    let mut response = registration::html(policy::page(&login, &csrf))?;
-    response.headers_mut().set(
-        "Content-Security-Policy",
-        &format!(
-            "{}; style-src 'self'",
-            crate::registration::CONTENT_SECURITY_POLICY
-        ),
-    )?;
-    Ok(response)
+    registration::styled_html(policy::page(&login, &csrf))
 }
 
 fn denied(status: u16) -> Result<Response> {

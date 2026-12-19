@@ -1097,7 +1097,11 @@ mod registration {
             !page.contains("onclick") && !page.contains("onsubmit"),
             "no inline handlers"
         );
-        assert!(!page.contains("style"));
+        assert!(page.contains("<link rel=\"stylesheet\" href=\"/seats.css\">"));
+        assert!(
+            !page.contains("style=") && !page.contains("<style"),
+            "no inline style"
+        );
         let empty = seats_page("member", &[], None, "ab12");
         assert!(empty.contains("You have no seats yet.") && !empty.contains("id=\"preferred\""));
         let admin = admin_page("member", "fixture-csrf");

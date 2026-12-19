@@ -62,6 +62,17 @@ fn failure(message: &'static str) -> worker::Error {
     worker::Error::RustError(message.into())
 }
 
+/// A fixed message plus the upstream HTTP status, so logs name the actual refusal.
+fn failure_status(message: &'static str, status: u16) -> worker::Error {
+    worker::Error::RustError(format!("{message}; HTTP {status}"))
+}
+
+/// Waits without holding a request; jitter spreads writers that collided on one branch.
+async fn pause(milliseconds: u32) {
+    let deadline = Deadline(make_deadline(milliseconds));
+    let _elapsed = JsFuture::from(deadline_promise(&deadline.0)).await;
+}
+
 /// Loggable text for an error: our own failures carry fixed messages (`failure`); any other
 /// error is named only by its kind, since runtime messages are not ours to vouch for.
 fn error_label(error: &worker::Error) -> String {
@@ -1869,16 +1880,46 @@ async fn save_event_work(
             .ok_or_else(|| failure("invalid event body"))?
             .insert("sha".into(), json!(sha));
     }
-    let (status, file) = github.call(Method::Put, path, Some(body)).await?;
-    if !matches!(status, 200 | 201) {
-        return Err(failure("event journal CAS failed"));
-    }
+    // GitHub requires Contents API writes to one branch to be serial: another writer on
+    // golem-state yields 409 even for a different file. Retry only while this file is
+    // unchanged, so a real compare-and-swap loss still fails.
+    let mut attempt = 0;
+    let file = loop {
+        let (status, file) = github.call(Method::Put, path, Some(body.clone())).await?;
+        if matches!(status, 200 | 201) {
+            break file;
+        }
+        attempt += 1;
+        if status != 409 || attempt == 3 || !journal_unchanged(github, path, sha).await? {
+            return Err(failure_status("event journal write refused", status));
+        }
+        pause(150 + attempt * 250 + jitter(250)).await;
+    };
     let sha = file
         .pointer("/content/sha")
         .and_then(Value::as_str)
         .filter(|sha| valid_sha(sha))
         .ok_or_else(|| failure("invalid event journal SHA"))?;
     Ok(sha.into())
+}
+
+/// The journal file still has the version this write expected: absent for a create.
+async fn journal_unchanged(github: &Github, path: &str, sha: Option<&str>) -> Result<bool> {
+    let (status, file) = github
+        .call(Method::Get, &format!("{path}?ref=golem-state"), None)
+        .await?;
+    Ok(match (status, sha) {
+        (404, None) => true,
+        (200, Some(sha)) => file.get("sha").and_then(Value::as_str) == Some(sha),
+        _ => false,
+    })
+}
+
+fn jitter(maximum: u32) -> u32 {
+    // Truncation is the intent: a whole number of milliseconds below maximum.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let value = (worker::js_sys::Math::random() * f64::from(maximum)) as u32;
+    value
 }
 
 async fn delete_event_work(github: &Github, path: &str, sha: &str) -> Result<()> {
@@ -1890,7 +1931,7 @@ async fn delete_event_work(github: &Github, path: &str, sha: &str) -> Result<()>
         )
         .await?;
     if status != 200 {
-        return Err(failure("event journal retirement failed"));
+        return Err(failure_status("event journal retirement refused", status));
     }
     Ok(())
 }
@@ -2574,6 +2615,39 @@ async fn prepare_schedule(
     Ok(None)
 }
 
+/// waitUntil has a 30-second post-response lifetime; cap our work below it and log how far it got.
+fn declared_oversized(request: &Request) -> Result<bool> {
+    Ok(request
+        .headers()
+        .get("Content-Length")?
+        .is_some_and(|length| {
+            length
+                .parse::<usize>()
+                .map_or(true, |length| length > BODY_BYTES_MAX)
+        }))
+}
+
+fn hex_digest(bytes: &[u8]) -> Result<String> {
+    let mut digest = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        write!(&mut digest, "{byte:02x}").map_err(|_| failure("digest encoding failed"))?;
+    }
+    Ok(digest)
+}
+
+async fn logged_webhook(delivery_id: String, work: impl std::future::Future<Output = Result<()>>) {
+    let started = worker::js_sys::Date::now();
+    if let Err(error) = bounded(work, 27_000).await {
+        let elapsed = worker::js_sys::Date::now() - started;
+        worker::console_error!(
+            "webhook processing failed; delivery={}; error={}; elapsed_ms={:.0}; claim may be retained; investigate before replay",
+            delivery_id,
+            error_label(&error),
+            elapsed
+        );
+    }
+}
+
 #[worker::event(scheduled)]
 async fn scheduled(event: worker::ScheduledEvent, env: Env, _ctx: worker::ScheduleContext) {
     let Ok(now_ms) = runtime_timestamp(event.schedule()) else {
@@ -2596,8 +2670,11 @@ async fn scheduled(event: worker::ScheduledEvent, env: Env, _ctx: worker::Schedu
         }
     };
     let (result, ()) = futures_util::join!(bounded(schedule_tick(&env, now_ms), 27_000), cleanup);
-    if result.is_err() {
-        worker::console_error!("scheduled batch failed; durable cursor/claims retained");
+    if let Err(error) = result {
+        worker::console_error!(
+            "scheduled batch failed; error={}; durable cursor/claims retained",
+            error_label(&error)
+        );
     }
 }
 
@@ -2699,15 +2776,7 @@ async fn webhook(mut request: Request, env: Env, ctx: Context) -> Result<Respons
     if signature.len() != 71 {
         return Response::error("Invalid signature", 401);
     }
-    if request
-        .headers()
-        .get("Content-Length")?
-        .is_some_and(|length| {
-            length
-                .parse::<usize>()
-                .map_or(true, |length| length > BODY_BYTES_MAX)
-        })
-    {
+    if declared_oversized(&request)? {
         return Response::error("Webhook body too large", 413);
     }
     let stream = request.stream()?;
@@ -2767,10 +2836,7 @@ async fn webhook(mut request: Request, env: Env, ctx: Context) -> Result<Respons
     if !valid_delivery(&delivery_id) {
         return Response::error("Invalid delivery ID", 400);
     }
-    let mut digest = String::with_capacity(64);
-    for byte in Sha256::digest(&bytes) {
-        write!(&mut digest, "{byte:02x}").map_err(|_| failure("digest encoding failed"))?;
-    }
+    let digest = hex_digest(&bytes)?;
     let ticks = crate::dashboard_ticks(&event, &delivery, &bytes);
     let mention_request = mention.is_some() || !ticks.is_empty();
     let action = if !ticks.is_empty() {
@@ -2781,12 +2847,16 @@ async fn webhook(mut request: Request, env: Env, ctx: Context) -> Result<Respons
     } else {
         EventAction::Ordinary
     };
-    ctx.wait_until(async move {
-        // waitUntil has a 30-second post-response lifetime; cap our work below it.
-        if let Err(error) = bounded(process(env, event, delivery, mention, delivery_id.clone(), digest, action), 27_000).await {
-            worker::console_error!("webhook processing failed; delivery={}; error={}; claim may be retained; investigate before replay", delivery_id, error_label(&error));
-        }
-    });
+    let work = process(
+        env,
+        event,
+        delivery,
+        mention,
+        delivery_id.clone(),
+        digest,
+        action,
+    );
+    ctx.wait_until(logged_webhook(delivery_id, work));
     if mention_request {
         Ok(Response::ok("accepted")?.with_status(202))
     } else {

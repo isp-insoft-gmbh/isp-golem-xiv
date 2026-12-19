@@ -158,6 +158,8 @@ Common reasons:
 - `verification container execution failed` or `target preparation container execution failed`: the repository's own command failed; its output tail in the log shows why.
 - `container failed after a process in it was killed at its memory limit`: the kernel recorded a memory kill; check the VM’s available memory and concurrent processes before retrying.
 - `container killed before its time budget`: the container ended with SIGKILL before its time ran out.
+- `target preparation used the whole run budget`: installing the repository's toolchain took the golem's whole `timeout`; raise `timeout` or slim the toolchain.
+- `verification exceeded its 20-minute budget`: the golem's `verify` command ran too long; point it at a faster check.
 - `snapshot file limit exceeded` or `snapshot byte limit exceeded`: a file or the total was over the bounds, 4 MiB per file and 64 MiB in total for the repository snapshot, 64 MiB and 512 MiB for workspace scans excluding new ignored output and disposable harness state.
 - `verification mutated workspace; publication blocked`: verification changed a candidate file or restored a deletion.
   The verifier starts from the proposed tree, not the agent’s build directory.
