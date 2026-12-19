@@ -191,7 +191,7 @@ async fn linux_provider_writable_disposition_with_mock_publication() {
             let prompt = snapshot::writable_prompt(&workspace, &workspace, &request, &request.head_sha)?;
             guard.check(&prompt)?;
             let before = golem_runner::changes::scan(&workspace)?;
-            sandbox::prepare_target(&workspace, &names[0], &guard).await.map_err(|_| "preparation destruction unconfirmed")?
+            sandbox::prepare_target(&workspace, &names[0], &guard, 600).await.map_err(|_| "preparation destruction unconfirmed")?
                 .map_err(|_| "target preparation failed")?;
             let execution = sandbox::run_writable(&workspace, &name, sandbox::Credential::Token(&token), ("claude", None), &prompt, 180, None)
                 .await.map_err(|_| "agent destruction unconfirmed")?.map_err(|_| "agent execution failed")?;

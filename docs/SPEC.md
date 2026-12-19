@@ -89,8 +89,8 @@ The [authoring guide](https://isp-insoft-gmbh.github.io/isp-golem-xiv/write.html
 | `harness` | preferred harness: `claude`, `pi`, or `codex` |
 | `model`, `effort`, `provider` | preferred model settings |
 | `branch` | branch the golem owns and continues across runs; default `golems/<name>` |
-| `timeout` | wall-clock budget per run, e.g. `30m`; default `30m`, at most `5h` |
-| `verify` | command that must pass before anything is published |
+| `timeout` | wall-clock budget for toolchain preparation and the agent, e.g. `30m`; default `30m`, at most `5h` |
+| `verify` | command that must pass before anything is published; it has its own 20-minute budget after `timeout` |
 | `image` | optional, defaults to `standard`; other images are rejected |
 
 A golem with neither `triggers` nor `schedule` runs only when a person asks for it.
@@ -178,6 +178,7 @@ The credential is encrypted in the browser; the router stores it without ever se
 ## Runs
 
 A run checks out the target, prepares its toolchain, gives the agent the house rules, the golem's task, and the triggering context, and lets it work within `timeout`.
+Toolchain preparation is charged to `timeout`; the agent gets the rest.
 The agent has a time budget, not a turn count or a transcript quota.
 On timeout the runner can publish verified partial changes, but never substitutes intermediate assistant text for a final report.
 The verifier gets a clean copy of the proposed files and the prepared toolchain, not the agent’s working directory.
