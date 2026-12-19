@@ -74,18 +74,20 @@ Limit the scope to relevant tests, record wall time, CPU time and peak disk use,
 Mise is the single entry point for people, the agent, and CI.
 
 - Every tool and version comes from `mise.toml`; nobody installs tools by hand.
-- Every routine action is a task: `ci`, `test`, `test-worker`, `test-agent`, `coverage`, `fmt`, `worker`, `dist`, `deploy`, `accept`, `release`, `verify-release`, `gh-settings`, `doctor`.
+- Every routine action is a task: `ci`, `test`, `test-worker`, `test-agent`, `coverage`, `fmt`, `worker`, `dist`, `deploy`, `accept`, `release`, `verify-release`, `rollout`, `gh-settings`, `doctor`.
 - `mise run ci` locally and in CI is the same gate.
 - Orchestration is one-way: mise calls the tools, the tools never call mise tasks.
   The Windows xtask uses WSL `mise exec` only to initialize the Linux environment for the unchanged Worker suites.
 
 ## Changelog and releases
 
-- A release is one intent: `mise run release -- "<message>"` pushes the next annotated tag `v<n>`, counting up from `v0`, with that message.
+- A release is one intent: normally `mise run rollout -- release "<message>"` creates the next annotated tag `v<n>`, counting up from `v0`, with that message, and continues into the [rollout](OPERATIONS.md#release-and-verify).
+- `mise run release -- "<message>"` stays for manual use; it only pushes the tag.
 - CI validates the tagged commit, builds `dist/`, and publishes a GitHub release.
 - Release notes are generated from the tag message, merged pull requests, and commits not covered by them.
 - There is no `CHANGELOG.md` in the repository; release notes live in GitHub releases, and the Pages site builds its changelog page from them.
 - Released artifacts are immutable; the ops repository pins a version.
+- Agent harness versions are pinned only in `runner/agent.mise.toml`; Renovate proposes their updates, and `tools/rollout-test.nu` checks the rollout against a mocked GitHub.
 
 ## GitHub Pages
 

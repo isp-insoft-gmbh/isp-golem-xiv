@@ -1,0 +1,39 @@
+// Renovate proposes only the npm harness pins in runner/agent.mise.toml, grouped in one pull
+// request, never merged automatically. The agent image reads these pins and asserts each
+// harness reports exactly its pin, so a bump is this one-line change; the pull request's
+// `ci` builds and probes the image. Merged harnesses reach golems only through a runner
+// rollout (docs/OPERATIONS.md#release-and-verify).
+{
+  $schema: "https://docs.renovatebot.com/renovate-schema.json",
+  extends: ["config:recommended"],
+  // No Cargo, Mise, Docker or workflow-action updates from Renovate.
+  enabledManagers: ["custom.regex"],
+  dependencyDashboard: false,
+  automerge: false,
+  timezone: "Europe/Berlin",
+  schedule: ["* 0-5 * * 1"],
+  minimumReleaseAge: "3 days",
+  prConcurrentLimit: 1,
+  customManagers: [
+    {
+      customType: "regex",
+      description: "Exact npm harness pins in the agent image's Mise config",
+      managerFilePatterns: ["/^runner/agent\\.mise\\.toml$/"],
+      matchStrings: ['"npm:(?<depName>[^"]+)" = (?:\\{ version = )?"(?<currentValue>\\d+\\.\\d+\\.\\d+)"'],
+      datasourceTemplate: "npm",
+      versioningTemplate: "npm",
+    },
+  ],
+  packageRules: [
+    {
+      matchManagers: ["custom.regex"],
+      matchFileNames: ["runner/agent.mise.toml"],
+      groupName: "agent harnesses",
+      groupSlug: "agent-harnesses",
+      prBodyNotes: [
+        "Golems get these harnesses only after a runner release: merge, then `mise run rollout -- release '<summary>'`.",
+        "Check the release notes for changed failure messages: `runner/container.cjs` classifies provider failures by each harness's error fields and text, which `ci` cannot produce offline.",
+      ],
+    },
+  ],
+}

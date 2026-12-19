@@ -22,7 +22,7 @@ Router changes deploy from `trunk` automatically; runner changes reach golems on
 | `router/` | the Worker: `src/lib.rs` is pure, host-tested policy; `src/edge.rs` and `src/edge/` do the wasm I/O; `src/coordinator.js` is the queue; `admin.*`, `registration.rs` and `seats.js` are the web pages |
 | `runner/` | the native `golem-runner`: snapshot, containers, verification, publication; `agent.Dockerfile` defines the agent image |
 | `x/` | the xtask behind most `mise` tasks |
-| `tools/` | Nushell and Node scripts: deploy, release and its integrity check, container test, queue repair helper |
+| `tools/` | Nushell and Node scripts: deploy, release and its integrity check, runner rollout, container test, queue repair helper |
 | `ops/` | byte-for-byte mirror of the private ops repository's workflows |
 | `accept.nu`, `contract.nuon` | the acceptance judge and the promises it checks |
 | `evidence/` | release integrity records and acceptance references |
@@ -65,7 +65,7 @@ flowchart TB
   end
   subgraph runner[" "]
     direction LR
-    Rel["release<br/>mise run release"] --> V["check<br/>mise run verify-release"] --> P["pin in the<br/>ops repository"] --> G["golems use<br/>the release"]
+    Rel["release and check<br/>rollout release"] --> P["pin in the ops repository<br/>rollout pin-ops, merge-ops"] --> Pr["probe and pin production<br/>rollout probe"] --> M["mirror<br/>rollout mirror, merge-mirror"] --> G["golems use<br/>the release"]
   end
   pr -->|"only when the runner changes"| runner
 ```
@@ -74,7 +74,7 @@ flowchart TB
 2. Get `mise run ci` green locally, then open the pull request and explain context, problem and outcome in prose.
 3. Merge once `ci` is green on the exact head and every review thread is resolved; `trunk` stays linear.
 4. After the merge CI deploys the router; `/health` on the Worker shows the deployed commit.
-5. A runner change is live only after a release, an integrity record and the ops pin, in the order [OPERATIONS.md](docs/OPERATIONS.md#release-and-verify) describes; a router change that needs new runner fields waits for that pin.
+5. A runner change is live only after `mise run rollout` released, verified, pinned and mirrored it, as [OPERATIONS.md](docs/OPERATIONS.md#release-and-verify) describes; a router change that needs new runner fields waits for that pin.
 
 Three things are never your call alone: limits and security boundaries, promises in `contract.nuon`, and runs that spend someone's seat, including `mise run accept`.
 Nothing from a target repository, no code, log or credential, ever enters this public repository.

@@ -1,0 +1,952 @@
+#!/usr/bin/env nu
+# Rolls a runner change out to golems in the order docs/OPERATIONS.md#release-and-verify describes:
+# release, ops pin, reviewed ops merge, no-seat identity probe and production pin, mirror, reviewed
+# mirror merge with deploy, health and agent image checks.
+# Each step re-reads GitHub, checks exact SHAs and refuses on drift instead of repairing it.
+# Steps record their progress in one JSON state file, so rerunning a step resumes it without
+# repeating a completed write; the two review points stop and print the exact resume command.
+
+const CODE = "isp-insoft-gmbh/isp-golem-xiv"
+const OPS = "isp-insoft-gmbh/isp-golem-xiv-ops"
+const OWNER = "isp-insoft-gmbh"
+const HEALTH = "https://isp-golem-xiv.isp-insoft-gmbh.workers.dev/health"
+const RUNNER_WORKFLOW = ".github/workflows/runner.yml"
+const CREDENTIAL_WORKFLOW = ".github/workflows/credential-runner.yml"
+const REPAIR_TEST = "tools/repair-unbound-test.mjs"
+const AGENT = "isp-golem-xiv agent"
+const CODEX_BOT = "chatgpt-codex-connector"
+# The probe job ignores both inputs, which the workflow requires; these match earlier manual probes.
+const PROBE_INPUTS = {repo: "isp-insoft-gmbh/isp-golem-xiv", golem: "identity-probe"}
+# Live ops file and its byte-for-byte mirror in this repository.
+const MIRROR = [
+  [ops code];
+  [".github/workflows/runner.yml" "ops/runner.yml"]
+  [".github/workflows/agent-image.yml" "ops/agent-image.yml"]
+  [".github/workflows/ci.yml" "ops/ci.yml"]
+  [".github/actionlint.yaml" "ops/actionlint.yaml"]
+  ["mise.toml" "ops/mise.toml"]
+]
+const EMPTY = {
+  version: 1
+  summary: null
+  source: null
+  tag: null
+  tag_object: null
+  release_run: null
+  sha256: null
+  mise: null
+  evidence_name: null
+  evidence: null
+  ops_base: null
+  ops_previous: null
+  ops_branch: null
+  ops_head: null
+  ops_pr: null
+  ops_ci: false
+  ops_review: null
+  ops_merge: null
+  ops_merged_ci: false
+  ops_branch_cleanup: null
+  probe_delivery: null
+  probe_run: null
+  production_pinned: false
+  mirror_base: null
+  mirror_branch: null
+  mirror_head: null
+  mirror_pr: null
+  mirror_ci: false
+  mirror_review: null
+  mirror_merge: null
+  deploy_run: null
+  image: null
+  done: false
+}
+
+# --- pure checks, exported for tools/rollout-test.nu -------------------------------------------
+
+export def tag-number [tag: string] {
+  if $tag !~ '^v\d+$' { error make {msg: $"not a release tag: ($tag)"} }
+  $tag | str substring 1.. | into int
+}
+
+# The ordinary runner pins in ops runner.yml: release tag, binary SHA-256 and host Mise version.
+export def runner-pins [workflow: string] {
+  let url = $workflow | parse --regex '(?m)^ {10}RUNNER_RELEASE_URL: https://github\.com/isp-insoft-gmbh/isp-golem-xiv/releases/download/(?<tag>v\d+)$'
+  let sha = $workflow | parse --regex '(?m)^ {10}RUNNER_SHA256: (?<sha>[0-9a-f]{64})$'
+  let mise = $workflow | parse --regex '(?m)^ {10}version: (?<mise>\d{4}\.\d{1,2}\.\d{1,3})$'
+  if ($url | length) != 1 or ($sha | length) != 1 or ($mise | length) != 1 {
+    error make {msg: "ops runner.yml must pin exactly one release URL, one RUNNER_SHA256 and one Mise version"}
+  }
+  {tag: $url.0.tag, sha256: $sha.0.sha, mise: $mise.0.mise}
+}
+
+# runner.yml with the new pins; refuses a downgrade and any change beyond the pin lines.
+export def pin-runner [workflow: string, tag: string, sha256: string, mise: string] {
+  let old = runner-pins $workflow
+  if (tag-number $tag) <= (tag-number $old.tag) {
+    error make {msg: $"ops already pins ($old.tag); refusing to pin ($tag), which is not newer"}
+  }
+  if $sha256 !~ '^[0-9a-f]{64}$' or $mise !~ '^\d{4}\.\d{1,2}\.\d{1,3}$' { error make {msg: "invalid runner digest or Mise version"} }
+  let pinned = $workflow
+    | str replace --regex '(?m)^( {10}RUNNER_RELEASE_URL: https://github\.com/isp-insoft-gmbh/isp-golem-xiv/releases/download/)v\d+$' ('${1}' + $tag)
+    | str replace --regex '(?m)^( {10}RUNNER_SHA256: )[0-9a-f]{64}$' ('${1}' + $sha256)
+    | str replace --regex '(?m)^( {10}version: )\d{4}\.\d{1,2}\.\d{1,3}$' ('${1}' + $mise)
+  if (runner-pins $pinned) != {tag: $tag, sha256: $sha256, mise: $mise} { error make {msg: "pinning runner.yml failed"} }
+  let before = $workflow | lines
+  let after = $pinned | lines
+  let changed = 0..<($before | length) | where {|i| ($before | get $i) != ($after | get $i) } | length
+  if ($before | length) != ($after | length) or $changed > 3 { error make {msg: "pinning runner.yml changed more than its pin lines"} }
+  $pinned
+}
+
+# tools/repair-unbound-test.mjs reconstructs historical workflows from the live one, so it names
+# the current digest and Mise pin; swap them, each of which must occur exactly once.
+export def swap-repair-pins [text: string, old: record, new: record] {
+  mut swapped = $text
+  let pairs = [
+    [("          RUNNER_SHA256: " + $old.sha256 + "\\n'") ("          RUNNER_SHA256: " + $new.sha256 + "\\n'")]
+    [("const currentMiseLine = '          version: " + $old.mise + "\\n';") ("const currentMiseLine = '          version: " + $new.mise + "\\n';")]
+  ]
+  for pair in $pairs {
+    if $pair.0 == $pair.1 { continue }
+    if (($swapped | split row $pair.0 | length) - 1) != 1 {
+      error make {msg: $"($REPAIR_TEST) must contain exactly once: ($pair.0)"}
+    }
+    $swapped = $swapped | str replace $pair.0 $pair.1
+  }
+  $swapped
+}
+
+def bot-login [login] { $login | default "" | str replace --regex '\[bot\]$' "" }
+
+# Whether Codex completed code and security review of exactly `head` without unresolved findings.
+export def codex-review [comments: list, head: string] {
+  let states = $comments
+    | where {|c| (bot-login $c.author?.login?) == $CODEX_BOT }
+    | each {|c| $c.body | parse --regex 'codex-review-state:v1 (?<state>\{.*\}) -->' | get -o 0.state }
+    | compact
+  if ($states | is-empty) { return {passed: false, why: "no Codex review summary"} }
+  let state = try { $states | last | from json } catch { null }
+  if $state == null { return {passed: false, why: "unreadable Codex review state"} }
+  let code = $state.code_review? | default {}
+  let security = $state.security_review? | default {}
+  let passed = (
+    $code.commit_sha? == $head and $code.status? == "completed" and $code.has_unresolved_findings? == false
+    and $security.commit_sha? == $head and $security.status? == "completed" and $security.has_unresolved_findings? != true
+  )
+  {passed: $passed, why: $"Codex code review ($code.status? | default unknown) on ($code.commit_sha? | default none), security review ($security.status? | default unknown) on ($security.commit_sha? | default none)"}
+}
+
+# The merge gate. `pr` is the GraphQL pull request; a substitute is the owner's approval of a
+# review other than Codex. It never relaxes the other conditions.
+export def review-gate [pr: record, head: string, operator: string, substitute: string, --merged] {
+  mut failures = []
+  if $merged {
+    if $pr.state != "MERGED" { $failures ++= [$"pull request is ($pr.state), not merged"] }
+  } else {
+    if $pr.state != "OPEN" { $failures ++= [$"pull request is ($pr.state), not open"] }
+    if $pr.mergeStateStatus != "CLEAN" { $failures ++= [$"merge state is ($pr.mergeStateStatus), not CLEAN"] }
+  }
+  if $pr.headRefOid != $head { $failures ++= [$"head moved to ($pr.headRefOid), reviewed ($head)"] }
+  if $pr.baseRefName != "trunk" { $failures ++= [$"base is ($pr.baseRefName), not trunk"] }
+  if $pr.reviewThreads.totalCount != 0 { $failures ++= [$"($pr.reviewThreads.totalCount) review threads; read them and resolve the change by hand"] }
+  if $pr.reviews.totalCount > ($pr.reviews.nodes | length) or $pr.comments.totalCount > ($pr.comments.nodes | length) {
+    $failures ++= ["too many reviews or comments to check"]
+  }
+  for review in ($pr.reviews.nodes | where state != "APPROVED") {
+    $failures ++= [$"unexpected ($review.state) review by ($review.author?.login? | default ghost)"]
+  }
+  let expected = [$CODEX_BOT $operator]
+  for comment in ($pr.comments.nodes | where {|c| (bot-login $c.author?.login?) not-in $expected }) {
+    $failures ++= [$"unexpected comment by ($comment.author?.login? | default ghost); read it"]
+  }
+  let codex = codex-review $pr.comments.nodes $head
+  let review = if $codex.passed { "Codex review" } else if ($substitute | str trim | is-not-empty) {
+    $"owner-approved substitute: ($substitute | str trim)"
+  } else {
+    $failures ++= [$"($codex.why); get a review, or with Oliver's approval pass --review-substitute '<approval reference>'"]
+    null
+  }
+  {failures: $failures, review: $review}
+}
+
+# Actions job logs prefix each line with an RFC 3339 timestamp.
+export def log-lines [log: string] {
+  $log | lines | each {|line| $line | ansi strip | str trim --right | str replace --regex '^\d{4}-\d\d-\d\dT[0-9:.]+Z ' "" }
+}
+
+export def probe-verdict [run: record, jobs: list, ops_sha: string, delivery: string] {
+  let job = {|name| $jobs | where name == $name | get -o 0.conclusion }
+  [
+    [($run.head_sha == $ops_sha) $"probe ran on ($run.head_sha), not the merged ops commit ($ops_sha)"]
+    [($run.path == $CREDENTIAL_WORKFLOW) $"probe ran ($run.path)"]
+    [($run.event == "workflow_dispatch") $"probe event was ($run.event)"]
+    [($run.head_branch == "trunk") $"probe ran on ($run.head_branch)"]
+    [($run.run_attempt == 1) $"probe is attempt ($run.run_attempt)"]
+    [($run.display_title == $"credential ($delivery)") $"probe run is titled ($run.display_title)"]
+    [($run.conclusion == "success") $"probe concluded ($run.conclusion)"]
+    [((do $job identity_probe) == "success") $"identity_probe concluded (do $job identity_probe | default missing)"]
+    [((do $job credential) == "skipped") $"credential job concluded (do $job credential | default missing), not skipped"]
+    [(($jobs | length) == 2) $"probe has ($jobs | length) jobs, expected identity_probe and credential"]
+  ] | where {|check| not $check.0 } | each {|check| $check.1 }
+}
+
+export def deploy-verdict [log: string, trunk: string, ops_sha: string] {
+  let lines = log-lines $log
+  let pins = $lines | parse --regex '^\s+CREDENTIAL_WORKFLOW_SHA: (?<sha>\S*)$' | get sha
+  [
+    [(($pins | is-not-empty) and ($pins | all {|pin| $pin == $ops_sha })) $"deploy used CREDENTIAL_WORKFLOW_SHA ($pins | uniq | str join ', ' | default none), expected ($ops_sha)"]
+    [($"Deployed isp-golem-xiv at ($trunk)" in $lines) $"deploy log does not report deploying ($trunk)"]
+    [("Skip superseded trunk revision" not-in $lines) "deploy skipped a superseded trunk revision"]
+  ] | where {|check| not $check.0 } | each {|check| $check.1 }
+}
+
+# "built, cached" or "cache hit" when the ops agent-image job warmed the cache; errors otherwise.
+export def image-verdict [job: record, log: string] {
+  let step = {|name| $job.steps | where name == $name | get -o 0.conclusion }
+  if $job.conclusion != "success" { error make {msg: $"agent-image job concluded ($job.conclusion)"} }
+  if (do $step "Look for the cached agent image") != "success" { error make {msg: "agent-image cache lookup did not succeed"} }
+  match (do $step "Build the agent image") {
+    "skipped" => "cache hit"
+    "success" => {
+      if "golem image: built, cached" not-in (log-lines $log) { error make {msg: "agent-image built the image but did not log 'golem image: built, cached'"} }
+      "built, cached"
+    }
+    $other => { error make {msg: $"agent-image build step concluded ($other | default missing)"} }
+  }
+}
+
+# The step that continues a rollout in this state.
+export def next-step [state] {
+  if $state == null or $state.done or $state.evidence == null { return "release" }
+  if not $state.ops_ci { return "pin-ops" }
+  if not $state.ops_merged_ci { return "merge-ops" }
+  if not $state.production_pinned { return "probe" }
+  if not $state.mirror_ci { return "mirror" }
+  "merge-mirror"
+}
+
+# --- boundary -----------------------------------------------------------------------------------
+
+# Every call to GitHub, production health and Node passes here. GOLEM_ROLLOUT_MOCK names a Nu
+# script that stands in for them in tools/rollout-test.nu; a script's main gets no stdin, so the
+# request body travels in GOLEM_ROLLOUT_MOCK_INPUT. It is a test hook with the trust of PATH.
+def --wrapped external [program: string, ...args] {
+  let input = $in
+  let mock = $env.GOLEM_ROLLOUT_MOCK? | default ""
+  if ($mock | is-empty) {
+    $input | run-external $program ...$args | complete
+  } else {
+    with-env {GOLEM_ROLLOUT_MOCK_INPUT: ($input | default "")} {
+      run-external $nu.current-exe "--no-config-file" $mock $program ...$args | complete
+    }
+  }
+}
+
+# Request bodies go through stdin and are never part of an error message.
+def --wrapped gh [...args] {
+  let result = $in | external "gh" ...$args
+  if $result.exit_code != 0 {
+    # Wrapped arguments can arrive as globs.
+    let request = $args | each {|a| $a | into string } | where {|a| not ($a | str starts-with "query=") } | first 5 | str join " "
+    error make {msg: $"gh ($request) failed: ($result.stderr | str trim)"}
+  }
+  $result.stdout
+}
+
+def api [path: string] { gh api $path | from json }
+
+# Every page of a list endpoint.
+def api-all [path: string] {
+  gh api --paginate --slurp $path | from json | reduce --fold [] {|page, all| $all ++ $page }
+}
+
+def api-or-null [path: string] {
+  let result = external "gh" api $path
+  if $result.exit_code == 0 { return ($result.stdout | from json) }
+  if ($result.stderr | str contains "HTTP 404") { return null }
+  error make {msg: $"gh api ($path) failed: ($result.stderr | str trim)"}
+}
+
+def send [method: string, path: string, body: record] {
+  $body | to json --raw | gh api --method $method $path --input - | from json
+}
+
+def health-version [] {
+  let health = if ($env.GOLEM_ROLLOUT_MOCK? | default "" | is-not-empty) {
+    let result = external "health"
+    if $result.exit_code == 0 { $result.stdout | from json } else { {} }
+  } else {
+    try { http get --max-time 15sec --redirect-mode error $HEALTH } catch { {} }
+  }
+  if ($health.app? | default "") != "isp-golem-xiv" { return null }
+  $health.version?
+}
+
+def ref-sha [repo: string, ref: string] { (api $"repos/($repo)/git/ref/($ref)").object.sha }
+
+def ref-sha-or-null [repo: string, ref: string] { api-or-null $"repos/($repo)/git/ref/($ref)" | get -o object.sha }
+
+def file [repo: string, path: string, ref: string] {
+  let found = api $"repos/($repo)/contents/($path)?ref=($ref)"
+  if ($found.type? != "file") or ($found.encoding? != "base64") { error make {msg: $"($repo):($path) at ($ref) is not a base64 file"} }
+  let base64 = $found.content | str replace --all "\n" ""
+  {sha: $found.sha, base64: $base64, text: ($base64 | decode base64 | decode utf-8)}
+}
+
+def author [] {
+  let user = api user
+  let configured = do { ^git config user.email } | complete
+  let email = $configured.stdout | str trim
+  {name: $AGENT, email: (if ($email | is-empty) { $"($user.id)+($user.login)@users.noreply.github.com" } else { $email })}
+}
+
+def operator [] { (api user).login }
+
+def credential-pin [] {
+  api-or-null $"repos/($CODE)/environments/production/variables/CREDENTIAL_WORKFLOW_SHA" | get -o value
+}
+
+def pull [repo: string, number: int] { api $"repos/($repo)/pulls/($number)" }
+
+def pull-facts [repo: string, number: int] {
+  let name = $repo | split row "/"
+  let query = 'query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { state headRefOid baseRefName mergeStateStatus reviewThreads(first: 1) { totalCount } reviews(first: 100) { totalCount nodes { author { login } state } } comments(first: 100) { totalCount nodes { author { login } body } } } } }'
+  let facts = {||
+    gh api graphql -f $"query=($query)" -f $"owner=($name.0)" -f $"name=($name.1)" -F $"number=($number)" | from json | get data.repository.pullRequest
+  }
+  # GitHub computes the merge state lazily and reports UNKNOWN until it has.
+  wait-for $"merge state of ($repo)#($number)" 5min {||
+    let pr = do $facts
+    if $pr.state == "OPEN" and $pr.mergeStateStatus == "UNKNOWN" { null } else { $pr }
+  }
+}
+
+def compare-files [repo: string, base: string, head: string] {
+  let comparison = api $"repos/($repo)/compare/($base)...($head)"
+  if $comparison.status != "ahead" or $comparison.behind_by != 0 {
+    error make {msg: $"($repo) ($head) is not strictly ahead of ($base)"}
+  }
+  {ahead: $comparison.ahead_by, files: ($comparison.files | get filename | sort)}
+}
+
+# --- waiting ------------------------------------------------------------------------------------
+
+def limit [default: duration] {
+  let seconds = $env.GOLEM_ROLLOUT_TIMEOUT_SECONDS? | default ""
+  if ($seconds | is-empty) { $default } else { ($seconds | into int) * 1sec }
+}
+
+# Polls `check` until it returns non-null; errors in `check` end the wait.
+def wait-for [what: string, timeout: duration, check: closure] {
+  let interval = ($env.GOLEM_ROLLOUT_POLL_SECONDS? | default "20" | into int) * 1sec
+  let deadline = (date now) + (limit $timeout)
+  loop {
+    let result = do $check
+    if $result != null { return $result }
+    if (date now) > $deadline { error make {msg: $"timed out waiting for ($what); rerun the same command to resume"} }
+    print $"waiting for ($what)"
+    sleep $interval
+  }
+}
+
+# The `ci` check GitHub Actions reports on exactly this commit.
+def ci-check [repo: string, sha: string] {
+  let checks = api $"repos/($repo)/commits/($sha)/check-runs?check_name=ci" | get check_runs | where {|c| $c.app?.slug? == "github-actions" }
+  if ($checks | is-empty) or ($checks | any {|c| $c.status != "completed" }) { return null }
+  let failed = $checks | where conclusion != "success"
+  if ($failed | is-not-empty) { error make {msg: $"ci concluded ($failed.0.conclusion) on ($repo)@($sha)"} }
+  true
+}
+
+def wait-ci [repo: string, sha: string] {
+  wait-for $"ci on ($repo)@($sha)" 60min {|| ci-check $repo $sha } | ignore
+}
+
+# The latest run of a workflow for a push of exactly `sha`; null while it is missing or running.
+def workflow-run [repo: string, workflow: string, sha: string, query: string = ""] {
+  let runs = api $"repos/($repo)/actions/workflows/($workflow)/runs?head_sha=($sha)&event=push&per_page=20($query)"
+    | get workflow_runs | where head_sha == $sha
+  if ($runs | is-empty) { return null }
+  let run = $runs | sort-by id | last
+  if $run.status != "completed" { return null }
+  if $run.conclusion != "success" { error make {msg: $"($workflow) run ($run.id) on ($repo)@($sha) concluded ($run.conclusion)"} }
+  $run
+}
+
+def wait-workflow [repo: string, workflow: string, sha: string, timeout: duration] {
+  wait-for $"($workflow) on ($repo)@($sha)" $timeout {|| workflow-run $repo $workflow $sha }
+}
+
+def jobs [repo: string, run: int] { api $"repos/($repo)/actions/runs/($run)/jobs?per_page=100" | get jobs }
+
+# Fetched only to match fixed lines; never printed.
+def job-log [repo: string, job: int] { gh api --allow-escape-sequences $"repos/($repo)/actions/jobs/($job)/logs" }
+
+# --- state --------------------------------------------------------------------------------------
+
+# In the Git common directory of the clone holding this script: it survives reboots, is shared
+# by every worktree of that clone, and is never committed. GOLEM_ROLLOUT_STATE overrides it.
+def state-path [] {
+  let override = $env.GOLEM_ROLLOUT_STATE? | default ""
+  if ($override | is-not-empty) { return $override }
+  let common = do { ^git -C ($env.FILE_PWD | path dirname) rev-parse --path-format=absolute --git-common-dir } | complete
+  if $common.exit_code != 0 { error make {msg: $"cannot find the Git common directory for rollout state: ($common.stderr | str trim)"} }
+  $common.stdout | str trim | path join "isp-golem-xiv-rollout.json"
+}
+
+def load-state [] {
+  let path = state-path
+  if not ($path | path exists) { return null }
+  let state = open --raw $path | decode utf-8 | from json
+  if $state.version? != 1 { error make {msg: $"($path) is not a version 1 rollout state"} }
+  $EMPTY | merge $state
+}
+
+def save-state [state: record] {
+  let path = state-path
+  $state | to json | save --force $"($path).tmp"
+  mv --force $"($path).tmp" $path
+  $state
+}
+
+# Moves the state aside, or with --keep copies it, next to the live state file.
+def archive-state [state: record, reason: string, --keep] {
+  let path = state-path
+  let archived = $path | str replace --regex '\.json$' $"-($state.tag | default untagged)-($reason)-(date now | format date '%Y%m%dT%H%M%S').json"
+  if $keep { cp $path $archived } else { mv $path $archived }
+  print $"archived ($path) as ($archived)"
+}
+
+def require [step: string] {
+  let state = load-state
+  if $state != null and $state.done {
+    if $step == "merge-mirror" { return $state }
+    error make {msg: $"the rollout of ($state.tag) is done; `mise run rollout -- release '<summary>'` starts the next"}
+  }
+  let next = next-step $state
+  let order = [release pin-ops merge-ops probe mirror merge-mirror]
+  if ($order | enumerate | where item == $next | get 0.index) < ($order | enumerate | where item == $step | get 0.index) {
+    error make {msg: $"($step) comes after ($next); run: mise run rollout -- ($next)"}
+  }
+  $state
+}
+
+def resume-hint [step: string] {
+  let command = match $step {
+    "release" => "mise run rollout -- release '<summary>'"
+    $other => $"mise run rollout -- ($other)"
+  }
+  print $"next: ($command)"
+}
+
+def review-stop [what: string, url: string, head: string, step: string] {
+  print ""
+  print $"REVIEW POINT: ($what)"
+  print $"  ($url) at ($head)"
+  print "  Read every comment, review and thread; the gate refuses any thread, any review other than an approval and any comment not by Codex or you."
+  print "  The gate also requires a CLEAN merge state, green ci on this exact head and a completed Codex review of it without unresolved findings."
+  print $"  Resume after review:    mise run rollout -- ($step)"
+  print $"  Owner-approved instead: mise run rollout -- ($step) --review-substitute '<approval reference>'"
+}
+
+# --- release ------------------------------------------------------------------------------------
+
+def latest-tag [] {
+  let tags = api-all $"repos/($CODE)/git/matching-refs/tags/v?per_page=100"
+    | where ref =~ '^refs/tags/v\d+$'
+    | each {|ref| {tag: ($ref.ref | str replace "refs/tags/" ""), object: $ref.object.sha, type: $ref.object.type} }
+    | insert number {|t| tag-number $t.tag }
+  if ($tags | is-empty) { return null }
+  let latest = $tags | sort-by number | last
+  if $latest.type != "tag" { return ($latest | insert target $latest.object | insert message null) }
+  let annotation = api $"repos/($CODE)/git/tags/($latest.object)"
+  $latest | insert target $annotation.object.sha | insert message ($annotation.message | str trim)
+}
+
+def require-deployed-trunk [trunk: string] {
+  for workflow in [ci.yml deploy.yml] {
+    if (workflow-run $CODE $workflow $trunk) == null { error make {msg: $"($workflow) has not passed on trunk ($trunk); wait for it or fix it first"} }
+  }
+  let deployed = health-version
+  if $deployed != $trunk { error make {msg: $"/health reports ($deployed | default unknown), not trunk ($trunk)"} }
+}
+
+def tag-release [state: record] {
+  let trunk = ref-sha $CODE heads/trunk
+  require-deployed-trunk $trunk
+  let latest = latest-tag
+  if $latest != null and $latest.target == $trunk {
+    # Only this rollout's own tag, left behind by an interrupted run, is adopted.
+    if $latest.type != "tag" or $latest.message != $state.summary {
+      error make {msg: $"trunk ($trunk) is already released as ($latest.tag); merge the runner change first"}
+    }
+    print $"adopting ($latest.tag), which this rollout already pushed"
+    return ($state | merge {source: $trunk, tag: $latest.tag, tag_object: $latest.object})
+  }
+  let tag = $"v(($latest | get -o number | default (-1)) + 1)"
+  let tagger = author | insert date (date now | date to-timezone UTC | format date "%Y-%m-%dT%H:%M:%SZ")
+  let annotation = send POST $"repos/($CODE)/git/tags" {tag: $tag, message: $"($state.summary)\n", object: $trunk, type: commit, tagger: $tagger}
+  if $annotation.object.sha != $trunk { error make {msg: $"GitHub annotated ($annotation.object.sha), not ($trunk)"} }
+  send POST $"repos/($CODE)/git/refs" {ref: $"refs/tags/($tag)", sha: $annotation.sha} | ignore
+  print $"pushed annotated ($tag) at ($trunk); CI validates and publishes it"
+  $state | merge {source: $trunk, tag: $tag, tag_object: $annotation.sha}
+}
+
+def wait-release-run [tag: string, source: string] {
+  wait-for $"release run of ($tag)" 60min {||
+    let runs = api $"repos/($CODE)/actions/workflows/release.yml/runs?branch=($tag)&event=push&per_page=10"
+      | get workflow_runs | where {|run| $run.head_branch == $tag and $run.head_sha == $source }
+    if ($runs | length) > 1 { error make {msg: $"($tag) has ($runs | length) release runs"} }
+    if ($runs | is-empty) or $runs.0.status != "completed" { return null }
+    if $runs.0.conclusion != "success" {
+      error make {msg: $"release run ($runs.0.id) of ($tag) concluded ($runs.0.conclusion); numbers are never reused: fix trunk, `mise run rollout -- reset`, then release again"}
+    }
+    $runs.0
+  }
+}
+
+def verify-release [state: record, root: string] {
+  let out = $nu.temp-dir | path join $"isp-golem-xiv-verify-($state.tag)-(random uuid).json"
+  let checked = external "node" ($root | path join tools verify-release.mjs) $state.tag $state.source --out $out
+  if $checked.exit_code != 0 {
+    rm --force $out
+    error make {msg: $"verify-release refused ($state.tag): ($checked.stderr | str trim)"}
+  }
+  let text = open --raw $out | decode utf-8
+  rm $out
+  let record = $text | from json
+  let mise = $record.embeddedMiseAssertion | parse --regex "^RUN mise --version \\| grep '\\^(?<v>\\d{4}\\.\\d{1,2}\\.\\d{1,3}) '$"
+  let held = [
+    ($record.release == $state.tag) ($record.source == $state.source) ($record.releaseRun == $state.release_run)
+    ($record.sha256 =~ '^[0-9a-f]{64}$') $record.githubDigestMatches $record.sidecarMatches $record.manifestMatches
+    $record.knownStringsPresent ($record.embeddedMiseAssertionCount == 1) (($mise | length) == 1)
+  ]
+  if not ($held | all {|ok| $ok == true }) { error make {msg: $"verify-release record for ($state.tag) does not match this rollout"} }
+  let day = $record.verifiedAt | into datetime | format date "%Y%m%d"
+  {sha256: $record.sha256, mise: $mise.0.v, evidence_name: $"evidence/native-($state.tag)-integrity-($day).json", evidence: $text}
+}
+
+# Open or merged pull requests from a branch; a closed, unmerged one no longer claims it.
+def live-pulls [repo: string, branch: string] {
+  api $"repos/($repo)/pulls?head=($OWNER):($branch)&state=all" | where {|pr| $pr.state == "open" or $pr.merged_at? != null }
+}
+
+# Best effort after a merge: deletes the branch only while it still points at the merged head,
+# and reports what happened instead of failing.
+export def delete-branch [repo: string, branch: string, head: string] {
+  try {
+    let current = ref-sha-or-null $repo $"heads/($branch)"
+    if $current == null { return "already deleted" }
+    if $current != $head { return $"kept: it moved to ($current)" }
+    let deleted = external "gh" api --method DELETE $"repos/($repo)/git/refs/heads/($branch)"
+    if $deleted.exit_code == 0 { "deleted" } else { $"not deleted: ($deleted.stderr | str trim)" }
+  } catch {|error| $"not deleted: ($error.msg)" }
+}
+
+# --- ops pin ------------------------------------------------------------------------------------
+
+# The mirror here must equal live ops before ops changes, or someone changed ops outside a rollout.
+def require-mirror [ops_sha: string, code_sha: string] {
+  for pair in $MIRROR {
+    let live = (api $"repos/($OPS)/contents/($pair.ops)?ref=($ops_sha)").sha
+    let mirrored = (api $"repos/($CODE)/contents/($pair.code)?ref=($code_sha)").sha
+    if $live != $mirrored { error make {msg: $"live ops ($pair.ops) at ($ops_sha) differs from ($pair.code) at ($code_sha); reconcile the mirror first"} }
+  }
+}
+
+def expected-ops-workflow [state: record] {
+  pin-runner (file $OPS $RUNNER_WORKFLOW $state.ops_base).text $state.tag $state.sha256 $state.mise
+}
+
+def verify-ops-commit [state: record, commit: string] {
+  let changed = compare-files $OPS $state.ops_base $commit
+  if $changed != {ahead: 1, files: [$RUNNER_WORKFLOW]} { error make {msg: $"ops ($commit) is not exactly one runner.yml commit on ($state.ops_base)"} }
+  if (file $OPS $RUNNER_WORKFLOW $commit).text != (expected-ops-workflow $state) { error make {msg: $"ops runner.yml at ($commit) differs from the verified pin"} }
+}
+
+def verify-ops-pr [state: record] {
+  let pr = pull $OPS $state.ops_pr
+  if $pr.head.sha != $state.ops_head or $pr.head.ref != $state.ops_branch or $pr.base.ref != "trunk" {
+    error make {msg: $"ops #($state.ops_pr) is ($pr.head.ref)@($pr.head.sha) into ($pr.base.ref), expected ($state.ops_branch)@($state.ops_head) into trunk"}
+  }
+  verify-ops-commit $state $state.ops_head
+  $pr
+}
+
+def "main pin-ops" [] {
+  mut state = require pin-ops
+  if $state.ops_base == null {
+    let base = ref-sha $OPS heads/trunk
+    require-mirror $base (ref-sha $CODE heads/trunk)
+    let workflow = file $OPS $RUNNER_WORKFLOW $base
+    let previous = runner-pins $workflow.text | insert blob $workflow.sha
+    pin-runner $workflow.text $state.tag $state.sha256 $state.mise | ignore
+    $state = save-state ($state | merge {ops_base: $base, ops_previous: $previous, ops_branch: $"pin/runner-($state.tag)"})
+  }
+  if $state.ops_head == null {
+    let trunk = ref-sha $OPS heads/trunk
+    if $trunk != $state.ops_base { error make {msg: $"ops trunk moved from ($state.ops_base) to ($trunk); `mise run rollout -- reset` after checking it"} }
+    let branch = ref-sha-or-null $OPS $"heads/($state.ops_branch)"
+    let head = if $branch == null or $branch == $state.ops_base {
+      if $branch == null {
+        send POST $"repos/($OPS)/git/refs" {ref: $"refs/heads/($state.ops_branch)", sha: $state.ops_base} | ignore
+      }
+      let identity = author
+      let expected = expected-ops-workflow $state
+      let commit = send PUT $"repos/($OPS)/contents/($RUNNER_WORKFLOW)" {
+        message: $"Pin verified runner ($state.tag): ($state.summary)"
+        content: ($expected | encode base64)
+        sha: $state.ops_previous.blob
+        branch: $state.ops_branch
+        author: $identity
+        committer: $identity
+      }
+      $commit.commit.sha
+    } else {
+      # An interrupted run committed but did not record it; adopt only the exact pin commit.
+      verify-ops-commit $state $branch
+      $branch
+    }
+    $state = save-state ($state | merge {ops_head: $head})
+  }
+  if $state.ops_pr == null {
+    let existing = live-pulls $OPS $state.ops_branch
+    let pr = if ($existing | is-empty) {
+      send POST $"repos/($OPS)/pulls" {
+        title: $"Pin verified runner ($state.tag)"
+        head: $state.ops_branch
+        base: trunk
+        body: ([
+          "Update only the ordinary runner URL and digest."
+          $"Verified release run ($state.release_run) against source ($state.source): GitHub asset digest, sidecar and manifest match."
+          $"SHA-256: ($state.sha256)."
+          "After merge, `mise run rollout -- probe` verifies the exact ops commit with the no-seat identity probe before rotating the production credential workflow pin."
+        ] | str join "\n")
+      }
+    } else if ($existing | length) == 1 and $existing.0.state == "open" and $existing.0.head.sha == $state.ops_head {
+      $existing.0
+    } else {
+      error make {msg: $"($state.ops_branch) already has pull requests that are not this pin; inspect them"}
+    }
+    $state = save-state ($state | merge {ops_pr: $pr.number})
+  }
+  let pr = verify-ops-pr $state
+  wait-ci $OPS $state.ops_head
+  $state = save-state ($state | merge {ops_ci: true})
+  review-stop $"ops pin of ($state.tag)" $pr.html_url $state.ops_head merge-ops
+}
+
+def "main merge-ops" [
+  --review-substitute: string = "" # owner approval reference when no Codex review passed
+] {
+  mut state = require merge-ops
+  if $state.ops_merge == null {
+    let pr = verify-ops-pr $state
+    let trunk = ref-sha $OPS heads/trunk
+    if $trunk != $state.ops_base and not $pr.merged { error make {msg: $"ops trunk moved from ($state.ops_base) to ($trunk); the pin no longer applies to it"} }
+    if (ci-check $OPS $state.ops_head) == null { error make {msg: $"ci has not finished on ($state.ops_head)"} }
+    let gate = review-gate (pull-facts $OPS $state.ops_pr) $state.ops_head (operator) $review_substitute --merged=$pr.merged
+    if ($gate.failures | is-not-empty) { error make {msg: (["ops merge gate refused:"] ++ ($gate.failures | each {|f| $"  - ($f)" }) | str join "\n")} }
+    $state = save-state ($state | merge {ops_review: $gate.review})
+    let merge = if $pr.merged {
+      print $"ops #($state.ops_pr) is already merged; adopting it after the gate"
+      $pr.merge_commit_sha
+    } else {
+      (send PUT $"repos/($OPS)/pulls/($state.ops_pr)/merge" {merge_method: squash, sha: $state.ops_head}).sha
+    }
+    $state = save-state ($state | merge {ops_merge: $merge})
+  }
+  let trunk = ref-sha $OPS heads/trunk
+  if $trunk != $state.ops_merge { error make {msg: $"ops trunk is ($trunk), not the pin merge ($state.ops_merge); the probe would test another commit"} }
+  verify-ops-commit $state $state.ops_merge
+  if $state.ops_branch_cleanup == null {
+    let cleanup = delete-branch $OPS $state.ops_branch $state.ops_head
+    print $"ops branch ($state.ops_branch): ($cleanup)"
+    $state = save-state ($state | merge {ops_branch_cleanup: $cleanup})
+  }
+  wait-ci $OPS $state.ops_merge
+  $state = save-state ($state | merge {ops_merged_ci: true})
+  print $"ops pin merged at ($state.ops_merge) after ($state.ops_review)"
+  resume-hint probe
+}
+
+# --- probe and production pin -------------------------------------------------------------------
+
+def "main probe" [
+  --fresh # dispatch a new probe after a failed one
+] {
+  mut state = require probe
+  if $state.production_pinned { print $"production already pins ($state.ops_merge)"; resume-hint mirror; return }
+  let trunk = ref-sha $OPS heads/trunk
+  if $trunk != $state.ops_merge { error make {msg: $"ops trunk is ($trunk), not the pin merge ($state.ops_merge)"} }
+  let pinned = credential-pin
+  if $pinned not-in [$state.ops_base $state.ops_merge] {
+    error make {msg: $"production CREDENTIAL_WORKFLOW_SHA is ($pinned | default unset), expected the pre-rollout ops trunk ($state.ops_base)"}
+  }
+  if $state.probe_run == null or $fresh {
+    let delivery = random uuid
+    $state = save-state ($state | merge {probe_delivery: $delivery, probe_run: null})
+    let dispatched = send POST $"repos/($OPS)/actions/workflows/credential-runner.yml/dispatches" {
+      ref: trunk
+      inputs: ($PROBE_INPUTS | merge {request: ({delivery_id: $delivery} | to json --raw), probe: "true"})
+      return_run_details: true
+    }
+    let ops_merge = $state.ops_merge
+    let run = if ($dispatched | get -o workflow_run_id) != null { $dispatched.workflow_run_id } else {
+      # The probe holds no credential, so finding it by its unique title is safe.
+      wait-for $"probe run titled credential ($delivery)" 5min {||
+        api $"repos/($OPS)/actions/workflows/credential-runner.yml/runs?event=workflow_dispatch&head_sha=($ops_merge)&per_page=50"
+          | get workflow_runs | where display_title == $"credential ($delivery)" | get -o 0.id
+      }
+    }
+    $state = save-state ($state | merge {probe_run: $run})
+    print $"dispatched no-seat identity probe ($run) with delivery ($delivery)"
+  }
+  let run_id = $state.probe_run
+  let run = wait-for $"identity probe ($run_id)" 15min {||
+    let run = api $"repos/($OPS)/actions/runs/($run_id)"
+    if $run.status == "completed" { $run } else { null }
+  }
+  let failures = probe-verdict $run (jobs $OPS $run.id) $state.ops_merge $state.probe_delivery
+  if ($failures | is-not-empty) {
+    error make {msg: (["identity probe refused; production pin unchanged:"] ++ ($failures | each {|f| $"  - ($f)" }) ++ ["after investigating, dispatch another with: mise run rollout -- probe --fresh"] | str join "\n")}
+  }
+  # GitHub has no compare-and-set for variables: recheck right before writing, verify after.
+  let current = credential-pin
+  if $current == $state.ops_base {
+    send PATCH $"repos/($CODE)/environments/production/variables/CREDENTIAL_WORKFLOW_SHA" {name: CREDENTIAL_WORKFLOW_SHA, value: $state.ops_merge} | ignore
+  } else if $current != $state.ops_merge {
+    error make {msg: $"production CREDENTIAL_WORKFLOW_SHA changed to ($current | default unset) during the rollout; not overwriting it"}
+  }
+  if (credential-pin) != $state.ops_merge { error make {msg: "production CREDENTIAL_WORKFLOW_SHA did not take the new value"} }
+  $state = save-state ($state | merge {production_pinned: true})
+  print $"probe ($run.id) passed on ($state.ops_merge); production CREDENTIAL_WORKFLOW_SHA now pins it, the mirror merge deploys it"
+  resume-hint mirror
+}
+
+# --- mirror -------------------------------------------------------------------------------------
+
+def require-ops-pinned [state: record] {
+  let trunk = ref-sha $OPS heads/trunk
+  if $trunk != $state.ops_merge { error make {msg: $"ops trunk moved to ($trunk) after the pin merge ($state.ops_merge)"} }
+  let pinned = credential-pin
+  if $pinned != $state.ops_merge { error make {msg: $"production CREDENTIAL_WORKFLOW_SHA is ($pinned | default unset), not ($state.ops_merge)"} }
+}
+
+# The mirror equals live ops byte for byte: Git blob IDs are content hashes.
+def require-mirrored [state: record, commit: string] {
+  for pair in $MIRROR {
+    let live = (api $"repos/($OPS)/contents/($pair.ops)?ref=($state.ops_merge)").sha
+    let mirrored = (api $"repos/($CODE)/contents/($pair.code)?ref=($commit)").sha
+    if $live != $mirrored { error make {msg: $"($pair.code) at ($commit) is not byte-identical to live ops ($pair.ops) at ($state.ops_merge)"} }
+  }
+}
+
+def mirror-files [state: record] { [ops/runner.yml $REPAIR_TEST $state.evidence_name] | sort }
+
+def verify-mirror-commit [state: record, base: string, commit: string] {
+  let changed = compare-files $CODE $base $commit
+  if $changed != {ahead: 1, files: (mirror-files $state)} { error make {msg: $"($commit) is not exactly the mirror commit on ($base)"} }
+  require-mirrored $state $commit
+  if (file $CODE $state.evidence_name $commit).text != $state.evidence { error make {msg: $"($state.evidence_name) at ($commit) is not the verified record"} }
+}
+
+def verify-mirror-pr [state: record] {
+  let pr = pull $CODE $state.mirror_pr
+  if $pr.head.sha != $state.mirror_head or $pr.head.ref != $state.mirror_branch or $pr.base.ref != "trunk" {
+    error make {msg: $"#($state.mirror_pr) is ($pr.head.ref)@($pr.head.sha) into ($pr.base.ref), expected ($state.mirror_branch)@($state.mirror_head) into trunk"}
+  }
+  verify-mirror-commit $state $state.mirror_base $state.mirror_head
+  $pr
+}
+
+def mirror-commit [state: record, base: string] {
+  let live = file $OPS $RUNNER_WORKFLOW $state.ops_merge
+  for pair in ($MIRROR | skip 1) {
+    if (api $"repos/($OPS)/contents/($pair.ops)?ref=($state.ops_merge)").sha != (api $"repos/($CODE)/contents/($pair.code)?ref=($base)").sha {
+      error make {msg: $"live ops ($pair.ops) differs from ($pair.code) on trunk; only runner.yml may change in a rollout"}
+    }
+  }
+  if (api $"repos/($CODE)/contents/ops/runner.yml?ref=($base)").sha != $state.ops_previous.blob {
+    error make {msg: "ops/runner.yml on trunk is not the pre-rollout live workflow"}
+  }
+  if (api-or-null $"repos/($CODE)/contents/($state.evidence_name)?ref=($base)") != null { error make {msg: $"($state.evidence_name) already exists on trunk"} }
+  let repair = swap-repair-pins (file $CODE $REPAIR_TEST $base).text $state.ops_previous {sha256: $state.sha256, mise: $state.mise}
+  let blob = {|base64| (send POST $"repos/($CODE)/git/blobs" {content: $base64, encoding: base64}).sha }
+  let runner = do $blob $live.base64
+  if $runner != $live.sha { error make {msg: "GitHub stored different bytes for ops/runner.yml"} }
+  let tree = send POST $"repos/($CODE)/git/trees" {
+    base_tree: (api $"repos/($CODE)/git/commits/($base)").tree.sha
+    tree: [
+      {path: ops/runner.yml, mode: "100644", type: blob, sha: $runner}
+      {path: $REPAIR_TEST, mode: "100644", type: blob, sha: (do $blob ($repair | encode base64))}
+      {path: $state.evidence_name, mode: "100644", type: blob, sha: (do $blob ($state.evidence | encode base64))}
+    ]
+  }
+  let commit = send POST $"repos/($CODE)/git/commits" {
+    message: $"Record ($state.tag) integrity and mirror the verified ordinary runner pin"
+    tree: $tree.sha
+    parents: [$base]
+    author: (author)
+  }
+  $commit.sha
+}
+
+def "main mirror" [] {
+  mut state = require mirror
+  require-ops-pinned $state
+  if $state.mirror_head == null {
+    let branch = $"ops/runner-($state.tag)"
+    if (ref-sha-or-null $CODE $"heads/($branch)") != null or (live-pulls $CODE $branch | is-not-empty) {
+      error make {msg: $"($branch) or an open pull request from it exists; close the pull request and delete the branch first"}
+    }
+    let base = ref-sha $CODE heads/trunk
+    let commit = mirror-commit $state $base
+    $state = save-state ($state | merge {mirror_base: $base, mirror_head: $commit, mirror_branch: $"ops/runner-($state.tag)"})
+  }
+  let branch = ref-sha-or-null $CODE $"heads/($state.mirror_branch)"
+  if $branch == null and $state.mirror_pr == null {
+    send POST $"repos/($CODE)/git/refs" {ref: $"refs/heads/($state.mirror_branch)", sha: $state.mirror_head} | ignore
+  } else if $branch != $state.mirror_head and $state.mirror_pr == null {
+    error make {msg: $"($state.mirror_branch) exists at ($branch | default deleted), not ($state.mirror_head); inspect it"}
+  }
+  if $state.mirror_pr == null {
+    let existing = live-pulls $CODE $state.mirror_branch
+    let pr = if ($existing | is-empty) {
+      send POST $"repos/($CODE)/pulls" {
+        title: $"Mirror the ($state.tag) runner pin and record release integrity"
+        head: $state.mirror_branch
+        base: trunk
+        body: ([
+          $"Mirror ops #($state.ops_pr) at ($state.ops_merge)."
+          $"Release verification: run ($state.release_run) on ($state.source); SHA-256 ($state.sha256)."
+          $"No-seat identity probe ($state.probe_run) succeeded on the exact ops merge commit with the credential job skipped."
+          "Production CREDENTIAL_WORKFLOW_SHA now points to that commit; trunk deployment activates it."
+          $"Ops pin merged after ($state.ops_review)."
+          ""
+          "Created by `mise run rollout -- mirror`."
+        ] | str join "\n")
+      }
+    } else if ($existing | length) == 1 and $existing.0.state == "open" and $existing.0.head.sha == $state.mirror_head {
+      $existing.0
+    } else {
+      error make {msg: $"($state.mirror_branch) already has pull requests that are not this mirror; inspect them"}
+    }
+    $state = save-state ($state | merge {mirror_pr: $pr.number})
+  }
+  let pr = verify-mirror-pr $state
+  wait-ci $CODE $state.mirror_head
+  $state = save-state ($state | merge {mirror_ci: true})
+  review-stop $"mirror of ($state.tag)" $pr.html_url $state.mirror_head merge-mirror
+}
+
+def "main merge-mirror" [
+  --review-substitute: string = "" # owner approval reference when no Codex review passed
+] {
+  mut state = require merge-mirror
+  if $state.done { print-summary $state; return }
+  if $state.mirror_merge == null {
+    require-ops-pinned $state
+    let pr = verify-mirror-pr $state
+    if (ci-check $CODE $state.mirror_head) == null { error make {msg: $"ci has not finished on ($state.mirror_head)"} }
+    let gate = review-gate (pull-facts $CODE $state.mirror_pr) $state.mirror_head (operator) $review_substitute --merged=$pr.merged
+    if ($gate.failures | is-not-empty) { error make {msg: (["mirror merge gate refused:"] ++ ($gate.failures | each {|f| $"  - ($f)" }) | str join "\n")} }
+    $state = save-state ($state | merge {mirror_review: $gate.review})
+    let merge = if $pr.merged {
+      print $"#($state.mirror_pr) is already merged; adopting it after the gate"
+      $pr.merge_commit_sha
+    } else {
+      (send PUT $"repos/($CODE)/pulls/($state.mirror_pr)/merge" {merge_method: squash, sha: $state.mirror_head}).sha
+    }
+    $state = save-state ($state | merge {mirror_merge: $merge})
+  }
+  let merge = $state.mirror_merge
+  let trunk = ref-sha $CODE heads/trunk
+  if $trunk != $merge { error make {msg: $"trunk moved past the mirror merge ($merge) to ($trunk); check that deploy and /health by hand"} }
+  let parents = (api $"repos/($CODE)/git/commits/($merge)").parents | get sha
+  if ($parents | length) != 1 { error make {msg: $"($merge) is not a squash merge"} }
+  verify-mirror-commit $state $parents.0 $merge
+  wait-workflow $CODE ci.yml $merge 60min | ignore
+  let deploy = wait-workflow $CODE deploy.yml $merge 60min
+  $state = save-state ($state | merge {deploy_run: $deploy.id})
+  let deploy_jobs = jobs $CODE $deploy.id
+  if ($deploy_jobs | where conclusion == "success" | get name | sort) != [deploy validate] { error make {msg: $"deploy run ($deploy.id) did not pass validate and deploy"} }
+  let failures = deploy-verdict (job-log $CODE ($deploy_jobs | where name == deploy | get 0.id)) $merge $state.ops_merge
+  if ($failures | is-not-empty) { error make {msg: (["deploy check refused:"] ++ ($failures | each {|f| $"  - ($f)" }) | str join "\n")} }
+  wait-for $"/health to report ($merge)" 10min {|| if (health-version) == $merge { true } else { null } } | ignore
+  let image_run = wait-workflow $OPS agent-image.yml $state.ops_merge 60min
+  let warm = jobs $OPS $image_run.id
+  if ($warm | length) != 1 { error make {msg: $"agent-image run ($image_run.id) has ($warm | length) jobs"} }
+  let image = image-verdict $warm.0 (job-log $OPS $warm.0.id)
+  $state = save-state ($state | merge {image: $image, done: true})
+  print-summary $state
+}
+
+# --- reporting ----------------------------------------------------------------------------------
+
+def print-summary [state: record] {
+  print $"rollout of ($state.tag) complete"
+  print $"  release ($state.tag) from ($state.source), run ($state.release_run), SHA-256 ($state.sha256)"
+  print $"  ops ($OPS)#($state.ops_pr) merged at ($state.ops_merge) after ($state.ops_review)"
+  print $"  identity probe ($state.probe_run) passed; production CREDENTIAL_WORKFLOW_SHA = ($state.ops_merge)"
+  print $"  mirror #($state.mirror_pr) merged at ($state.mirror_merge) after ($state.mirror_review); deploy ($state.deploy_run), /health matches"
+  print $"  agent image: ($state.image)"
+  print "The next golem run should log `golem image: loaded from cache`."
+}
+
+def "main status" [] {
+  let state = load-state
+  if $state == null { print $"no rollout in (state-path)"; resume-hint release; return }
+  print ($state | reject evidence | transpose field value | where value != null and value != false)
+  if $state.done { print "done; `release` starts the next rollout" } else { resume-hint (next-step $state) }
+}
+
+def "main release" [
+  summary?: string # one-line release summary; required unless resuming
+] {
+  let root = $env.FILE_PWD | path dirname
+  mut state = load-state
+  if $state != null and $state.done {
+    archive-state $state done
+    $state = null
+  }
+  if $state == null {
+    if ($summary | default "" | str trim | is-empty) or ($summary | str contains "\n") {
+      error make {msg: "start with a one-line summary: mise run rollout -- release '<summary>'"}
+    }
+    $state = save-state ($EMPTY | merge {summary: ($summary | str trim)})
+  } else if ($summary | default "" | is-not-empty) and ($summary | str trim) != $state.summary {
+    error make {msg: $"a rollout with summary '($state.summary)' is in progress; finish it or `mise run rollout -- reset`"}
+  }
+  if $state.tag == null { $state = save-state (tag-release $state) }
+  if $state.release_run == null { $state = save-state ($state | merge {release_run: (wait-release-run $state.tag $state.source).id}) }
+  if $state.evidence == null { $state = save-state ($state | merge (verify-release $state $root)) }
+  print $"($state.tag) released from ($state.source) and verified: SHA-256 ($state.sha256), image Mise ($state.mise)"
+  resume-hint pin-ops
+}
+
+def "main reset" [
+  --step: string # only `mirror`: forget an unmerged mirror commit and pull request, keep everything before it
+] {
+  let state = load-state
+  if $state == null { print "no rollout state"; return }
+  if $step == null {
+    archive-state $state (if $state.done { "done" } else { "abandoned" })
+    if not $state.done { print "GitHub is unchanged: close or keep any open pin or mirror pull request by hand." }
+    return
+  }
+  if $step != "mirror" { error make {msg: "only `--step mirror` resets a single step"} }
+  if $state.mirror_merge != null { error make {msg: $"the mirror is already merged at ($state.mirror_merge)"} }
+  archive-state $state mirror-reset --keep
+  save-state ($state | merge {mirror_base: null, mirror_head: null, mirror_branch: null, mirror_pr: null, mirror_ci: false, mirror_review: null}) | ignore
+  print "mirror step reset; GitHub is unchanged. Close its pull request and delete its branch, then: mise run rollout -- mirror"
+}
+
+# Roll a runner change out: release, ops pin, probe, mirror. `status` shows where a rollout is.
+def main [] {
+  print "usage: mise run rollout -- <release '<summary>'|pin-ops|merge-ops|probe|mirror|merge-mirror|status|reset [--step mirror]>"
+  print "Steps run in that order, resume when rerun, and stop for review after pin-ops and mirror."
+  print $"state: (state-path)"
+  resume-hint (next-step (load-state))
+}

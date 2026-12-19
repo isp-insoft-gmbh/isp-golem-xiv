@@ -1,0 +1,478 @@
+#!/usr/bin/env nu
+# Checks tools/rollout.nu: its pure checks directly, then the whole state machine against
+# tools/fixtures/rollout-mock.nu, which stands in for GitHub, production health and Node.
+use std/assert
+use rollout.nu [tag-number runner-pins pin-runner swap-repair-pins codex-review review-gate log-lines probe-verdict deploy-verdict image-verdict next-step delete-branch]
+
+const CODE = "isp-insoft-gmbh/isp-golem-xiv"
+const OPS = "isp-insoft-gmbh/isp-golem-xiv-ops"
+
+def sha [name: string] { $name | hash sha256 | str substring 0..39 }
+
+def codex-comment [head: string, status: string, --findings] {
+  let review = {commit_sha: $head, has_any_findings: $findings, has_unresolved_findings: ($findings or $status != "completed"), status: $status}
+  let state = {code_review: $review, security_review: ($review | merge {has_any_findings: null, has_unresolved_findings: (if $findings { true } else { null })})}
+  {author: {login: "chatgpt-codex-connector"}, body: $"<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 ($state | to json --raw) -->\nsummary"}
+}
+
+def pure-checks [root: string] {
+  assert equal (tag-number v38) 38
+  assert error { tag-number "38" }
+  let workflow = open --raw ($root | path join ops runner.yml) | decode utf-8
+  let pins = runner-pins $workflow
+  assert ($pins.tag =~ '^v\d+$')
+  let next = $"v((tag-number $pins.tag) + 1)"
+  let digest = 1..32 | each { "ab" } | str join
+  let pinned = pin-runner $workflow $next $digest $pins.mise
+  assert equal (runner-pins $pinned) {tag: $next, sha256: $digest, mise: $pins.mise}
+  assert equal (($workflow | lines | length)) (($pinned | lines | length))
+  let bumped = pin-runner $workflow $next $digest "2027.1.2"
+  assert equal (runner-pins $bumped).mise "2027.1.2"
+  assert error { pin-runner $workflow $pins.tag $digest $pins.mise }
+  assert error { pin-runner $workflow "v1" $digest $pins.mise }
+  assert error { pin-runner $workflow $next "short" $pins.mise }
+  assert error { runner-pins ($workflow | str replace "RUNNER_SHA256" "RUNNER_DIGEST") }
+  assert error { runner-pins $"($workflow)\n          version: 2026.1.1\n" }
+
+  let repair = open --raw ($root | path join tools repair-unbound-test.mjs) | decode utf-8
+  let swapped = swap-repair-pins $repair $pins {sha256: $digest, mise: $pins.mise}
+  assert ($swapped | str contains $"RUNNER_SHA256: ($digest)\\n'")
+  assert (not ($swapped | str contains $pins.sha256))
+  let mise_swapped = swap-repair-pins $repair $pins {sha256: $digest, mise: "2027.1.2"}
+  assert ($mise_swapped | str contains "const currentMiseLine = '          version: 2027.1.2\\n';")
+  assert error { swap-repair-pins $repair ($pins | merge {sha256: $digest}) {sha256: $pins.sha256, mise: $pins.mise} }
+
+  let head = sha head
+  assert (codex-review [(codex-comment $head completed)] $head).passed
+  assert (not (codex-review [(codex-comment $head failed)] $head).passed)
+  assert (not (codex-review [(codex-comment (sha other) completed)] $head).passed)
+  assert (not (codex-review [(codex-comment $head completed --findings)] $head).passed)
+  assert (not (codex-review [((codex-comment $head completed) | merge {author: {login: mallory}})] $head).passed)
+  assert (not (codex-review [] $head).passed)
+
+  let clean = {
+    state: OPEN, headRefOid: $head, baseRefName: trunk, mergeStateStatus: CLEAN, reviewThreads: {totalCount: 0}
+    reviews: {totalCount: 0, nodes: []}, comments: {totalCount: 1, nodes: [(codex-comment $head completed)]}
+  }
+  assert equal (review-gate $clean $head operator "") {failures: [], review: "Codex review"}
+  let quota = $clean | merge {comments: {totalCount: 1, nodes: [(codex-comment $head failed)]}}
+  assert equal (review-gate $quota $head operator "").failures.0 ("Codex code review failed on " + $head + ", security review failed on " + $head + "; get a review, or with Oliver's approval pass --review-substitute '<approval reference>'")
+  assert equal (review-gate $quota $head operator "approved in chat") {failures: [], review: "owner-approved substitute: approved in chat"}
+  # A substitute never relaxes the other conditions.
+  for broken in [
+    ($quota | merge {mergeStateStatus: BLOCKED})
+    ($quota | merge {headRefOid: (sha moved)})
+    ($quota | merge {reviewThreads: {totalCount: 1}})
+    ($quota | merge {reviews: {totalCount: 1, nodes: [{author: {login: someone}, state: CHANGES_REQUESTED}]}})
+    ($quota | merge {comments: {totalCount: 2, nodes: [(codex-comment $head failed) {author: {login: mallory}, body: "wait"}]}})
+    ($quota | merge {comments: {totalCount: 101, nodes: [(codex-comment $head failed)]}})
+    ($quota | merge {state: CLOSED})
+    ($quota | merge {baseRefName: main})
+  ] {
+    assert ((review-gate $broken $head operator "approved in chat").failures | is-not-empty)
+  }
+  assert equal (review-gate ($quota | merge {comments: {totalCount: 2, nodes: [(codex-comment $head failed) {author: {login: operator}, body: "note"}]}}) $head operator "ok").failures []
+  assert equal (review-gate ($clean | merge {reviews: {totalCount: 1, nodes: [{author: {login: someone}, state: APPROVED}]}}) $head operator "").failures []
+  assert equal (review-gate ($clean | merge {state: MERGED, mergeStateStatus: UNKNOWN}) $head operator "" --merged).failures []
+  assert ((review-gate $clean $head operator "" --merged).failures | is-not-empty)
+
+  assert equal (log-lines "2026-12-19T03:45:55.9931904Z \u{1b}[36mgolem image: built, cached\u{1b}[0m\r\nplain") ["golem image: built, cached" "plain"]
+
+  let ops = sha ops
+  let delivery = "ed221c34-1ea9-45a4-a46e-718a085f32a5"
+  let run = {head_sha: $ops, path: ".github/workflows/credential-runner.yml", event: workflow_dispatch, head_branch: trunk, run_attempt: 1, display_title: $"credential ($delivery)", conclusion: success}
+  let jobs = [{name: identity_probe, conclusion: success} {name: credential, conclusion: skipped}]
+  assert equal (probe-verdict $run $jobs $ops $delivery) []
+  for broken in [
+    [($run | merge {head_sha: (sha older)}) $jobs]
+    [($run | merge {run_attempt: 2}) $jobs]
+    [($run | merge {display_title: "credential other"}) $jobs]
+    [($run | merge {conclusion: failure}) $jobs]
+    [($run | merge {path: ".github/workflows/runner.yml"}) $jobs]
+    [$run [{name: identity_probe, conclusion: success} {name: credential, conclusion: success}]]
+    [$run [{name: identity_probe, conclusion: failure} {name: credential, conclusion: skipped}]]
+    [$run ($jobs ++ [{name: extra, conclusion: success}])]
+  ] {
+    assert ((probe-verdict $broken.0 $broken.1 $ops $delivery) | is-not-empty)
+  }
+
+  let trunk = sha trunk
+  let script = '2026-12-20T10:00:00Z   echo "Skip superseded trunk revision"'
+  let log = [$script $"2026-12-20T10:00:00Z   CREDENTIAL_WORKFLOW_SHA: ($ops)" $"2026-12-20T10:00:01Z Deployed isp-golem-xiv at ($trunk)"] | str join "\n"
+  assert equal (deploy-verdict $log $trunk $ops) []
+  assert ((deploy-verdict ($log | str replace $ops (sha old)) $trunk $ops) | is-not-empty)
+  assert ((deploy-verdict ($log | str replace $"   CREDENTIAL_WORKFLOW_SHA: ($ops)" "") $trunk $ops) | is-not-empty)
+  assert ((deploy-verdict $log (sha newer) $ops) | is-not-empty)
+  assert ((deploy-verdict $"($log)\n2026-12-20T10:00:02Z Skip superseded trunk revision" $trunk $ops) | is-not-empty)
+
+  let built = {conclusion: success, steps: [{name: "Look for the cached agent image", conclusion: success} {name: "Build the agent image", conclusion: success}]}
+  assert equal (image-verdict $built "2026-12-20T10:00:00Z golem image: built, cached") "built, cached"
+  assert error { image-verdict $built "2026-12-20T10:00:00Z golem image: built, not cached" }
+  let hit = $built | merge {steps: [{name: "Look for the cached agent image", conclusion: success} {name: "Build the agent image", conclusion: skipped}]}
+  assert equal (image-verdict $hit "") "cache hit"
+  assert error { image-verdict ($hit | merge {conclusion: failure}) "" }
+
+  assert equal (next-step null) release
+  print "rollout: pure checks passed"
+}
+
+def world-path [] { $env.GOLEM_ROLLOUT_WORLD }
+def world [] { open --raw (world-path) | decode utf-8 | from json }
+def change-world [change: closure] { do $change (world) | to json | save --force (world-path) }
+def repo-of [world: record, name: string] { $world.repos | transpose key value | where key == $name | get 0.value }
+def with-repo [world: record, name: string, repo: record] { $world | merge {repos: ($world.repos | merge {($name): $repo})} }
+def ref-of [name: string, ref: string] { repo-of (world) $name | get refs | transpose key value | where key == $ref | get 0.value }
+def set-ref [name: string, ref: string, sha: string] {
+  change-world {|w| let repo = repo-of $w $name; with-repo $w $name ($repo | merge {refs: ($repo.refs | merge {($ref): $sha})}) }
+}
+def change-pull [name: string, number: int, change: closure] {
+  change-world {|w|
+    let repo = repo-of $w $name
+    with-repo $w $name ($repo | merge {pulls: ($repo.pulls | each {|p| if $p.number == $number { do $change $p } else { $p } })})
+  }
+}
+def set-variable [value: string] {
+  change-world {|w| let repo = repo-of $w $CODE; with-repo $w $CODE ($repo | merge {variables: {CREDENTIAL_WORKFLOW_SHA: $value}}) }
+}
+def set-faults [faults: list] { change-world {|w| $w | merge {faults: $faults} } }
+def writes [] { world | get calls }
+def file-text [name: string, commit: string, path: string] {
+  let world = world
+  let blob = repo-of $world $name | get commits | transpose key value | where key == $commit | get 0.value.files | transpose key value | where key == $path | get 0.value
+  $world.blobs | transpose key value | where key == $blob | get 0.value | decode base64 | decode utf-8
+}
+def state [] { open --raw $env.GOLEM_ROLLOUT_STATE | decode utf-8 | from json }
+
+# A rerun of the deploy workflow: same run ID, new conclusion and log.
+def rerun-deploy [commit: string, conclusion: string, stale: string, pin: string] {
+  change-world {|w|
+    let repo = repo-of $w $CODE
+    let run = $repo.runs | where workflow == "deploy.yml" and head_sha == $commit | last
+    let job = $run.jobs | where name == deploy | get 0.id | into string
+    let log = $repo.logs | transpose key value | where key == $job | get 0.value | str replace $stale $pin
+    let runs = $repo.runs | each {|r| if $r.id == $run.id { $r | merge {conclusion: $conclusion} } else { $r } }
+    with-repo $w $CODE ($repo | merge {runs: $runs, logs: ($repo.logs | merge {($job): $log})})
+  }
+}
+
+def --wrapped rollout [...args] { ^$nu.current-exe --no-config-file ($env.FILE_PWD | path join rollout.nu) ...$args | complete }
+
+def --wrapped succeeds [...args] {
+  let result = rollout ...$args
+  if $result.exit_code != 0 { error make {msg: $"rollout ($args | str join ' ') failed:\n($result.stdout)\n($result.stderr)"} }
+  $result.stdout
+}
+
+# Refuses with `expected` in its message and without any write to GitHub.
+def --wrapped refuses [expected: string, ...args] {
+  let before = writes | length
+  let result = rollout ...$args
+  if $result.exit_code == 0 { error make {msg: $"rollout ($args | str join ' ') succeeded, expected refusal: ($expected)\n($result.stdout)"} }
+  if not ($result.stderr | str contains $expected) { error make {msg: $"rollout ($args | str join ' ') refused differently, expected ($expected):\n($result.stderr)"} }
+  assert equal (writes | length) $before $"rollout ($args | str join ' ') wrote while refusing"
+}
+
+def --wrapped idempotent [...args] {
+  let before = writes | length
+  succeeds ...$args | ignore
+  assert equal (writes | length) $before $"rerunning rollout ($args | str join ' ') wrote again"
+}
+
+def initial-world [root: string] {
+  let read = {|path| open --raw ($root | path join $path) | encode base64 }
+  let mirrored = [
+    [ops code];
+    [".github/workflows/runner.yml" ops/runner.yml]
+    [".github/workflows/agent-image.yml" ops/agent-image.yml]
+    [".github/workflows/ci.yml" ops/ci.yml]
+    [".github/actionlint.yaml" ops/actionlint.yaml]
+    ["mise.toml" ops/mise.toml]
+  ] | insert content {|pair| do $read $pair.code }
+  let repair = do $read tools/repair-unbound-test.mjs
+  let credential = do $read ops-staging/credential-runner.yml
+  let id = {|content| $content | hash sha256 | str substring 0..39 }
+  let blobs = $mirrored | get content | append [$repair $credential] | reduce --fold {} {|c, all| $all | merge {(do $id $c): $c} }
+  let code_files = $mirrored | reduce --fold {"tools/repair-unbound-test.mjs": (do $id $repair)} {|pair, all| $all | merge {($pair.code): (do $id $pair.content)} }
+  let ops_files = $mirrored | reduce --fold {".github/workflows/credential-runner.yml": (do $id $credential)} {|pair, all| $all | merge {($pair.ops): (do $id $pair.content)} }
+  let code = sha code-trunk
+  let ops = sha ops-trunk
+  let previous = sha previous-tag
+  let run = {|id, workflow| {id: $id, workflow: $workflow, path: $".github/workflows/($workflow)", head_sha: $code, head_branch: trunk, event: push, status: completed, conclusion: success, run_attempt: 1, display_title: $workflow, jobs: []} }
+  {
+    operator: operator, counter: 0, calls: [], faults: [], checks: {}, trees: {}, blobs: $blobs, health: $code
+    release_sha256: (1..32 | each { "cd" } | str join), release_mise: (runner-pins (do $read ops/runner.yml | decode base64 | decode utf-8)).mise
+    repos: {
+      ($CODE): {
+        refs: {"heads/trunk": $code, "tags/v37": $previous}
+        tags: {($previous): {sha: $previous, tag: v37, message: "previous\n", object: {sha: (sha old-source), type: commit}}}
+        commits: {($code): {parents: [], files: $code_files, message: start}}
+        pulls: [], variables: {CREDENTIAL_WORKFLOW_SHA: $ops}, runs: [(do $run 1 ci.yml) (do $run 2 deploy.yml)], logs: {}
+      }
+      ($OPS): {
+        refs: {"heads/trunk": $ops}, tags: {}, commits: {($ops): {parents: [], files: $ops_files, message: start}}
+        pulls: [], variables: {}, runs: [], logs: {}
+      }
+    }
+  }
+}
+
+# Runs the real repair test against the mirrored runner.yml and swapped repair test.
+def repair-test-passes [root: string, runner: string, repair: string] {
+  let copy = $nu.temp-dir | path join $"isp-golem-xiv-rollout-repair-(random uuid)"
+  mkdir ($copy | path join tools fixtures) ($copy | path join router src) ($copy | path join ops)
+  cp ($root | path join tools repair-unbound.mjs) ($copy | path join tools)
+  cp ($root | path join tools fixtures repair-reviewed-coordinator.js.gz) ($copy | path join tools fixtures)
+  cp ($root | path join router src coordinator.js) ($copy | path join router src)
+  $runner | save ($copy | path join ops runner.yml)
+  $repair | save ($copy | path join tools repair-unbound-test.mjs)
+  let result = ^node ($copy | path join tools repair-unbound-test.mjs) | complete
+  rm --recursive --force $copy
+  if $result.exit_code != 0 { error make {msg: $"repair test failed on the mirrored files:\n($result.stderr)"} }
+}
+
+# delete-branch reports instead of failing, and never deletes a branch that moved.
+def branch-cleanup [] {
+  let head = sha cleanup-head
+  set-ref $OPS heads/cleanup $head
+  assert equal (delete-branch $OPS cleanup (sha other-head)) $"kept: it moved to ($head)"
+  set-faults [branch-delete-fails]
+  assert ((delete-branch $OPS cleanup $head) | str starts-with "not deleted: ")
+  set-faults []
+  assert equal (delete-branch $OPS cleanup $head) deleted
+  assert equal (delete-branch $OPS cleanup $head) "already deleted"
+}
+
+def --wrapped git-ok [...args] {
+  let result = ^git ...$args | complete
+  if $result.exit_code != 0 { error make {msg: $"git ($args | str join ' ') failed: ($result.stderr)"} }
+}
+
+# Without an override, state lives in the clone's Git common directory, shared by its worktrees,
+# and reset archives it there.
+def state-location [root: string] {
+  let scratch = $nu.temp-dir | path join $"isp-golem-xiv-rollout-git-(random uuid)"
+  let main = $scratch | path join main
+  let worktree = $scratch | path join worktree
+  mkdir ($main | path join tools)
+  cp ($root | path join tools rollout.nu) ($main | path join tools)
+  git-ok -C $main init --quiet
+  git-ok -C $main add tools/rollout.nu
+  git-ok -C $main -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false commit --quiet --message init
+  git-ok -C $main worktree add --quiet $worktree
+  let location = {|checkout|
+    hide-env --ignore-errors GOLEM_ROLLOUT_STATE
+    let out = ^$nu.current-exe --no-config-file ($checkout | path join tools rollout.nu) | complete
+    $out.stdout | lines | where {|l| $l | str starts-with "state: " } | get 0 | str replace "state: " ""
+  }
+  let from_main = do $location $main
+  let from_worktree = do $location $worktree
+  let common = ^git -C $worktree rev-parse --path-format=absolute --git-common-dir | str trim
+  assert equal $from_main $from_worktree
+  assert equal $from_main ($common | path join isp-golem-xiv-rollout.json)
+  assert (($common | path basename) == ".git")
+  {version: 1, tag: v1, done: true} | to json | save $from_main
+  let reset = with-env {} { hide-env --ignore-errors GOLEM_ROLLOUT_STATE; ^$nu.current-exe --no-config-file ($worktree | path join tools rollout.nu) reset | complete }
+  rm --recursive --force $scratch
+  assert equal $reset.exit_code 0 $reset.stderr
+  assert ($reset.stdout | str contains $"archived ($from_main) as ($common | path join isp-golem-xiv-rollout-v1-done-)")
+  print "rollout: state location passed"
+}
+
+def state-machine [root: string] {
+  let state = $env.GOLEM_ROLLOUT_STATE
+  let previous = runner-pins (open --raw ($root | path join ops runner.yml) | decode utf-8)
+  let code_start = ref-of $CODE heads/trunk
+  let ops_start = ref-of $OPS heads/trunk
+
+  assert ((succeeds status) | str contains "no rollout")
+  refuses "comes after release" pin-ops
+  refuses "one-line summary" release
+  set-variable $ops_start
+  change-world {|w| $w | merge {health: (sha stale)} }
+  refuses "/health reports" release "Bump harnesses"
+  change-world {|w| $w | merge {health: $code_start} }
+
+  # Release: tag, release run, verified record.
+  let out = succeeds release "Bump harnesses"
+  assert ($out | str contains "next: mise run rollout -- pin-ops")
+  let released = state
+  assert equal $released.tag v38
+  assert equal $released.source $code_start
+  assert equal $released.evidence_name "evidence/native-v38-integrity-20261220.json"
+  assert equal ((writes | get method)) [POST POST]
+  assert equal (writes | get 0.body.message) "Bump harnesses\n"
+  idempotent release
+  refuses "is in progress" release "Something else"
+
+  # Ops pin: branch, one-file commit, pull request, then stop for review.
+  refuses "comes after pin-ops" merge-ops
+  let out = succeeds pin-ops
+  assert ($out | str contains "REVIEW POINT: ops pin of v38")
+  assert ($out | str contains "mise run rollout -- merge-ops")
+  let pinned = state
+  assert equal $pinned.ops_base $ops_start
+  let ops_text = file-text $OPS $pinned.ops_head ".github/workflows/runner.yml"
+  assert equal (runner-pins $ops_text) {tag: v38, sha256: (world).release_sha256, mise: $previous.mise}
+  assert equal (writes | skip 2 | each {|c| $"($c.method) ($c.path)" }) [
+    $"POST repos/($OPS)/git/refs" $"PUT repos/($OPS)/contents/.github/workflows/runner.yml" $"POST repos/($OPS)/pulls"
+  ]
+  assert equal (writes | get 3.body.author.name) "isp-golem-xiv agent"
+  idempotent pin-ops
+
+  # The merge gate: no review, unexpected comment, review thread, drift and a moved head refuse.
+  let pr = $pinned.ops_pr
+  let head = $pinned.ops_head
+  refuses "no Codex review summary" merge-ops
+  change-pull $OPS $pr {|p| $p | merge {comments: [(codex-comment $head failed)]} }
+  refuses "--review-substitute" merge-ops
+  change-pull $OPS $pr {|p| $p | merge {comments: [(codex-comment $head failed) {author: {login: mallory}, body: "hold on"}]} }
+  refuses "unexpected comment by mallory" merge-ops --review-substitute "Oliver approved"
+  change-pull $OPS $pr {|p| $p | merge {comments: [(codex-comment $head failed)], threads: 1} }
+  refuses "review threads" merge-ops --review-substitute "Oliver approved"
+  change-pull $OPS $pr {|p| $p | merge {threads: 0, merge_state: BLOCKED} }
+  refuses "not CLEAN" merge-ops --review-substitute "Oliver approved"
+  change-pull $OPS $pr {|p| $p | merge {merge_state: CLEAN} }
+  set-ref $OPS heads/trunk (sha someone-else)
+  refuses "ops trunk moved" merge-ops --review-substitute "Oliver approved"
+  set-ref $OPS heads/trunk $ops_start
+  set-ref $OPS heads/pin/runner-v38 (sha pushed-later)
+  refuses "expected pin/runner-v38@" merge-ops --review-substitute "Oliver approved"
+  set-ref $OPS heads/pin/runner-v38 $head
+  change-world {|w| $w | merge {checks: {($head): failure}} }
+  refuses "ci concluded failure" merge-ops --review-substitute "Oliver approved"
+  change-world {|w| $w | merge {checks: {}} }
+
+  let out = succeeds merge-ops --review-substitute "Oliver approved"
+  assert ($out | str contains "next: mise run rollout -- probe")
+  assert ($out | str contains "ops branch pin/runner-v38: deleted")
+  let merged = state
+  assert equal $merged.ops_review "owner-approved substitute: Oliver approved"
+  assert equal $merged.ops_branch_cleanup deleted
+  assert equal (writes | last 2 | select method path body) [
+    {method: PUT, path: $"repos/($OPS)/pulls/($pr)/merge", body: {merge_method: squash, sha: $head}}
+    {method: DELETE, path: $"repos/($OPS)/git/refs/heads/pin/runner-v38", body: null}
+  ]
+  assert ("heads/pin/runner-v38" not-in (repo-of (world) $OPS | get refs | columns))
+  assert equal (ref-of $OPS heads/trunk) $merged.ops_merge
+  idempotent merge-ops
+  branch-cleanup
+
+  # Probe: refuses a drifted production pin and a probe that ran the credential job.
+  set-variable (sha someone-else)
+  refuses "expected the pre-rollout ops trunk" probe
+  set-variable $ops_start
+  set-faults [probe-credential-ran]
+  let before = writes | length
+  let failed = rollout probe
+  assert ($failed.exit_code != 0)
+  assert ($failed.stderr | str contains "credential job concluded success, not skipped")
+  assert equal (writes | skip $before | get path) [$"repos/($OPS)/actions/workflows/credential-runner.yml/dispatches"]
+  set-faults []
+  refuses "probe --fresh" probe
+  set-faults [dispatch-without-id]
+  let out = succeeds probe --fresh
+  set-faults []
+  assert ($out | str contains "now pins it")
+  let probed = state
+  let dispatches = writes | where path =~ dispatches
+  assert equal ($dispatches | length) 2
+  assert equal ($dispatches | last | get body.inputs.probe) "true"
+  assert equal ($dispatches | last | get body.inputs.request | from json) {delivery_id: $probed.probe_delivery}
+  assert equal (writes | last | select method body) {method: PATCH, body: {name: CREDENTIAL_WORKFLOW_SHA, value: $merged.ops_merge}}
+  idempotent probe
+
+  # Mirror: one commit with the live workflow, the swapped repair test and the record.
+  set-ref $OPS heads/trunk (sha someone-else)
+  refuses "ops trunk moved" mirror
+  set-ref $OPS heads/trunk $merged.ops_merge
+  let out = succeeds mirror
+  assert ($out | str contains "REVIEW POINT: mirror of v38")
+  let mirrored = state
+  let runner = file-text $CODE $mirrored.mirror_head ops/runner.yml
+  assert equal $runner (file-text $OPS $merged.ops_merge ".github/workflows/runner.yml")
+  assert equal (file-text $CODE $mirrored.mirror_head $mirrored.evidence_name) $released.evidence
+  let repair = file-text $CODE $mirrored.mirror_head tools/repair-unbound-test.mjs
+  assert ($repair | str contains (world).release_sha256)
+  repair-test-passes $root $runner $repair
+  idempotent mirror
+
+  # trunk moved during review: BEHIND refuses; the mirror step is reset and rebuilt on new trunk.
+  change-pull $CODE $mirrored.mirror_pr {|p| $p | merge {merge_state: BEHIND} }
+  refuses "not CLEAN" merge-mirror --review-substitute "Oliver approved"
+  refuses "only" reset --step probe
+  let moved = sha later-trunk
+  change-world {|w|
+    let repo = repo-of $w $CODE
+    let files = $repo.commits | transpose key value | where key == $code_start | get 0.value.files
+    with-repo $w $CODE ($repo | merge {commits: ($repo.commits | merge {($moved): {parents: [$code_start], files: $files, message: later}})})
+  }
+  set-ref $CODE heads/trunk $moved
+  succeeds reset --step mirror | ignore
+  let reset = state
+  assert equal [$reset.mirror_head $reset.mirror_pr $reset.mirror_ci $reset.production_pinned] [null null false true]
+  assert equal (ls ($env.GOLEM_ROLLOUT_STATE | path dirname) | where name =~ 'mirror-reset' | length) 1
+  refuses "close the pull request and delete the branch first" mirror
+  change-pull $CODE $mirrored.mirror_pr {|p| $p | merge {state: CLOSED} }
+  refuses "close the pull request and delete the branch first" mirror
+  change-world {|w| let repo = repo-of $w $CODE; with-repo $w $CODE ($repo | merge {refs: ($repo.refs | reject "heads/ops/runner-v38")}) }
+  succeeds mirror | ignore
+  let mirrored = state
+  assert equal $mirrored.mirror_base $moved
+  assert ($mirrored.mirror_pr != $reset.mirror_pr)
+  assert equal (file-text $CODE $mirrored.mirror_head ops/runner.yml) $runner
+
+  # Mirror merge: Codex review on the exact head, then deploy, health and image checks.
+  let mirror_pr = $mirrored.mirror_pr
+  refuses "no Codex review summary" merge-mirror
+  change-pull $CODE $mirror_pr {|p| $p | merge {comments: [(codex-comment $mirrored.mirror_head completed)]} }
+  set-variable (sha someone-else)
+  refuses "production CREDENTIAL_WORKFLOW_SHA is" merge-mirror
+  set-variable $merged.ops_merge
+  set-faults [deploy-stale-pin]
+  let stale = rollout merge-mirror
+  assert ($stale.exit_code != 0)
+  assert ($stale.stderr | str contains "deploy used CREDENTIAL_WORKFLOW_SHA")
+  assert equal (state).mirror_review "Codex review"
+  # The merge happened before the deploy check refused; rerunning the deploy keeps its run ID.
+  set-faults []
+  let merge = (state).mirror_merge
+  let stale_pin = "0" | fill --character 0 --width 40
+  rerun-deploy $merge failure $stale_pin $stale_pin
+  refuses "concluded failure" merge-mirror
+  rerun-deploy $merge success $stale_pin $merged.ops_merge
+  let out = succeeds merge-mirror
+  assert ($out | str contains "rollout of v38 complete")
+  assert ($out | str contains "agent image: built, cached")
+  let finished = state
+  assert $finished.done
+  assert equal (writes | where method == PUT and path =~ "/merge$" | last | get body) {merge_method: squash, sha: $mirrored.mirror_head}
+  idempotent merge-mirror
+  assert ((succeeds status) | str contains "done")
+
+  succeeds reset | ignore
+  assert (not ($state | path exists))
+  print "rollout: mocked state machine passed"
+}
+
+def main [] {
+  let root = $env.FILE_PWD | path dirname
+  pure-checks $root
+  state-location $root
+  let scratch = $nu.temp-dir | path join $"isp-golem-xiv-rollout-test-(random uuid)"
+  mkdir $scratch
+  let result = try {
+    with-env {
+      GOLEM_ROLLOUT_MOCK: ($root | path join tools fixtures rollout-mock.nu)
+      GOLEM_ROLLOUT_WORLD: ($scratch | path join world.json)
+      GOLEM_ROLLOUT_STATE: ($scratch | path join state.json)
+      GOLEM_ROLLOUT_POLL_SECONDS: "0"
+      GOLEM_ROLLOUT_TIMEOUT_SECONDS: "0"
+    } {
+      initial-world $root | to json | save $env.GOLEM_ROLLOUT_WORLD
+      state-machine $root
+    }
+    null
+  } catch {|error| $error }
+  rm --recursive --force $scratch
+  if $result != null { error make {msg: $result.msg} }
+}
