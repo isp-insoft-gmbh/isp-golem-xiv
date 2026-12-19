@@ -802,6 +802,13 @@ try {
   assert.deepEqual(state.internal.at(-1),binding,'valid native payload forwarded intact');
   assert.equal((await callback({...binding,action:'complete'})).status,401);
   assert.equal((await callback({...binding,action:'complete',containers_destroyed:true,publication_complete:true})).status,200);
+  // A retry request still needs both attestations; the coordinator validates its shape and grants it once.
+  const retried = {...binding,action:'complete',containers_destroyed:true,publication_complete:true,retry:{class:'quota',resume_at:1794906000},timestamp_ms:Date.now()};
+  assert.equal((await callback({...retried,containers_destroyed:false})).status,401);
+  for (let replay = 0; replay < 2; replay++) {
+    assert.equal((await callback(retried)).status,200);
+    assert.deepEqual(state.internal.at(-1),retried,'retry request and its exact replay forwarded intact');
+  }
   const appCalls = state.calls;
   assert.equal((await deliver('v2-app-event', {...payload('isp-golem-xiv[bot]'),action:'opened'},true,false,'issues')).status,200);
   assert.equal(state.calls,appCalls,'v2 App event protection precedes rollout metadata');

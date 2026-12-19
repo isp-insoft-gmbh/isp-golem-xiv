@@ -90,10 +90,33 @@ export async function verifyAdminPage(script) {
   assert.equal(await verifyInitialRetry(script), true);
   assert.equal(await verifyMembershipFailure(script), true);
   await verifyMixedSourceRetry(script);
+  await verifyRetrying(script);
   await verifyRevokedPagination(script);
   await verifyExpiredPagination(script);
   await verifyOnboarding(script);
   await verifyRecentRepositories(script);
+}
+
+async function verifyRetrying(script) {
+  const run = {run_id:9,repo:'isp-insoft-gmbh/fixture',golem:'flaky',trigger:'mention',seat:'member/anthropic',model:null,outcome:'retrying',duration_s:42,log:null};
+  const row = {id:'33333333-3333-4333-8333-333333333333',resource:'isp-insoft-gmbh/fixture/flaky',seat:'member/anthropic',state:'terminal',run_id:9,attempt:1,dispatched:true,
+    retry:{state:'pending',at:'2026-11-16T10:05:00Z'},blockers:[],waiting_since:null,request_verified:true,check_id:21,trigger:'mention',harness:'claude'};
+  const successor = {...row,id:'44444444-4444-8444-8444-444444444444',state:'pending',run_id:null,attempt:null,dispatched:false,retry:undefined,retry_of:row.id,retry_attempt:1,quota_resumed:true};
+  const dashboard = harness(script, async path => {
+    if (path.startsWith('/v1/admin/runs')) return {as_of:1794902400,from:'start',to:'end',runs:[run],workflow_health:[{run_id:9,conclusion:'success'}],missing_audits:0,before_audits:0,malformed_audits:0,pending:0,total_workflow_runs:1,listing_complete:true,next_page:null};
+    if (path.startsWith('/v1/admin/undispatched')) return {as_of:1794902400,runs:[],listing_complete:true,next_page:null,malformed_audits:0};
+    if (path === '/v1/admin/seats') return {complete:true,seats:[]};
+    return {complete:true,total_repositories:0,next_page:null,repositories:[]};
+  }, {snapshot_at:'2026-11-16T10:00:00Z',rows:[row,successor],next:[],paused:[{seat:'member/anthropic',until:'2026-11-16T11:00:00Z'}]});
+  dashboard.run();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(dashboard.ids.get('health').textContent, /Retrying 1/);
+  assert.match(dashboard.ids.get('queue-status').textContent, /member\/anthropic paused for provider quota until/);
+  const queued = records(dashboard.ids, 'queue-list');
+  assert.match(queued.find(item => item.textContent.includes('Retry due')).textContent, /Retry due/, 'a pending retry says when it runs');
+  assert.ok(queued.some(item => /Retry 1 · Quota resumed/.test(item.textContent)), 'a successor names both budgets it used');
+  queued.find(item => item.textContent.includes('Retry due')).onclick();
+  assert.match(dashboard.ids.get('queue-list').textContent, /Cancel pending retry/, 'an owner can cancel a scheduled fresh run');
 }
 
 async function verifyMixedSourceRetry(script) {
@@ -339,7 +362,7 @@ async function verifyOnboarding(script) {
   }
 }
 
-function harness(script, respond) {
+function harness(script, respond, queue = {errorStatus:403}) {
   class Element {
     constructor(tag) { this.tag = tag; this.children = []; this.value = ''; this.hidden = false; this.disabled = false; this.href = ''; }
     append(...children) { this.children.push(...children); }
@@ -358,7 +381,7 @@ function harness(script, respond) {
   async function fetch(path, options) {
     requests.push(path);
     assert.equal(options.credentials, 'same-origin'); assert.equal(options.cache, 'no-store'); assert.equal(options.redirect, 'error');
-    const body = path === '/v1/admin/queue' ? {errorStatus:403} : await respond(path, options);
+    const body = path === '/v1/admin/queue' ? queue : await respond(path, options);
     if (body === null) return {ok:false,status:503};
     if (body.errorStatus) return {ok:false,status:body.errorStatus};
     return {ok:true,status:body.responseStatus ?? 200,json:async () => structuredClone(body)};

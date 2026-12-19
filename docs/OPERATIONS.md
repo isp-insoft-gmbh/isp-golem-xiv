@@ -59,7 +59,14 @@ If cleanup reports a refusal or uncertain result, inspect the branch tip and PRs
 A run first prepares the agent image: usually it loads a cached image within about a minute, but after a change to the image sources or the pinned Mise, at a UTC month boundary, or once the cache was evicted (the eviction policy of the Blacksmith cache is not verified), the first run builds it, which takes about three minutes.
 The ops `agent-image` workflow fills that cache on a miss after any trunk change to `runner.yml` or `agent-image.yml`, daily at 00:05 UTC, and when started by hand before an important run.
 
-Comment `@isp-golem-xiv stop` in the run's thread to request cancellation.
+A `retrying` check means the runner reported a transient failure or a used-up quota before publishing anything.
+A fresh run with its own `golem/<name>` check follows, at most twice per request after transient failures, about 5 and then 20 minutes later; the dashboard says when.
+A used-up quota pauses that seat until the provider's reset, at most seven days and an hour when unknown, and its queued runs wait; the request then resumes once, keeping its transient retries.
+A resumed run that hits the quota again ends `blocked` with `provider quota used up; run not resumed (quota already resumed once)`.
+Each pending retry holds one of the coordinator's 32 queue places, so admissions are refused earlier while retries are pending; a retry always finds room.
+A mention gets its reply from the final run only.
+
+Comment `@isp-golem-xiv stop` in the run's thread to request cancellation; it also cancels a pending retry.
 The stop reaches the run when its runner admits it, right after preparation, so a stop during a cached start takes about a minute.
 Cancellation acknowledgment alone does not release execution ownership; reconciliation waits for a confirmed terminal workflow.
 Do not replay a delivery merely because a reply is slow.
@@ -96,6 +103,8 @@ Candidate requests still need normal dispatch preflight; the view and evidence r
 
 - **Review pending cancellation:** requires the exact pending request, no dispatch intent or run, and verification of its original queued check.
   Confirmation records a stop request, not an Actions cancellation; normal maintenance completes its check.
+- **Cancel pending retry:** a terminal request with a scheduled fresh run, cancellable like a pending request; maintenance completes its checks as `stopped`.
+  The status line names seats paused for provider quota and until when.
 - **Recheck release evidence:** requires the exact bound attempt, terminal workflow proof and a verified completed check or durable audit.
   **Verify and release** appears only for eligible evidence and confirms just that reservation, without dispatching a replacement.
 - **Unknown run or missing proof:** keep the reservation; inspect private evidence or ask the operations owner to investigate.
@@ -305,6 +314,9 @@ A runner change reaches golems in this order:
 4. Copy the live workflows `runner.yml`, `agent-image.yml` and `ci.yml`, plus `.github/actionlint.yaml` and `mise.toml`, byte for byte into `ops/` here, adjusting `tools/repair-unbound-test.mjs` so historical workflows still reconstruct.
 5. The next golem run must log `golem image: loaded from cache`.
 
+Deploy a router that understands `retry` before pinning a runner that sends it.
+Rolling the router back to a version without retries is safe but drops every pending retry and seat pause: older coordinators ignore those journal fields, retire such rows and dispatch paused seats, and the affected `retrying` checks stay as they are.
+Runners that never send `retry` behave as before.
 For the compact issue dashboard, deploy the compatible router before pinning the new ordinary runner.
 Existing issues adopt the compact format on the normal dashboard re-render; until then the new runner writes the legacy format without destination metadata.
 Older ordinary runners do not patch compact results; their checks and publication continue, and a later compatible run refreshes the issue.

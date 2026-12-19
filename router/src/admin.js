@@ -236,7 +236,7 @@
     historyList.set(rows);
 
     const groups = new Map();
-    let blocked = 0, known = 0, stopped = 0, incomplete = 0, unknownOutcome = 0;
+    let blocked = 0, known = 0, stopped = 0, incomplete = 0, retrying = 0, unknownOutcome = 0;
     for (const row of rows) {
       if (row.run_id !== null) {
         const group = groups.get(row.seat) ?? {runs: 0, seconds: 0, unknown: 0};
@@ -250,6 +250,7 @@
       if (row.outcome === 'blocked') blocked++;
       if (row.outcome === 'stopped') stopped++;
       if (row.outcome === 'incomplete') incomplete++;
+      if (row.outcome === 'retrying') retrying++;
     }
     byId('usage').replaceChildren();
     table(byId('usage'), 'Usage from audited, dispatched runs on loaded pages', ['Person / provider', 'Runs', 'Observed time (s)', 'Unknown durations'], [...groups].sort(([a], [b]) => a.localeCompare(b)).map(([seat, group]) => [seat, group.runs, Math.round(group.seconds * 1000) / 1000, group.unknown]));
@@ -262,7 +263,7 @@
     for (const [label, value] of [
       ['Workflow failures', conclusions.length ? `${failures} / ${conclusions.length} (${failureRate})` : 'unknown'],
       ['Audited runs loaded', runRows.length], ['Known outcomes', known],
-      ['Blocked', blocked], ['Incomplete', incomplete], ['Stopped', stopped],
+      ['Blocked', blocked], ['Incomplete', incomplete], ['Retrying', retrying], ['Stopped', stopped],
       ['Unknown outcomes', unknownOutcome], ['Missing audits', missing], ['Runs before audits', beforeAudits],
       ['Malformed audits', malformed + undispatchedMalformed], ['Pending workflows', pending],
       ['Seat refresh state', 'not recorded'],
@@ -770,7 +771,9 @@
       byId('queue-access').replaceChildren();
       byId('queue-tab').hidden = false;
       const unknownCount = queueRows.filter(row => !row.request_verified).length;
-      byId('queue-status').textContent = `${queueRows.length} requests · Snapshot ${time(data.snapshot_at)}.${unknownCount ? ` Request evidence unavailable for ${unknownCount}.` : ''}`;
+      // Older coordinators send no pauses; a paused seat's queued runs wait for the provider reset.
+      const pauses = (data.paused ?? []).map(pause => ` ${pause.seat} paused for provider quota until ${time(pause.until)}.`).join('');
+      byId('queue-status').textContent = `${queueRows.length} requests · Snapshot ${time(data.snapshot_at)}.${unknownCount ? ` Request evidence unavailable for ${unknownCount}.` : ''}${pauses}`;
 
     } catch (error) {
       queueDenied();
@@ -801,13 +804,14 @@
     return response.json();
   }
   function queueActions(parent, row) {
-    if (row.state === 'terminal') return;
+    const retry = row.state === 'terminal' && row.retry?.state === 'pending';
+    if (row.state === 'terminal' && !retry) return;
     const actions = el('section', undefined, 'action-block');
     const result = el('div');
     const announcement = el('p', '', 'sr-only'); announcement.setAttribute('role', 'status');
-    const cancel = row.state === 'pending' && !row.dispatched && row.run_id === null && row.attempt === null;
+    const cancel = retry || (row.state === 'pending' && !row.dispatched && row.run_id === null && row.attempt === null);
     const operation = cancel ? 'cancel' : 'release';
-    const heading = el('h3', cancel ? 'Cancel pending request' : 'Verify and release');
+    const heading = el('h3', retry ? 'Cancel pending retry' : cancel ? 'Cancel pending request' : 'Verify and release');
     const missing = el('p', row.dispatched && row.run_id === null ? refusal.unbound[0] : !row.request_verified ? 'Immutable request not verified.' : cancel ? '' : 'Terminal evidence not checked.');
     missing.hidden = !missing.textContent;
     const help = el('details'); help.hidden = true;
@@ -846,7 +850,7 @@
           result.append(facts([['Run / attempt', `${review.run.id} / ${review.run.attempt}`], ['Workflow conclusion', readable(review.run.conclusion)], ['Workflow last update', time(review.run.updated_at)], ['Audited outcome', readable(review.outcome)]]));
           const anchor = runLink(review.run.id); if (anchor) result.append(anchor);
         }
-        result.append(el('p', cancel ? 'Stop only this never-dispatched request. Normal maintenance completes its check; no workflow is cancelled.' : 'Release only this request’s seat and repository/golem reservation. No workflow will be cancelled or dispatched by this action.'));
+        result.append(el('p', retry ? 'Stop only this scheduled fresh run. Normal maintenance completes its checks; no workflow is cancelled.' : cancel ? 'Stop only this never-dispatched request. Normal maintenance completes its check; no workflow is cancelled.' : 'Release only this request’s seat and repository/golem reservation. No workflow will be cancelled or dispatched by this action.'));
         if (review.unblocked.length) result.append(el('p', `${cancel ? 'After normal maintenance, queue blockers' : 'Queue blockers'} would clear for: ${review.unblocked.map(item => `${queueTitle(item)} (${item.id})`).join('; ')}. No dispatch is promised.`));
         const confirm = button(cancel ? 'Confirm pending cancellation' : 'Confirm verified release', async () => {
           inspect.disabled = confirm.disabled = true;
@@ -913,17 +917,21 @@
       {entries: terminal, label: 'Terminal requests', style: 'closed'},
     ]}));
   }
+  // Transient retries and the one quota resumption are separate budgets.
+  const successorLabel = row => [row.retry_attempt ? `Retry ${row.retry_attempt}` : '', row.quota_resumed ? 'Quota resumed' : ''].filter(Boolean).join(' · ');
   function queueSummary(row) {
     const waiting = row.state === 'pending' || row.state === 'reserved';
     const age = waiting ? waitAge(row.waiting_since) : '';
-    const note = [age === 'Unknown' ? 'Age unknown' : age, row.run_id !== null ? `Run ${row.run_id}` : row.dispatched ? 'No bound run' : '',
+    const retry = row.retry?.state === 'pending' ? `Retry due ${time(row.retry.at)}` : row.retry ? `Retry ${readable(row.retry.state)}` : row.retry_of ? successorLabel(row) : '';
+    const note = [age === 'Unknown' ? 'Age unknown' : age, retry, row.run_id !== null ? `Run ${row.run_id}` : row.dispatched ? 'No bound run' : '',
       !row.request_verified ? 'Request unverified' : nextCandidates.has(row.id) ? 'Next candidate' : ''].filter(Boolean).join(' · ');
     return {key: row.id, title: queueTitle(row), state: row.state, note,
       references: row.blockers.filter(blocker => blocker.seat !== row.seat)};
   }
   const queueList = searchable('queue-list', 'queue', queueSummary, (parent, row, open) => {
     const waiting = row.state === 'pending' || row.state === 'reserved';
-    parent.append(facts([['Request', row.id], ['Paying seat', row.seat], ['Trigger', row.trigger], ['Harness', row.harness], ['Run / attempt', row.run_id === null ? row.dispatched ? 'Unknown: dispatch intent without a binding' : 'No dispatch intent recorded' : `${row.run_id} / ${row.attempt} · recorded binding`], ...(waiting ? [['Waiting age at snapshot', waitAge(row.waiting_since)], ['Request created', time(row.waiting_since)]] : [])]));
+    parent.append(facts([['Request', row.id], ['Paying seat', row.seat], ['Trigger', row.trigger], ['Harness', row.harness], ['Run / attempt', row.run_id === null ? row.dispatched ? 'Unknown: dispatch intent without a binding' : 'No dispatch intent recorded' : `${row.run_id} / ${row.attempt} · recorded binding`], ...(waiting ? [['Waiting age at snapshot', waitAge(row.waiting_since)], ['Request created', time(row.waiting_since)]] : []),
+      ...(row.retry ? [['Fresh run', row.retry.state === 'pending' ? `Due ${time(row.retry.at)}` : readable(row.retry.state)]] : row.retry_of ? [['Retry of', `${row.retry_of} · ${successorLabel(row)}`]] : [])]));
     queueActions(parent, row);
     const anchor = runLink(row.run_id);
     if (anchor) parent.append(anchor);

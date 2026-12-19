@@ -98,7 +98,8 @@
 
   refusal_reasons: [unknown-golem no-seat not-member]
 
-  outcomes: [changed replied no_change incomplete blocked stopped]
+  # retrying: neutral check; a fresh run with its own check follows (docs/SPEC.md, Runs).
+  outcomes: [changed replied no_change incomplete retrying blocked stopped]
 
   # Check runs are created on the head of the target's default branch at dispatch time.
   # {any} stands for one or more non-space characters.

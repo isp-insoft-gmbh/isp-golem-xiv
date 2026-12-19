@@ -149,7 +149,7 @@ A full `--slice 4` run spends about a dozen seat runs and deletes its test repos
 ## Queue recovery
 
 The coordinator must not grant a second run while the first might still publish.
-Retry communication, not execution: a delivery claim prevents duplicate dispatch but cannot make GitHub Actions transactional.
+Communication is retried; execution is retried only as a fresh run after a runner-attested transient failure, because a delivery claim prevents duplicate dispatch but cannot make GitHub Actions transactional.
 Keep cron discovery on its existing cadence and suppress the fallback alarm only after reading an empty authoritative journal.
 
 ## Internals
@@ -164,6 +164,28 @@ The authoritative queue is a bounded JSON journal `queue.json` on the ops branch
 The Durable Object answers `enqueue`, `bind`, `complete`, `stop` and `tick`; the native runner reaches `bind` and `complete` through `POST /internal/queue`, signed with `X-Golem-Signature-256` (HMAC-SHA256 over the exact body, keyed with the trimmed App PEM) and a timestamp within 60 seconds.
 The coordinator records the Actions run ID returned by dispatch so it can reconcile startup failures even when the runner never calls back.
 The runner binds before any agent access and sends `complete` only after agent and verifier containers are destroyed and publication is done; reconciliation then writes the run's `golem-admin/<id>` audit and retires the row with a `golem-terminal/<id>` receipt.
+
+A granted bind answers `{state: "granted", retries_left, quota_resumable}`: the transient retries left (0 to 2) and whether a quota stop would still resume once, so the runner knows before agent work whether to hold back a final reply.
+Without `retry_at` in the `complete` answer the runner posts the normal final reply.
+A `complete` may carry `retry: {class: "transient", after_s?}` or `retry: {class: "quota", resume_at?}` with `resume_at` in Unix seconds; the field itself attests that nothing was published, since `publication_complete` only says publication attempts ended.
+Only the first completion of a `bound` row is honoured: a replay, a `stop_requested` row, an operator release or a row reconciliation already ended never retries, and the answer stays `{state: "terminal"}`, with `retry_at` when a retry is pending.
+The two budgets are separate: at most two transient retries and one quota resumption per original request, so at most four runs.
+The row becomes terminal at once and records `retry: {state, class, at, retry_attempt, quota_resumed}` set once, naming the successor's budgets.
+A transient retry raises `retry_attempt` and is due 5 or 20 minutes later, or after `after_s` if longer, capped at a day.
+A quota stop sets `paused[<seat>] = <ms>` in `queue.json`, from `resume_at` or an hour later, capped at seven days; the resumption sets `quota_resumed`, keeps `retry_attempt` and is due when the pause ends.
+A second quota stop still pauses the seat, but is refused.
+`dispatchable` skips paused seats and ticks prune ended pauses.
+A retry that cannot be granted, because its budget is used or the journal has no slot left, is recorded as `refused` with a reason, and maintenance closes the runner's `retrying` check as `blocked`.
+A pending retry reserves a journal slot: admissions fail with 429 when rows plus pending retries reach 32, so a successor always fits.
+
+The tick promotes at most one due retry before reconciliation, and each step persists before the next non-idempotent call.
+The successor ID hashes `retry/<root>/<retry_attempt>`, plus `/quota` once resumed, into a UUID; each step raises one budget, so the ID is unique along a request's chain.
+First the tick finds that ID as external ID among the commit's `golem/<name>` checks, listed with `filter=all`, or creates the check, and persists `retry.check_run_id`.
+Then it admits the successor through `enqueue`, whose request tag recovery and receipt lookup deduplicate a replay, with the original request's fields except `delivery_id`, `check_run_id` and `queue_generation`, so the dispatched request has no new fields.
+The successor row carries `retry_of` (the root delivery ID), `retry_attempt` and, once resumed, `quota_resumed: true`; the original then records `retry.state = "enqueued"`, audits as `retrying` and retires normally.
+A lost check response beyond the first 100 checks of that name on the commit can leave one orphaned queued check; a permanently conflicting request tag refuses the retry instead of parking later ones.
+`stop` and the operator cancel set `retry.state = "cancelled"`; maintenance closes the original check and any created successor check as `stopped` and marks the retry `closed` before the row may retire.
+Rolling the router back drops pending retries and pauses, as OPERATIONS.md describes; deploy the router before a runner sends `retry`.
 
 Worker bindings are `APP_PRIVATE_KEY`, `APP_CLIENT_SECRET`, `WEBHOOK_SECRET`, `VERSION`, the Durable Object `COORDINATOR` and the private D1 database `SESSION_CACHE`.
 Session capture uses a separate signed runner route, not a queue operation.

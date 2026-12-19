@@ -529,6 +529,34 @@ fn compact_dashboard_distinguishes_incomplete_publication_from_no_change() {
 }
 
 #[test]
+fn compact_dashboard_says_when_a_retrying_golem_runs_again_and_survives_rerender() {
+    let golems = [parse_golem("flaky", "---\n---\nCheck the network.")];
+    // A runner cannot link a retrying result; a copied destination is never shown.
+    let mut retrying = last("retrying", "m", 50);
+    retrying.destination = Some((
+        DASH_REPO.into(),
+        router::RunLink::Check(7.try_into().unwrap()),
+    ));
+    let body = router::dashboard_body(DASH_REPO, &golems, None, &[("flaky".into(), retrying)]);
+    assert!(body.contains("Last run: retrying at 10:04 UTC <!--"));
+    assert!(body.contains(
+        "retrying on member/anthropic, claude, model `m`, fresh run due 2026-11-13 10:04 UTC"
+    ));
+    assert!(!body.contains("runs/7"));
+    let parsed = router::parse_last_results(&body);
+    let [(golem, result)] = parsed.as_slice() else {
+        panic!("one parsed result expected: {parsed:?}");
+    };
+    assert_eq!(
+        (golem.as_str(), result.outcome.as_str(), result.at.as_str()),
+        ("flaky", "retrying", "2026-11-13T10:04Z")
+    );
+    let replied =
+        router::dashboard_with_last(&body, DASH_REPO, "flaky", &last("replied", "m", 51)).unwrap();
+    assert!(replied.contains("Last run: replied <!--") && !replied.contains("retrying"));
+}
+
+#[test]
 fn task_starting_with_a_list_marker_stays_in_its_checkbox_row() {
     let body = router::dashboard_body(
         DASH_REPO,

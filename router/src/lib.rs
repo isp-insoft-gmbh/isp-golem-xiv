@@ -717,11 +717,12 @@ fn wakes(front: &Frontmatter) -> String {
 }
 
 /// Outcomes a finished run reports (SPEC "Runs").
-pub const OUTCOMES: [&str; 6] = [
+pub const OUTCOMES: [&str; 7] = [
     "changed",
     "replied",
     "no_change",
     "incomplete",
+    "retrying",
     "blocked",
     "stopped",
 ];
@@ -763,7 +764,7 @@ pub struct LastResult {
     pub provider: String,
     pub harness: String,
     pub model: String,
-    /// UTC minute as `YYYY-MM-DDTHH:MMZ`, see [`utc_minute`].
+    /// UTC minute as `YYYY-MM-DDTHH:MMZ`, see [`utc_minute`]; for `retrying`, when the fresh run is due.
     pub at: String,
     /// Private ops Actions run id, not a check id.
     pub run_id: u64,
@@ -879,6 +880,10 @@ fn last_summary(last: Option<&LastResult>, repository: &str) -> String {
             }
         ),
         Some((RunLink::Check(_), url)) => format!("[blocked: see check]({url})"),
+        None if outcome == "retrying" => format!(
+            "retrying at {} UTC",
+            last.at.get(11..16).unwrap_or_default()
+        ),
         None => outcome.into(),
     }
 }
@@ -893,11 +898,16 @@ fn last_audit(last: Option<&LastResult>, compact: bool) -> String {
         (last.model.clone(), "log")
     };
     format!(
-        "{} on {}/{}, {}, model {model}, {} {} UTC, [{log}](https://github.com/{OPS}/actions/runs/{})",
+        "{} on {}/{}, {}, model {model}, {}{} {} UTC, [{log}](https://github.com/{OPS}/actions/runs/{})",
         last.outcome,
         last.login,
         last.provider,
         last.harness,
+        if last.outcome == "retrying" {
+            "fresh run due "
+        } else {
+            ""
+        },
         last.at.get(..10).unwrap_or_default(),
         last.at.get(11..16).unwrap_or_default(),
         last.run_id

@@ -36,3 +36,15 @@ try {
   mock.timers.tick(10001);
   await assert.rejects(stalled, /aborted fixture body/);
 } finally { globalThis.fetch = original; mock.timers.reset(); }
+
+// A due retry starts only with room for its next persisted step; otherwise a later tick resumes it.
+const promoter = new Coordinator({storage:{sql:{exec() {}}}}, {});
+promoter.api = () => assert.fail('promotion must not start without headroom');
+const due = {id:'00000000-0000-4000-8000-000000000001', state:'terminal', retry:{state:'pending', class:'transient', at:1, retry_attempt:1, quota_resumed:false}};
+promoter.queue = {records:[due, {...due, id:'00000000-0000-4000-8000-000000000002', retry:{...due.retry, at:Date.now() + 60000}}]};
+promoter.calls = 36;
+await promoter.promote();
+promoter.queue.records.shift();
+promoter.calls = 0;
+await promoter.promote(); // Not yet due.
+assert.equal(promoter.queue.records[0].retry.state, 'pending');
