@@ -825,7 +825,7 @@ fn configure_codex(create: &mut Command, home: &Path, model: Option<&str>) -> Re
 
 /// Checked against codex-rs 0.179.0 `config_toml.rs` and the frozen `--config` vocabulary in
 /// `utils/cli/src/legacy_fields.rs`: a key outside that vocabulary makes Codex exit 1 before any
-/// event ("unknown configuration field"), and new config keys never join it.
+/// event ("unknown configuration field"); its header says new config fields should not join it.
 /// `--config` layers sit above project layers, so these few keys win over `.codex/config.toml`.
 /// Trust is an inline table on purpose: `overrides.rs` splits dotted keys on every `.` without
 /// honoring quotes, so `projects."/workspace".trust_level` would name a key with literal quotes
