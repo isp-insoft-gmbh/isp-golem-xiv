@@ -759,30 +759,28 @@ fn codex_is_judged_by_its_final_outcome_not_by_reconnect_notices() {
         writable_result(&stream(&late), &guard, None),
         Err("harness did not complete successfully")
     );
-    // Out of time while still reconnecting: the provider, not the task, ran out.
+    let deadline = |records: &[serde_json::Value]| {
+        let mut harness = crate::HarnessStream::new("codex");
+        harness.feed(&stream(records));
+        let (result, stop) = harness.finish_with_provider(Some("gpt-5.5"), true, &guard);
+        (
+            result.unwrap().text,
+            stop.at_deadline == Some(crate::PROVIDER_UNAVAILABLE),
+        )
+    };
+    let incomplete = "Budget exhausted before a final answer was observed.".to_owned();
+    // Out of time while still reconnecting is incomplete like any timeout, so verified partial
+    // work still publishes; the stop tells the runner the provider was failing.
     let mut cut = turn(&[message("partial")]);
     cut.truncate(4);
     cut.extend([reconnect.clone(), reconnect.clone()]);
-    assert_eq!(
-        partial_result(&stream(&cut), &guard, Some("gpt-5.5")),
-        Err(crate::PROVIDER_UNAVAILABLE)
-    );
+    assert_eq!(deadline(&cut), (incomplete.clone(), true));
     // Reconnecting earlier but working again at the deadline is an ordinary timeout.
     cut.push(message("working again"));
-    assert_eq!(
-        partial_result(&stream(&cut), &guard, Some("gpt-5.5"))
-            .unwrap()
-            .text,
-        "Budget exhausted before a final answer was observed."
-    );
+    assert_eq!(deadline(&cut), (incomplete.clone(), false));
     // A last notice of another class at the deadline is an ordinary timeout too.
     cut.push(json!({"type":"error","failure":"other"}));
-    assert_eq!(
-        partial_result(&stream(&cut), &guard, Some("gpt-5.5"))
-            .unwrap()
-            .text,
-        "Budget exhausted before a final answer was observed."
-    );
+    assert_eq!(deadline(&cut), (incomplete, false));
     // Without a timeout a dangling notice is no result either.
     let mut dangling = stream(&turn(&[])[..2]);
     dangling.extend(stream(&[reconnect]));

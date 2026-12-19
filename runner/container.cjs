@@ -93,31 +93,48 @@ function execute(executable, args, env, filter) {
 }
 // Provider failures leave the container only as a fixed class: transient | quota | auth | other.
 // Quota first: a 429 that names a used-up quota or limit is no passing rate limit.
-const quotaText = /insufficient_quota|quota exceeded|billing|usage limit|hit your (?:\w+ )?limit/i;
-const transientText = /rate.?limit|\b429\b|\b5\d\d\b|overloaded|timeout|timed out|econnreset|connection reset|stream disconnected|reconnecting|upstream|temporarily unavailable|server error/i;
+const quotaText = /insufficient_quota|quota exceeded|billing|usage limit|hit your (?:\w+ )?limit|out of credits|spend cap|spend limit/i;
+// A transient class costs retry runs, so a status code counts only where a message leads with
+// one or names it as a status, never as any number in the text.
+const transientText = /^\s*(?:429|5\d\d)\b|status(?: code)?:? (?:429|5\d\d)\b|rate.?limit|overloaded|timeout|timed out|econnreset|connection reset|stream disconnected|reconnecting|upstream|temporarily unavailable|server error/i;
 function textFailure(text) {
   if (typeof text !== 'string') return 'other';
   if (quotaText.test(text)) return 'quota';
   return transientText.test(text) ? 'transient' : 'other';
 }
-// Codex reports refused or unrefreshable sign-ins only as text; they come first. A transient
-// class costs retry runs, so Codex status codes count only where Codex names a status.
-const authText = /unauthorized|sign in again|refresh token|access token|\b401\b/i;
-const codexTransientText = /status:? (?:429|5\d\d)\b|rate.?limit|overloaded|timeout|timed out|econnreset|connection reset|stream disconnected|reconnecting|upstream|temporarily unavailable|server error/i;
+// Codex reports refused or unrefreshable sign-ins only as text.
+const codexAuthText = /unauthorized|sign in again|refresh token|access token/i;
+// Messages of codex-rs 0.179.0 `protocol/src/error.rs` that a later attempt can outlive.
+const codexTransientText = /rate limit exceeded|at capacity|capacity (?:is )?unavailable|high demand|reading the server response|connection failed|stream disconnected|request timed out|overloaded|upstream|temporarily unavailable|server error|econnreset|connection reset/i;
+// HTTP failures lead with their status ("unexpected status 503 …: <provider body>", "exceeded retry
+// limit, last status: 429 …"); only that status decides, never words in the provider body. Other
+// messages are matched whole, so a provider sentence embedded in one can still pick a class.
 function codexFailure(text) {
   if (typeof text !== 'string') return 'other';
-  if (authText.test(text)) return 'auth';
+  // "Reconnecting... n/m (<error>)" and "Reconnecting... waiting for network (<error>)" notices.
+  if (/^Reconnecting\.\.\./.test(text)) return 'transient';
+  // A filtered response reads "stream disconnected" too, but a fresh run meets the same filter.
+  if (/reason: content_filter/.test(text)) return 'other';
+  const status = /\b(?:unexpected status|last status:) (\d{3})\b/.exec(text)?.[1];
+  if (status) return status === '401' ? 'auth' : status === '429' || status.startsWith('5') ? 'transient' : 'other';
+  if (codexAuthText.test(text)) return 'auth';
   if (quotaText.test(text)) return 'quota';
   return codexTransientText.test(text) ? 'transient' : 'other';
 }
+// Claude Code's subscription limit notices, beside the shared quota words. Not "context limit
+// reached", which a fresh run meets again.
+const claudeLimitText = /5-hour limit|weekly limit|(?<!context )limit reached/i;
 // Claude Code's own API error fields first, then its usage-limit notices; undefined if neither.
 function claudeFailure(record, text) {
-  if (quotaText.test(text)) return 'quota';
+  if (quotaText.test(text) || claudeLimitText.test(text)) return 'quota';
   const kind = typeof record.api_error_type === 'string' ? record.api_error_type : record.error?.type;
   const status = record.api_error_status;
   if (kind === 'authentication_error' || record.error === 'authentication_failed' || status === 401) return 'auth';
-  if (['rate_limit_error', 'overloaded_error', 'api_error'].includes(kind) || ['rate_limit', 'server_error'].includes(record.error)
-    || status === 429 || (Number.isInteger(status) && status >= 500 && status <= 599)) return 'transient';
+  const rateLimited = kind === 'rate_limit_error' || record.error === 'rate_limit' || status === 429;
+  // A rate limit while Claude reports its subscription window rejected is that window's limit.
+  if (rateLimited && claudeResetAt !== undefined) return 'quota';
+  if (rateLimited || ['overloaded_error', 'api_error'].includes(kind) || record.error === 'server_error'
+    || (Number.isInteger(status) && status >= 500 && status <= 599)) return 'transient';
   return undefined;
 }
 // Class of the latest assistant API error; a later ordinary answer clears it.

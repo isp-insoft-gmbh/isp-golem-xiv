@@ -32,6 +32,22 @@ pub(crate) fn failure_reason(class: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// What the provider did at the end of an agent run, beside the judged result.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderStop {
+    /// The provider failure a run out of time ended in; the result is then the ordinary
+    /// incomplete one, so verified partial work still publishes, and the runner asks for a
+    /// retry instead only when the agent left no candidate changes.
+    /// [`PROVIDER_UNAVAILABLE`]: Codex 0.179 retries a lost connection without bound, so a
+    /// timeout can end it while it is still reconnecting. A timeout of the other harnesses
+    /// stays a plain incomplete result, even during their own provider retries.
+    /// [`USAGE_LIMIT`]: the final failure record of any harness named the usage limit.
+    pub at_deadline: Option<&'static str>,
+    /// The provider's quota reset in Unix seconds for a usage-limit result, including one at the
+    /// deadline: only structured data the agent container passed, never inferred from text.
+    pub resume_at: Option<u64>,
+}
+
 /// Whether a run error is a classified provider failure rather than a generic one.
 #[must_use]
 pub fn provider_failure(error: &str) -> bool {
@@ -654,23 +670,43 @@ impl HarnessStream {
         }
     }
 
-    /// Like [`Self::finish`], plus the provider's quota reset in Unix seconds when the result is
-    /// [`USAGE_LIMIT`]: only structured data the agent container passed, never inferred from text.
-    pub fn finish_with_reset(
+    /// Like [`Self::finish`], plus what the provider did at the end; see [`ProviderStop`].
+    pub fn finish_with_provider(
         mut self,
         model: Option<&str>,
         timed_out: bool,
         guard: &OutputGuard,
-    ) -> (Result<AgentOutput>, Option<u64>) {
+    ) -> (Result<AgentOutput>, ProviderStop) {
         // Read a final line without LF first, as `complete` would; a cleared line is a no-op there.
         if self.error.is_none() {
             self.error = self.record(timed_out).err();
             self.line.clear();
         }
         let reset = self.resume_at();
+        let reconnecting =
+            matches!(&self.protocol, Protocol::Codex(stream) if stream.reconnecting());
+        let observed = timed_out.then(|| self.observed_model(model));
         let result = self.complete(model, timed_out, guard, true);
-        let reset = reset.filter(|_| result == Err(USAGE_LIMIT));
-        (result, reset)
+        let quota = result == Err(USAGE_LIMIT);
+        let at_deadline = match &result {
+            // Codex judges this incomplete itself.
+            Ok(output) if timed_out && reconnecting && output.disposition.is_none() => {
+                Some(PROVIDER_UNAVAILABLE)
+            }
+            Err(USAGE_LIMIT) if timed_out => Some(USAGE_LIMIT),
+            _ => None,
+        };
+        let result = match (at_deadline, observed) {
+            (Some(USAGE_LIMIT), Some(observed)) => {
+                observed.and_then(|model| incomplete(model, guard))
+            }
+            _ => result,
+        };
+        let stop = ProviderStop {
+            at_deadline,
+            resume_at: reset.filter(|_| quota),
+        };
+        (result, stop)
     }
 
     fn resume_at(&self) -> Option<u64> {
@@ -721,11 +757,8 @@ impl HarnessStream {
                 }
                 stream.completed(guard)
             }
-            Protocol::Claude {
-                terminal,
-                mut models,
-            } => {
-                if let Some(result) = terminal {
+            Protocol::Claude { terminal, models } => match terminal {
+                Some(result)
                     if !timed_out
                         || result.get("is_error") != Some(&serde_json::Value::Bool(true))
                         || result.get("structured_output").is_some()
@@ -737,26 +770,45 @@ impl HarnessStream {
                                     | "error_max_budget_usd"
                                     | "error_max_structured_output_retries"
                             )
-                        )
-                    {
-                        return completed_agent_result(result, guard, writable);
-                    }
-                    if let Some(usage) = result
-                        .get("modelUsage")
-                        .and_then(serde_json::Value::as_object)
-                    {
-                        models.extend(usage.keys().cloned());
-                    }
-                } else if !timed_out {
-                    return Err("missing harness result");
+                        ) =>
+                {
+                    completed_agent_result(result, guard, writable)
                 }
-                if models.len() > 8 || models.iter().any(|name| !valid_model(name)) {
-                    return Err("invalid observed model");
-                }
-                incomplete(models.into_iter().collect::<Vec<_>>().join(","), guard)
-            }
+                None if !timed_out => Err("missing harness result"),
+                terminal => incomplete(claude_models(terminal.as_ref(), &models)?, guard),
+            },
         }
     }
+
+    /// Every model this stream observed, as its incomplete result names them.
+    fn observed_model(&self, requested: Option<&str>) -> Result<String> {
+        match &self.protocol {
+            Protocol::Codex(stream) => stream.model(requested),
+            Protocol::Pi(stream) => stream.observed_model(),
+            Protocol::Claude { terminal, models } => claude_models(terminal.as_ref(), models),
+        }
+    }
+}
+
+/// The models of Claude's assistant records and of its result's usage, if any.
+fn claude_models(
+    terminal: Option<&serde_json::Value>,
+    models: &std::collections::BTreeSet<String>,
+) -> Result<String> {
+    let usage = terminal
+        .and_then(|result| result.get("modelUsage"))
+        .and_then(serde_json::Value::as_object)
+        .into_iter()
+        .flat_map(serde_json::Map::keys);
+    let models: std::collections::BTreeSet<&String> = models.iter().chain(usage).collect();
+    if models.len() > 8 || models.iter().any(|name| !valid_model(name)) {
+        return Err("invalid observed model");
+    }
+    Ok(models
+        .into_iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(","))
 }
 
 // Intermediate assistant prose is not an approved report, even on timeout.
@@ -1777,7 +1829,9 @@ mod tests {
             let mut stream = HarnessStream::new("claude");
             // No trailing LF: the reset is read after the final line, as `finish` reads it.
             stream.feed(value.to_string().as_bytes());
-            stream.finish_with_reset(None, false, &guard)
+            let (result, stop) = stream.finish_with_provider(None, false, &guard);
+            assert_eq!(stop.at_deadline, None);
+            (result, stop.resume_at)
         };
         for (failure, expected, reset) in [
             ("quota", USAGE_LIMIT, Some(1_900_000_000)),
@@ -1819,8 +1873,11 @@ mod tests {
             "structured_output":{"disposition":"completed","message":"done"}});
         let mut stream = HarnessStream::new("claude");
         stream.feed(success.to_string().as_bytes());
-        let (result, reset) = stream.finish_with_reset(None, false, &guard);
-        assert_eq!((result.unwrap().text.as_str(), reset), ("done", None));
+        let (result, stop) = stream.finish_with_provider(None, false, &guard);
+        assert_eq!(
+            (result.unwrap().text.as_str(), stop),
+            ("done", ProviderStop::default())
+        );
         // The read-only protocol reads Claude unfiltered, so a class there is not trusted.
         let raw = serde_json::json!({"type":"result","subtype":"success","is_error":true,"result":"x",
             "failure":"transient","modelUsage":{"m":{}}});

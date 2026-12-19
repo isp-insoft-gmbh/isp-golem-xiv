@@ -390,18 +390,47 @@ async fn admit_target(
     target.await
 }
 
+/// Longest seat pause a run's own quota reset may ask for.
+const QUOTA_RESUME_MAX_SECONDS: u64 = 5 * 3600;
+
 /// The retry a final provider failure asks the coordinator for; `None` makes it final.
 /// The coordinator owns the budgets: it grants or refuses, and a refused quota stop still
 /// pauses the seat. Only an unpublished run's own failure qualifies.
-fn retry_request(error: &str, resume_at: Option<u64>) -> Option<serde_json::Value> {
+fn retry_request(error: &str, resume_at: Option<u64>, now: u64) -> Option<serde_json::Value> {
     match error {
         golem_runner::PROVIDER_UNAVAILABLE => Some(serde_json::json!({"class": "transient"})),
-        golem_runner::USAGE_LIMIT => Some(match resume_at {
-            Some(at) => serde_json::json!({"class": "quota", "resume_at": at}),
-            None => serde_json::json!({"class": "quota"}),
-        }),
+        golem_runner::USAGE_LIMIT => {
+            // The reset comes from the agent's own stream, which the agent can influence, so it
+            // pauses the seat at most five hours. A past reset says nothing about the next one;
+            // without one the coordinator pauses for an hour.
+            let resume_at = resume_at
+                .filter(|at| *at > now)
+                .map(|at| at.min(now.saturating_add(QUOTA_RESUME_MAX_SECONDS)));
+            Some(match resume_at {
+                Some(at) => serde_json::json!({"class": "quota", "resume_at": at}),
+                None => serde_json::json!({"class": "quota"}),
+            })
+        }
         _ => None,
     }
+}
+
+/// The run ran out of time while the provider failed: Codex still reconnecting, or a final
+/// usage-limit failure. With no candidate changes nothing can publish, so that failure goes to
+/// the coordinator for a retry or a seat pause instead of an incomplete report. With changes, or
+/// when the workspace cannot be checked, the ordinary incomplete path verifies and publishes;
+/// no retry follows and the seat pauses only on its next quota hit.
+fn deadline_retry(
+    stop: golem_runner::ProviderStop,
+    workspace: &Path,
+    before: &golem_runner::changes::Files,
+    guard: &OutputGuard,
+) -> Option<&'static str> {
+    stop.at_deadline.filter(|_| {
+        agent_workspace(workspace, before, guard)
+            .and_then(|candidate| golem_runner::changes::diff(before, &candidate, guard))
+            .is_ok_and(|changes| changes.is_empty())
+    })
 }
 
 impl RunContext<'_> {
@@ -457,10 +486,13 @@ impl RunContext<'_> {
                 .token(self.private_key, self.request, true, guard)
                 .await;
             // The agent failed before verification, so nothing was or will be published.
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| "system clock before 1970")?
+                .as_secs();
             let retry = match &result {
-                Err(error) => {
-                    retry_request(error, self.request.resume_at.get()).map(|retry| (*error, retry))
-                }
+                Err(error) => retry_request(error, self.request.resume_at.get(), now)
+                    .map(|retry| (*error, retry)),
                 Ok(_) => None,
             };
             let mut approved_reply = None;
@@ -484,24 +516,37 @@ impl RunContext<'_> {
                     .await?;
             }
             let token = token?;
-            // A retry's dashboard line needs the time the coordinator answers with.
-            if retry.is_none() {
-                self.update_dashboard(&token, guard).await;
-            }
-            // Feedback/check failures retain the queue claim for coordinator repair.
-            let terminal = outcome?;
-            println!("golem lifecycle: publication_complete");
-            let retry_at = self
-                .complete(true, true, retry.as_ref().map(|(_, retry)| retry))
-                .await?;
-            println!("golem lifecycle: reservation_released");
-            if let Some((error, _)) = retry {
-                self.settle_retry(&token, error, retry_at, guard).await?;
-                self.update_dashboard(&token, guard).await;
-            }
-            terminal
+            self.release(&token, outcome, retry, guard, async |retry| {
+                self.complete(true, true, retry).await
+            })
+            .await
         })
         .await
+    }
+
+    /// Dashboard, queue completion and a retry's settlement, in that order; a retry's dashboard
+    /// line needs the time the coordinator answers with, so it follows `complete`.
+    async fn release(
+        &self,
+        token: &str,
+        outcome: Result<Result<()>>,
+        retry: Option<(&'static str, serde_json::Value)>,
+        guard: &OutputGuard,
+        complete: impl AsyncFnOnce(Option<&serde_json::Value>) -> Result<Option<String>>,
+    ) -> Result<()> {
+        if retry.is_none() {
+            self.update_dashboard(token, guard).await;
+        }
+        // Feedback/check failures retain the queue claim for coordinator repair.
+        let terminal = outcome?;
+        println!("golem lifecycle: publication_complete");
+        let retry_at = complete(retry.as_ref().map(|(_, retry)| retry)).await?;
+        println!("golem lifecycle: reservation_released");
+        if let Some((error, _)) = retry {
+            self.settle_retry(token, error, retry_at, guard).await?;
+            self.update_dashboard(token, guard).await;
+        }
+        terminal
     }
 
     /// Only after a final check; never alters the outcome or queue completion.
@@ -540,9 +585,10 @@ impl RunContext<'_> {
     }
 
     /// After `complete`: a scheduled fresh run shows when it is due. Without `retry_at` the
-    /// coordinator refused the retry (budget used, queue full; a quota stop still paused the
-    /// seat), and the failure gets the normal blocked report and reply with its fixed reason.
-    /// Coordinator maintenance later closes the check again with its own refusal reason.
+    /// check belongs to the coordinator alone: for a stopped run it already completed it as
+    /// `stopped`, and for a refused retry (budget used, queue full; a quota stop still paused
+    /// the seat) its maintenance closes it as `blocked` with the refusal reason. The runner adds
+    /// only the `blocked` label and the reply with its fixed reason, and never to a stopped run.
     async fn settle_retry(
         &self,
         token: &str,
@@ -557,11 +603,31 @@ impl RunContext<'_> {
             }
             return Ok(());
         }
-        println!("golem retry: not scheduled");
-        let _reported = self
-            .report_blocked(token, error, None, "unobserved", guard, &mut None)
-            .await?;
-        Ok(())
+        // The coordinator completes a stopped run's check before it answers `complete`.
+        let stopped = self.github.check_conclusion(self.request, token).await?;
+        let (outcome, link) = if stopped.as_deref() == Some("cancelled") {
+            ("stopped", None)
+        } else {
+            (
+                "blocked",
+                std::num::NonZeroU64::new(self.request.check_run_id).map(router::RunLink::Check),
+            )
+        };
+        println!("golem retry: not scheduled, {outcome}");
+        self.request
+            .published
+            .replace(Some(golem_runner::CompletedCheck {
+                outcome: outcome.to_owned(),
+                model: "unobserved".to_owned(),
+                link,
+                at: None,
+            }));
+        if outcome == "stopped" {
+            return Ok(());
+        }
+        let (_, label, reply) = self.blocked_feedback(token, error, None, guard).await;
+        label?;
+        reply
     }
 
     /// Never fails the run: a failed write-back becomes a check summary note instead.
@@ -751,9 +817,7 @@ impl RunContext<'_> {
             };
             println!("golem phase: agent result");
             let timed_out = execution.timed_out;
-            let (output, reset) = execution.finish(self.request.model.as_deref(), guard);
-            self.request.resume_at.set(reset);
-            let output = match output {
+            let output = match self.agent_output(execution, &workspace, &before, guard) {
                 Ok(output) => output,
                 Err(error) => return Ok(Err(error)),
             };
@@ -793,6 +857,21 @@ impl RunContext<'_> {
             .close()
             .map_err(|_| "cannot remove private runner workspace; publication blocked")?;
         Ok((result, readback))
+    }
+
+    /// The judged agent result. A provider failure at the deadline without candidate changes
+    /// stays that failure, so the coordinator may retry; see [`deadline_retry`].
+    fn agent_output(
+        &self,
+        execution: sandbox::Execution,
+        workspace: &Path,
+        before: &golem_runner::changes::Files,
+        guard: &OutputGuard,
+    ) -> Result<AgentOutput> {
+        let (output, stop) = execution.finish(self.request.model.as_deref(), guard);
+        self.request.resume_at.set(stop.resume_at);
+        let output = output?;
+        deadline_retry(stop, workspace, before, guard).map_or(Ok(output), Err)
     }
 
     /// The agent's checked changes after the target's own verification left them unchanged.
@@ -978,21 +1057,9 @@ impl RunContext<'_> {
         guard: &OutputGuard,
         approved_reply: &mut Option<session::ApprovedReply>,
     ) -> Result<Result<()>> {
-        let feedback = self.github.feedback_eligible(self.request, token).await;
-        let label = self.github.mark_blocked(self.request, token).await;
-        let reply = match feedback {
-            Ok(true) => {
-                let mut text =
-                    format!("Run blocked: {error}. Inspect the private Actions run for status.");
-                if let Some(explanation) = explanation {
-                    text.push_str("\n\n");
-                    text.push_str(explanation);
-                }
-                self.github.reply(self.request, token, &text, guard).await
-            }
-            Ok(false) => Ok(()),
-            Err(error) => Err(error),
-        };
+        let (feedback, label, reply) = self
+            .blocked_feedback(token, error, explanation, guard)
+            .await;
         // The check is attempted even without feedback authorization. Only the same
         // authorized, typed reply may contribute a diagnostic to it.
         let reason = explanation
@@ -1030,6 +1097,33 @@ impl RunContext<'_> {
                 .and_then(|text| session::ApprovedReply::from_published(text, true, guard));
         }
         Ok(Err(error))
+    }
+
+    /// The `blocked` label and, where authorized, the reply of a blocked run; the check is the
+    /// caller's. Each is attempted whatever the others return.
+    async fn blocked_feedback(
+        &self,
+        token: &str,
+        error: &'static str,
+        explanation: Option<&str>,
+        guard: &OutputGuard,
+    ) -> (Result<bool>, Result<()>, Result<()>) {
+        let feedback = self.github.feedback_eligible(self.request, token).await;
+        let label = self.github.mark_blocked(self.request, token).await;
+        let reply = match feedback {
+            Ok(true) => {
+                let mut text =
+                    format!("Run blocked: {error}. Inspect the private Actions run for status.");
+                if let Some(explanation) = explanation {
+                    text.push_str("\n\n");
+                    text.push_str(explanation);
+                }
+                self.github.reply(self.request, token, &text, guard).await
+            }
+            Ok(false) => Ok(()),
+            Err(error) => Err(error),
+        };
+        (feedback, label, reply)
     }
 }
 

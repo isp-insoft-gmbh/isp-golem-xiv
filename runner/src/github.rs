@@ -880,6 +880,32 @@ impl Github {
         Err("check update retry budget exhausted")
     }
 
+    /// The conclusion of this run's check, as another writer may have completed it.
+    pub async fn check_conclusion(
+        &self,
+        request: &DispatchV1,
+        token: &str,
+    ) -> Result<Option<String>> {
+        let check = self
+            .json(
+                Method::GET,
+                &format!(
+                    "/repos/{}/check-runs/{}",
+                    request.repository, request.check_run_id
+                ),
+                token,
+                None,
+            )
+            .await?;
+        if check.get("id").and_then(Value::as_u64) != Some(request.check_run_id) {
+            return Err("check identity mismatch");
+        }
+        Ok(check
+            .get("conclusion")
+            .and_then(Value::as_str)
+            .map(str::to_owned))
+    }
+
     /// Best effort after the final check: this golem's last result in the dashboard issue.
     /// Never fails the run. Concurrent runs of different golems rewrite the same body; it is
     /// re-read right before the write, so only writes overlapping that window lose (last wins).
@@ -1204,8 +1230,9 @@ fn queue_body(
     serde_json::to_vec(&body).map_err(|_| "cannot encode queue request")
 }
 
-/// The coordinator's `retry_at` (`Date.toISOString`, UTC) as the dashboard's UTC minute,
-/// rounded up so the stated time is never early.
+/// The coordinator's `retry_at` as the dashboard's UTC minute, rounded up so the stated time is
+/// never early. The coordinator writes it with `Date.toISOString()`, `YYYY-MM-DDTHH:MM:SS.sssZ`
+/// for years 1970 to 9999; any other shape is refused as an invalid queue response, never guessed.
 pub(crate) fn retry_minute(at: &str) -> Option<String> {
     let seconds = router::admin::timestamp(at)?;
     let fraction = at

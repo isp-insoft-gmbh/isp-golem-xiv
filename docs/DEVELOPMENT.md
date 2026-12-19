@@ -167,7 +167,9 @@ The runner binds before any agent access and sends `complete` only after agent a
 
 A granted bind answers `{state: "granted", retries_left, quota_resumable}`: the transient retries left (0 to 2) and whether a quota stop would still resume once.
 The runner does not read them: it sends `retry` after every transient or quota failure that published nothing, so the coordinator alone decides, and a refused quota stop still pauses the seat.
-Without `retry_at` in the `complete` answer the runner posts the normal blocked reply with its fixed reason; maintenance then closes the check with the coordinator's refusal reason.
+Without `retry_at` in the `complete` answer the check has one writer, the coordinator: a stopped row's check is already `stopped`, which the runner reads back and then neither labels nor answers; otherwise maintenance closes the refused retry's check, and the runner only adds the `blocked` label and the reply with its fixed reason.
+A quota `resume_at` comes from the agent's own stream, so the runner caps it at five hours from now and omits a past one, leaving the coordinator's hour.
+A run out of time while Codex reconnects or with a final quota failure is judged `incomplete`; it sends `retry` only when the agent left no candidate changes, and otherwise publishes its verified work without a retry or a seat pause.
 A `complete` may carry `retry: {class: "transient", after_s?}` or `retry: {class: "quota", resume_at?}`; `after_s` and `resume_at` (Unix seconds, not milliseconds) are positive integers, and any other shape, including 0, answers 400 without a journal write; the field itself attests that nothing was published, since `publication_complete` only says publication attempts ended.
 Only the first completion of a `bound` row is honoured: a replay, a `stop_requested` row, an operator release or a row reconciliation already ended never retries, and the answer stays `{state: "terminal"}`, with `retry_at` when a retry is pending.
 The two budgets are separate: at most two transient retries and one quota resumption per original request, so at most four runs.

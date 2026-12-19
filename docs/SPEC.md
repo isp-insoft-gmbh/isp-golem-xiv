@@ -208,9 +208,10 @@ The failed run ends as `retrying` with a neutral check and frees its seat at onc
 The fresh run is a new request with its own `golem/<name>` check on the original run's commit, even if the default branch moved since, with the same seat, trigger and instructions.
 Transient failures and quota have separate budgets, so a request makes at most four runs.
 After a transient failure a request is retried at most twice, after about 5 and 20 minutes.
-A used-up quota pauses that seat until the provider's reset, at most seven days and an hour when the reset is unknown or already past; the request resumes once after the reset.
+A used-up quota pauses that seat until the provider's reset, at most five hours because the run itself reports it, and an hour when the reset is unknown or already past; the request resumes once after the reset.
 While a seat is paused, runs already queued for it wait, and new runs for it are refused at once: a person is told `seat paused until <UTC time>`, and unattended runs end `blocked` with that reason.
 A resumed run keeps the transient retries it has left; if it uses up the quota again, it ends `blocked` with that reason while the seat still pauses.
+A run whose time budget runs out keeps the timeout promise instead: if it left changes, it ends `incomplete` and publishes what passed `verify`, asks for no retry and pauses no seat, even when its final failure was transient or a used-up quota; the seat then pauses on its next quota stop.
 Each scheduled retry keeps a place in the queue: new requests are refused while queued requests and scheduled retries together reach the queue's limit, so a scheduled retry always finds room.
 A run that ends while the queue is full cannot schedule its retry and ends `blocked` with that reason, like any retry beyond its budget.
 A person who started the run gets no reply until the final result.

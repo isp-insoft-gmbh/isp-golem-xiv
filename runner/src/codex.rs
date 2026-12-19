@@ -477,9 +477,14 @@ impl Stream {
         Ok(())
     }
 
+    /// The last relevant record was a reconnect notice.
+    pub(super) fn reconnecting(&self) -> bool {
+        self.reconnecting
+    }
+
     /// Codex never reports the model it used; this is the requested one or `default`,
     /// unless Codex announced a reroute.
-    fn model(&self, requested: Option<&str>) -> Result<String> {
+    pub(super) fn model(&self, requested: Option<&str>) -> Result<String> {
         let model = self.rerouted.as_deref().or(requested).unwrap_or("default");
         if !valid_model(model) {
             return Err("invalid observed model");
@@ -522,11 +527,8 @@ impl Stream {
         requested: Option<&str>,
         timed_out: bool,
     ) -> Result<AgentOutput> {
+        // Out of time is incomplete even while reconnecting: verified partial work still counts.
         if timed_out && self.completed == 0 && self.failure.is_none() {
-            // The budget ran out while Codex was still reconnecting to the provider.
-            if self.reconnecting {
-                return Err(crate::PROVIDER_UNAVAILABLE);
-            }
             return crate::incomplete(self.model(requested)?, guard);
         }
         self.completed(guard, requested)

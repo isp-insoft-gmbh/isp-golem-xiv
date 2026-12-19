@@ -21,6 +21,8 @@ If it says `retrying`, the provider was temporarily unavailable or the paying se
 A fresh run with its own check follows on the same commit, and the **Golems** issue says when, in UTC.
 A mention gets its reply only from that final run.
 If the retries run out, the check ends `blocked` and the reply says `provider temporarily unavailable` or `seat usage limit reached`.
+A run that runs out of time ends `incomplete` and publishes its verified work, even while the provider is failing or right as the seat hits its usage limit.
+Only if it left no changes is it retried, or its seat paused, instead.
 To stop a run, comment `@isp-golem-xiv stop` in its thread; acknowledgement is not confirmation that it has ended.
 
 ## What happens to the branch
