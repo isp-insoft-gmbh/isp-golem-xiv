@@ -1,0 +1,20 @@
+{
+  "release": "v37",
+  "releaseId": 488748653,
+  "releaseRun": 50438603915,
+  "source": "15d54690efba77cf3f8a06f62d687ae0f3018c28",
+  "tagObject": "a007b0c8818e0451301dcb4dcc2a0ffa78d0d8c8",
+  "assetId": 904268761,
+  "size": 6520352,
+  "sha256": "84a26e2ef1f8d27e25bbb2c587d890845fd68fc85d53fee7ac484be72afed2b9",
+  "elf": "ELF64 little-endian x86_64",
+  "githubDigestMatches": true,
+  "sidecarMatches": true,
+  "manifestMatches": true,
+  "knownStringsPresent": true,
+  "embeddedMiseAssertion": "RUN mise --version | grep '^2026.11.14 '",
+  "embeddedMiseAssertionCount": 1,
+  "hostingImmutable": false,
+  "integrityScope": "point-in-time asset/source association; not build attestation",
+  "verifiedAt": "2026-12-19T03:43:07.002Z"
+}
