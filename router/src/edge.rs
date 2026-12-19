@@ -1317,7 +1317,28 @@ async fn prepare_request(
     Ok(request)
 }
 
-async fn admit_request(env: &Env, github: &Github, request: &Value) -> Result<()> {
+/// Admits prepared work and answers a person whose seat is paused for provider quota like any other
+/// refusal. Unattended work has no one to answer; its blocked check says why.
+async fn admit_prepared(env: &Env, github: &Github, request: &Value) -> Result<()> {
+    let Some(until) = admit_request(env, github, request).await? else {
+        return Ok(());
+    };
+    let login = request.get("actor_login").and_then(Value::as_str);
+    let body = match (request.get("trigger").and_then(Value::as_str), login) {
+        (Some("mention"), Some(_)) => crate::paused_refusal(&until),
+        (Some("dashboard"), Some(login)) => {
+            crate::dashboard_paused_refusal(login, string(request, "golem")?, &until)
+        }
+        _ => None,
+    };
+    if let (Some(body), Some(issue)) = (body, request.get("issue_number").and_then(Value::as_u64)) {
+        comment(github, string(request, "repository")?, issue, &body).await?;
+    }
+    Ok(())
+}
+
+/// `Some(until)` when the coordinator refused new work for a paused seat.
+async fn admit_request(env: &Env, github: &Github, request: &Value) -> Result<Option<String>> {
     // Coordinator adds generation, durably reserves both resources, dispatches and reacts.
     // Retrying identical admission is safe; coordinator alone decides dispatch replay.
     let mut response =
@@ -1341,7 +1362,18 @@ async fn admit_request(env: &Env, github: &Github, request: &Value) -> Result<()
         worker::console_error!("queue admission failed; status={}; stage={}", status, stage);
         return Err(failure("queue admission failed; claim retained"));
     }
-    Ok(())
+    // An unreadable answer was still an admission; only a well-formed refusal is answered.
+    let answer = response.json::<Value>().await.unwrap_or_default();
+    Ok(
+        (answer.get("state").and_then(Value::as_str) == Some("refused"))
+            .then(|| {
+                answer
+                    .get("paused_until")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .flatten(),
+    )
 }
 
 async fn process_mention(
@@ -1421,7 +1453,7 @@ async fn process_mention(
         prepared: Some(prepared),
     };
     let sha = persist_new_work(github, &work).await?;
-    admit_request(
+    admit_prepared(
         env,
         github,
         work.prepared
@@ -1938,7 +1970,7 @@ async fn delete_event_work(github: &Github, path: &str, sha: &str) -> Result<()>
 
 async fn resume_event(env: &Env, github: &Github, work: &mut EventWork) -> Result<()> {
     if let Some(request) = &work.prepared {
-        admit_request(env, github, request).await?;
+        admit_prepared(env, github, request).await?;
         work.prepared = None;
         work.next += 1;
         return Ok(());

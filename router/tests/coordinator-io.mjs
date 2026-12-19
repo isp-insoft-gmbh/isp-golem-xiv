@@ -36,3 +36,21 @@ try {
   mock.timers.tick(10001);
   await assert.rejects(stalled, /aborted fixture body/);
 } finally { globalThis.fetch = original; mock.timers.reset(); }
+
+// A due retry starts only with room for its next persisted step; otherwise a later tick resumes it.
+const promoter = new Coordinator({storage:{sql:{exec() {}}}}, {});
+const reads = [];
+promoter.request = async row => { reads.push(row.id); throw new Error('fixture request unavailable'); };
+const due = {id:'00000000-0000-4000-8000-000000000001', state:'terminal', retry:{state:'pending', class:'transient', at:1, retry_attempt:1, quota_resumed:false}};
+const later = {...due, id:'00000000-0000-4000-8000-000000000002', retry:{...due.retry, at:Date.now() + 60000}};
+promoter.queue = {records:[later, due]};
+promoter.calls = 36;
+await promoter.promote();
+assert.deepEqual(reads, [], 'no promotion without room for its first persisted step');
+promoter.calls = 0;
+const before = Date.now();
+await assert.rejects(promoter.promote(), /fixture request unavailable/);
+assert.deepEqual(reads, [due.id], 'only the due retry starts');
+assert.equal(due.retry.failures, 1);
+assert.ok(due.retry.at >= before + 60000, 'a failed promotion yields to other due retries');
+assert.equal(later.retry.failures, undefined);

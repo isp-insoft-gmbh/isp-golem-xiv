@@ -20,6 +20,7 @@ const pending = row(3, 'hello', {state:'pending', run_id:null, attempt:null, dis
 const waiting = row(4, 'audit-notes', {state:'pending', run_id:null, attempt:null, dispatched:false, blockers:[{...ready, on:'seat'}, {...pending, on:'seat'}], waiting_since:'2030-01-01T08:00:00Z'});
 const crossSeat = row(5, 'review-notes', {seat:'example-jo/openai-codex', state:'pending', run_id:null, attempt:null, dispatched:false, blockers:[{...ready, on:'repository/golem'}], request_verified:false, check_id:null, trigger:null, harness:null});
 const retired = row(6, 'completed', {state:'terminal', run_id:31});
+const retrying = row(7, 'flaky', {seat:'example-kim/anthropic', state:'terminal', run_id:32, retry:{state:'pending', at:'2030-01-01T12:05:00Z'}});
 const repositories = [{repo, enabled:false, metadata_status:'available', golems:[]},
   {repo:'isp-insoft-gmbh/mixed', enabled:true, metadata_status:'available', golems:[{name:'hello',enabled:true},{name:'broken',enabled:false}]},
   {repo:'isp-insoft-gmbh/unknown', enabled:null, metadata_status:'unavailable', golems:[]}];
@@ -42,7 +43,7 @@ const server = createServer(async (req, res) => {
       case '/admin': return reply(200, assets[0].replace('{login}', 'fixture-owner').replace('{csrf}', 'fixture-csrf'), 'text/html');
       case '/admin.css': return reply(200, assets[1], 'text/css');
       case '/admin.js': return reply(200, assets[2], 'text/javascript');
-      case '/v1/admin/queue': return denied ? reply(403, {}) : reply(200, {snapshot_at:snapshot, rows:[retired, ready, held, pending, waiting, crossSeat], next:[]});
+      case '/v1/admin/queue': return denied ? reply(403, {}) : reply(200, {snapshot_at:snapshot, rows:[retired, ready, held, pending, waiting, crossSeat, retrying], next:[], paused:[{seat:'example-kim/anthropic', until:'2030-01-01T13:00:00Z'}]});
       case '/v1/admin/runs': return reply(200, {as_of:1, from:snapshot, to:snapshot, runs:[logged], workflow_health:[], total_workflow_runs:1, listing_complete:true, next_page:null, missing_audits:0, before_audits:0, malformed_audits:0, pending:0});
       case '/v1/admin/queue/session':
         sessionReads++;
@@ -79,9 +80,9 @@ const server = createServer(async (req, res) => {
         if (url.pathname.endsWith('/preview')) {
           previews++;
           if (body.request_id === held.id) return reply(200, {eligible:false, reason:'unbound', request:held});
-          if (body.request_id === pending.id) {
+          if (body.request_id === pending.id || body.request_id === retrying.id) {
             assert.equal(body.operation, 'cancel');
-            return reply(200, {eligible:true, request:pending, unblocked:[], expires:Date.now()+60000, token:'cancel-token'});
+            return reply(200, {eligible:true, request:body.request_id === pending.id ? pending : retrying, unblocked:[], expires:Date.now()+60000, token:'cancel-token'});
           }
           assert.deepEqual(body, {request_id:ready.id, operation:'release'});
           return reply(200, {eligible:true, request:ready, run, outcome:'blocked', unblocked:[pending], expires:Date.now()+60000, token:'proof-token'});
@@ -90,6 +91,10 @@ const server = createServer(async (req, res) => {
         if (body.request_id === pending.id) {
           assert.equal(body.operation, 'cancel'); assert.equal(body.token, 'cancel-token');
           return reply(200, {request:{...pending,state:'stop_requested'}, audit:recorded, journal_sha:'2'.repeat(40)});
+        }
+        if (body.request_id === retrying.id) {
+          assert.equal(body.operation, 'cancel'); assert.equal(body.token, 'cancel-token');
+          return reply(200, {request:{...retrying,retry:{...retrying.retry,state:'cancelled'}}, audit:recorded, journal_sha:'4'.repeat(40)});
         }
         assert.equal(body.request_id, ready.id); assert.equal(body.operation, 'release'); assert.equal(body.token, 'proof-token');
         if (stale) { stale = false; return reply(409, {}); }
@@ -248,6 +253,16 @@ try {
   await until(text('Confirm pending cancellation'));
   await click('Confirm pending cancellation');
   await until(text('Cancellation recorded'));
+  await click('Back to queue');
+  assert.equal(await js(text('example-kim/anthropic paused for provider quota until')), true);
+  await click('/ flaky');
+  assert.equal(await js(text('Cancel pending retry')), true, 'a scheduled fresh run is cancellable like a pending request');
+  await click('Review pending cancellation');
+  await until(text('Stop only this scheduled fresh run'));
+  await noOverflow();
+  await shot('desktop-light-retry-cancel');
+  await click('Confirm pending cancellation');
+  await until(text('Cancellation recorded'));
   for (const page of ['Seats','Usage','Health']) {
     await click(page, 'nav a');
     await until(`document.querySelector('[data-view="${page.toLowerCase()}"]').offsetWidth > 0`);
@@ -303,7 +318,7 @@ try {
   assert.equal(sessionReads, 4);
   assert.deepEqual(exceptions, []);
   assert.deepEqual(failures, []);
-  assert.deepEqual([previews, posts, starts], [4,3,1]);
+  assert.deepEqual([previews, posts, starts], [5,4,1]);
   console.log('Browser: seat grouping and journal order, cross-seat blocker, repository groups, narrow keyboard/scrolling, dark/light reflow, filters, release eligible/stale/confirmed/unbound, exact cancel, starter preview/existing, member denial and private session states passed.');
 } finally {
   ws?.close(); server.close();

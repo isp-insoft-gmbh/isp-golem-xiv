@@ -379,7 +379,7 @@ try {
   assert.equal(index.content, beforeDenied, "denied bind cannot mutate authoritative journal");
   journalConflicts = 1;
   const readsBeforeConflict = journalReads;
-  assert.deepEqual(await callback("bind", first, 1001), { state: "granted" });
+  assert.deepEqual(await callback("bind", first, 1001), { state: "granted", retries_left: 2, quota_resumable: true });
   assert.equal(journalConflicts, 0);
   assert.ok(journalReads >= readsBeforeConflict + 2, "unchanged blob conflict confirmed by readback before identical retry");
   assert.equal(row(firstId).state, "bound");
@@ -396,7 +396,7 @@ try {
   worker = new Miniflare(config);
   const readsBefore = journalReads;
   interruption = { method: "PUT", path: `${ops}/contents/queue.json` };
-  assert.deepEqual(await callback("bind", first, 1001), { state: "granted" });
+  assert.deepEqual(await callback("bind", first, 1001), { state: "granted", retries_left: 2, quota_resumable: true });
   assert.equal(interruption, null, "committed lost bind response reached");
   assert.ok(journalReads >= readsBefore + 2, "exact committed bytes read back before grant");
   assert.ok(journalReads > readsBefore, "restored class reads authoritative GitHub journal");
@@ -430,7 +430,7 @@ try {
   assert.equal(row(secondId).state, "dispatching");
   assert.equal(dispatches[1].queue_generation, row(secondId).generation);
   runs.set(1002, { ...runs.get(1001), id: 1002, status: "in_progress", conclusion: null, display_title: `${repository} second` });
-  assert.deepEqual(await callback("bind", dispatches[1], 1002), { state: "granted" });
+  assert.deepEqual(await callback("bind", dispatches[1], 1002), { state: "granted", retries_left: 2, quota_resumable: true });
   assert.equal(row(secondId).state, "bound");
   await callback("complete", first, 1001, { ...attestations, generation: randomUUID() }, 409);
   assert.equal(row(secondId).state, "bound", "stale prior callback cannot release next owner");

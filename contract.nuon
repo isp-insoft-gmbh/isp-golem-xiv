@@ -96,11 +96,14 @@
     seat: "<!-- isp-golem-xiv kind=seat -->"
   }
 
-  refusal_reasons: [unknown-golem no-seat not-member]
+  # seat-paused: the person's seat is paused for provider quota (docs/SPEC.md, Runs).
+  refusal_reasons: [unknown-golem no-seat not-member seat-paused]
 
-  outcomes: [changed replied no_change incomplete blocked stopped]
+  # retrying: neutral check; a fresh run with its own check follows (docs/SPEC.md, Runs).
+  outcomes: [changed replied no_change incomplete retrying blocked stopped]
 
-  # Check runs are created on the head of the target's default branch at dispatch time.
+  # Check runs are created on the head of the target's default branch at dispatch time;
+  # a retry or quota resumption gets its own check on its original run's commit.
   # {any} stands for one or more non-space characters.
   check_run: {
     name: "golem/{golem}"
@@ -267,7 +270,7 @@
       id: audit
       slice: 1
       kind: check
-      text: "Exactly one check run named by check_run.name exists per run on the head of the target's default branch, completes, and its summary matches every line of check_run.summary."
+      text: "Exactly one check run named by check_run.name exists per run on the head of the target's default branch, or for a retry or quota resumption on its original run's commit, completes, and its summary matches every line of check_run.summary."
       guide: "Create the check run when the run is dispatched and complete it when the run ends, with outcome, seat, harness, model, budget, and the ops run's log link in its summary. The seat line names the GitHub login and provider of the paying seat."
     }
     {

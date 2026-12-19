@@ -27,6 +27,7 @@ fn final_metadata_survives_retirement_without_request_or_queue_access() {
         "replied",
         "no_change",
         "incomplete",
+        "retrying",
         "blocked",
         "stopped",
     ] {

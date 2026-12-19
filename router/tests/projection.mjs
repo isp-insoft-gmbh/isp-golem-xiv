@@ -35,6 +35,9 @@ coordinator.queue = {records: [records[0], {...records[1], resource: 'another-re
 records[0].seat = 'member';
 coordinator.api = () => assert.fail('blocked queue should not poll Actions for legacy runs');
 await coordinator.advance();
+// A seat paused for provider quota holds its queued run the same way; the pause is not a blocker row.
+coordinator.queue = {records: [{...records[2], seat: 'member', state: 'pending', dispatched: false, run_id: null, attempt: null}], paused: {member: Date.now() + 60000}};
+await coordinator.advance();
 
 // The minute cron still reads the authority; the fallback alarm is for known or uncertain work.
 let alarms = 0;

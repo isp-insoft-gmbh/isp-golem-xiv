@@ -30,12 +30,65 @@ const queueResource = /^isp-insoft-gmbh\/[a-z0-9_.-]{1,100}\/[A-Za-z0-9_-]{1,64}
 const previewLifetime = 60000; // Same freshness window as signed queue callbacks.
 const utc = value => typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/.test(value) && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value.replace(/Z$/, value.includes('.') ? 'Z' : '.000Z');
 const observedModel = value => typeof value === 'string' && !['unobserved', 'default'].includes(value) && /^[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,127}$/.test(value);
-const outcomes = {changed: 'success', replied: 'success', no_change: 'success', incomplete: 'neutral', blocked: 'failure', stopped: 'cancelled'};
+const outcomes = {changed: 'success', replied: 'success', no_change: 'success', incomplete: 'neutral', retrying: 'neutral', blocked: 'failure', stopped: 'cancelled'};
+// Execution is retried only as a fresh run after a runner-attested failure: a signed `complete`
+// of a bound run arrives after its containers were destroyed, and its `retry` field attests
+// that nothing was published (`publication_complete` only says publication attempts ended).
+// Two separate budgets per original request, so at most four runs: two transient retries, each
+// delayed from that callback by the index of the transient retries already used, and one
+// resumption after a provider quota reset. A successor inherits the budget its original left.
+const retryDelaysMs = [5 * 60000, 20 * 60000];
+const retryDelayMaxMs = 24 * 3600000;
+const quotaPauseMaxMs = 7 * 86400000; // Weekly provider limits; queued runs of that seat wait as long.
+const quotaFallbackMs = 3600000;
+const retryStates = new Set(['pending', 'enqueued', 'cancelled', 'refused']);
+// Until promoted, closed or retired, a retry keeps its original row and reserves one journal slot.
+const retryOpen = row => row.retry !== undefined && (row.retry.state === 'pending' || (['cancelled', 'refused'].includes(row.retry.state) && row.retry.closed !== true));
+const retryReserved = records => records.filter(row => row.retry?.state === 'pending').length;
+// Rounded up, so a stated "until" minute is never before the pause really ends.
+const untilMinute = ms => new Date(Math.ceil(ms / 60000) * 60000).toISOString().slice(0, 16);
+const utcText = ms => `${untilMinute(ms).replace('T', ' ')} UTC`;
+// A failing promotion backs off one more minute each time; after this many it gives up (about 20 hours).
+const promotionFailuresMax = 48;
+// Closing a retry: request, two check repairs with their saves, PATCHes and 404 probes, one listing, and maintenance's closing save.
+const closeCallsMax = 1 + 2 * (saveCallsMax + 2) + 1 + saveCallsMax;
+// Closing a paused-seat refusal: request, the repair's save, PATCH and 404 probe, its closing save, and maintenance's.
+const refusalCallsMax = 1 + saveCallsMax + 2 + 2 * saveCallsMax;
+const paused = (queue, seat, now = Date.now()) => Number.isSafeInteger(queue.paused?.[seat]) && queue.paused[seat] > now;
 const shares = (a, b) => a.seat === b.seat || a.resource === b.resource;
 const waiting = row => ['pending', 'reserved'].includes(row.state) && !row.dispatched && row.run_id === null && row.attempt === null;
 const blocks = (row, i, other, j) => other !== row && other.state !== 'terminal' && shares(row, other) && (j < i || other.state !== 'pending');
 const dispatchEligible = (row, i, records) => ['pending', 'reserved'].includes(row.state) && !row.dispatched && row.run_id === null
   && !records.some((other, j) => blocks(row, i, other, j));
+// Deterministic, so a replayed promotion finds the same request tag, check and receipt.
+// Each step raises one budget's use, so the pair is unique along a request's chain of successors.
+async function retryId(root, attempt, quotaResumed) {
+  const name = `retry/${root}/${attempt}${quotaResumed ? '/quota' : ''}`;
+  const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(name))).slice(0, 16);
+  bytes[6] = (bytes[6] & 0x0f) | 0x80; // RFC 9562 version 8: custom, name-derived.
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+// The runner's retry request; malformed input is refused before any journal write.
+function retryRequest(retry) {
+  if (retry === undefined) return null;
+  const keys = retry !== null && typeof retry === 'object' && !Array.isArray(retry) ? Object.keys(retry) : [];
+  const optional = (key, value) => keys.every(name => name === 'class' || name === key) && (value === undefined || positive(value));
+  if (retry?.class === 'transient' && optional('after_s', retry.after_s)) return {class: 'transient', after_s: retry.after_s ?? null};
+  if (retry?.class === 'quota' && optional('resume_at', retry.resume_at)) return {class: 'quota', resume_at: retry.resume_at ?? null};
+  throw new Failure(400, 'retry');
+}
+function validRetry(retry) {
+  if (retry === null || typeof retry !== 'object' || !retryStates.has(retry.state) || !['transient', 'quota'].includes(retry.class)
+    || (retry.closed !== undefined && retry.closed !== true) || (retry.check_run_id !== undefined && !positive(retry.check_run_id))
+    || (retry.failures !== undefined && (!positive(retry.failures) || retry.failures > promotionFailuresMax))) return false;
+  if (retry.state === 'refused') return typeof retry.reason === 'string' && retry.reason.length <= 64;
+  return positive(retry.at) && validProvenance(retry.retry_attempt, retry.quota_resumed === true || undefined) && typeof retry.quota_resumed === 'boolean';
+}
+// A successor used at least one budget: transient retries 0 to 2, and the quota resumption once.
+const validProvenance = (attempt, quotaResumed) => Number.isSafeInteger(attempt) && attempt >= 0 && attempt <= retryDelaysMs.length
+  && (quotaResumed === undefined || quotaResumed === true) && (attempt > 0 || quotaResumed === true);
 const encode = value => btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify(value))));
 const decode = value => JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(Uint8Array.from(atob(value.replace(/\s/g, '')), c => c.charCodeAt(0))));
 class Failure extends Error {
@@ -55,7 +108,7 @@ async function blobSha(text) {
 // request tag; receipts that point at the request tag itself predate this and stay valid.
 const receiptText = row => `${row.tag}\n`;
 // Static fields only, so the log shows why maintenance waits without exposing request data.
-const deferred = (what, error) => console.warn('coordinator retirement deferred', JSON.stringify({what, stage: error instanceof Failure ? error.stage : 'unexpected', upstream: error instanceof Failure ? error.upstreamStatus : null}));
+const deferred = (what, error) => console.warn('coordinator maintenance deferred', JSON.stringify({what, stage: error instanceof Failure ? error.stage : 'unexpected', upstream: error instanceof Failure ? error.upstreamStatus : null}));
 async function bounded(response, limit) {
   if (!response.body) return '';
   const reader = response.body.getReader();
@@ -201,8 +254,15 @@ export class Coordinator {
     const ids = new Set();
     for (const r of q.records) {
       if (typeof r?.id !== 'string' || !uuid.test(r.id) || typeof r.generation !== 'string' || !uuid.test(r.generation) || ids.has(r.id) || !states.has(r.state) || typeof r.seat !== 'string' || typeof r.resource !== 'string' || !/^[0-9a-f]{40}$/.test(r.tag) || (r.run_id !== null && !positive(r.run_id)) || (r.attempt !== null && !positive(r.attempt)) || typeof r.dispatched !== 'boolean') throw new Failure(503);
+      if ((r.retry !== undefined && (r.state !== 'terminal' || !validRetry(r.retry))) || (r.retry_of === undefined) !== (r.retry_attempt === undefined)
+        || (r.retry_of === undefined && r.quota_resumed !== undefined)
+        || (r.retry_of !== undefined && (!uuid.test(r.retry_of) || !validProvenance(r.retry_attempt, r.quota_resumed)))) throw new Failure(503);
       ids.add(r.id);
     }
+    // Keyed by seat, so seats bound their number; ticks and each new pause prune ended ones, and the
+    // journal size limit bounds the rest. Load accepts every well-formed entry, ended or not.
+    if (q.paused !== undefined && (q.paused === null || typeof q.paused !== 'object' || Array.isArray(q.paused)
+      || !Object.entries(q.paused).every(([seat, until]) => queueSeat.test(seat) && positive(until)))) throw new Failure(503);
     if (operational) this.project();
   }
   async save() {
@@ -293,7 +353,7 @@ export class Coordinator {
     if (request.created_ms < Date.now() - 86400000) throw new Failure(409);
     this.ctx.storage.sql.exec('DELETE FROM credential_requests WHERE (retired > 0 AND retired < ?) OR (retired = 0 AND created_ms < ? AND id NOT IN (SELECT id FROM queue_projection))', Date.now() - 172800000, Date.now() - 86400000);
     const [usage] = this.ctx.storage.sql.exec('SELECT COUNT(*) AS used FROM credential_requests').toArray();
-    if (this.queue.records.length >= capacity || (!saved && usage.used >= 1024)) throw new Failure(429);
+    if (this.queue.records.length + retryReserved(this.queue.records) >= capacity || (!saved && usage.used >= 1024)) throw new Failure(429);
     if (saved) {
       // A coordinator restart after writing SQLite but before publishing queue.json may resume only exact bytes.
       const {queue_generation, ...prior} = JSON.parse(saved.request);
@@ -322,7 +382,9 @@ export class Coordinator {
       throw new Failure(409, 'receipt_conflict');
     }
   }
-  async enqueue(request) {
+  // A retry successor passes its provenance and original; it uses the slot its original reserved and
+  // leaves retirement to maintenance, which keeps a promotion within one operation's call budget.
+  async enqueue(request, retry = null, origin = null) {
     this.validate(request);
     if (request.version === 3) return this.enqueueCredential(request);
     const existing = this.queue.records.find(r => r.id === request.delivery_id);
@@ -331,7 +393,7 @@ export class Coordinator {
     if (receipt) return {id: request.delivery_id, state: 'terminal'};
     // Retire only durably terminal records, after an immutable deduplication receipt exists.
     const retired = [];
-    const terminal = this.queue.records.filter(r => r.state === 'terminal');
+    const terminal = retry ? [] : this.queue.records.filter(r => r.state === 'terminal' && !retryOpen(r));
     const start = Number.isSafeInteger(this.queue.retire_cursor) && this.queue.retire_cursor >= 0 && terminal.length ? this.queue.retire_cursor % terminal.length : 0;
     const candidates = terminal.slice(start).concat(terminal.slice(0, start)).slice(0, 2);
     if (candidates.length) {
@@ -354,7 +416,7 @@ export class Coordinator {
       this.queue.records = this.queue.records.filter(r => !receipted.includes(r));
       await this.save();
     }
-    if (this.queue.records.length >= capacity) throw new Failure(429);
+    if (this.queue.records.length + retryReserved(this.queue.records) - (retry ? 1 : 0) >= capacity) throw new Failure(429);
     const refPath = `${ops}/git/ref/tags/golem-request/${request.delivery_id}`;
     let ref = await this.api(refPath, 'GET', undefined, true);
     let tag;
@@ -374,11 +436,35 @@ export class Coordinator {
       tag = await this.api(`${ops}/git/tags`, 'POST', {tag: `golem-request/${request.delivery_id}`, message: JSON.stringify(request), object: blob.sha, type: 'blob'});
       await this.api(`${ops}/git/refs`, 'POST', {ref: `refs/tags/golem-request/${request.delivery_id}`, sha: tag.sha});
     }
-    const row = {id: request.delivery_id, generation: request.queue_generation, seat: `${request.seat_login.toLowerCase()}/${request.provider}`, resource: `${request.repository.toLowerCase()}/${request.golem}`, tag: tag.sha, state: 'pending', dispatched: false, run_id: null, attempt: null};
+    const row = {id: request.delivery_id, generation: request.queue_generation, seat: `${request.seat_login.toLowerCase()}/${request.provider}`, resource: `${request.repository.toLowerCase()}/${request.golem}`, tag: tag.sha, state: 'pending', dispatched: false, run_id: null, attempt: null, ...retry};
+    // New work for a seat out of provider quota ends blocked at once instead of waiting up to a week.
+    // Queued rows and scheduled successors still wait; the row keeps admission deduplicated.
+    if (!retry && paused(this.queue, row.seat)) {
+      const until = this.queue.paused[row.seat];
+      Object.assign(row, {state: 'terminal', outcome: 'blocked', reason: `seat paused until ${utcText(until)}`, paused_until: `${untilMinute(until)}Z`, terminal_at: new Date().toISOString(), paused_refusal: true});
+    }
+    // One CAS write admits the successor and closes its original's retry, so no cancel can race between.
+    const prior = origin?.retry.state;
+    if (origin) origin.retry.state = 'enqueued';
     this.requestCache.set(row.tag, Object.freeze(request));
     this.queue.records.push(row);
-    await this.save();
+    try { await this.save(); }
+    catch (error) {
+      // Leave no half of an unconfirmed admission in memory for a later save in this operation.
+      this.queue.records = this.queue.records.filter(other => other !== row);
+      if (origin) origin.retry.state = prior;
+      throw error;
+    }
+    if (row.paused_refusal) {
+      try { await this.closeRefusal(row, request); } catch (error) { deferred('refusal', error); /* Maintenance completes it. */ }
+    }
     return row;
+  }
+  // `check_repaired` is persisted before the PATCH; only `refusal_closed` proves the check completed.
+  async closeRefusal(row, request = null) {
+    await this.repairCheck(row, 'blocked', row.reason, request);
+    row.refusal_closed = true;
+    await this.saveChanged();
   }
   async legacyActive() {
     // Unknown runs include legacy v1 and unbound dispatches. Pagination overflow fails closed.
@@ -464,8 +550,10 @@ export class Coordinator {
     row.outcome = outcome;
     await this.save();
   }
+  // A seat paused for provider quota keeps its queued runs waiting; nothing is dropped.
+  dispatchable(row, i, records) { return dispatchEligible(row, i, records) && !paused(this.queue, row.seat); }
   async advance() {
-    if (!this.queue.records.some(dispatchEligible)) return;
+    if (!this.queue.records.some((row, i, records) => this.dispatchable(row, i, records))) return;
     if (await this.legacyActive()) return;
     let dispatched = 0;
     const count = this.queue.records.length;
@@ -473,7 +561,7 @@ export class Coordinator {
     for (let offset = 0; offset < count && dispatched < 2; offset++) {
       const i = (start + offset) % count;
       const row = this.queue.records[i];
-      if (!dispatchEligible(row, i, this.queue.records)) continue;
+      if (!this.dispatchable(row, i, this.queue.records)) continue;
       if (this.calls + preflightHeadroom > 45) {
         this.queue.advance_cursor = i;
         await this.save();
@@ -567,25 +655,136 @@ export class Coordinator {
       if (stopped) {
         try { await this.api(`${ops}/actions/runs/${row.run_id}/cancel`, 'POST'); } catch { /* Retain until terminal. */ }
       }
-      return {state: stopped ? 'stop_requested' : 'granted'};
+      // The runner learns before any agent work which failures could still be retried.
+      return stopped ? {state: 'stop_requested'} : {state: 'granted', retries_left: retryDelaysMs.length - (row.retry_attempt ?? 0), quota_resumable: row.quota_resumed !== true};
     }
     if (!['bound', 'stop_requested', 'terminal'].includes(row.state) || row.run_id !== body.run_id || row.attempt !== body.attempt) throw new Failure(409);
+    const retry = retryRequest(body.retry);
     if (row.state === 'stop_requested') await this.stoppedCheck(row);
+    // Only the first completion of a bound run may pause a seat or request a fresh run. A replay,
+    // a stop, an operator release or an outcome inferred by reconciliation never retries.
+    else if (retry && row.state === 'bound') this.grantRetry(row, retry);
     row.state = 'terminal';
     await this.save();
     await this.advance();
-    return {state: 'terminal'};
+    return row.retry?.state === 'pending' ? {state: 'terminal', retry_at: new Date(row.retry.at).toISOString()} : {state: 'terminal'};
   }
-  async stoppedCheck(row, reason = null, known = null) {
+  grantRetry(row, retry) {
+    const now = Date.now();
+    const used = row.retry_attempt ?? 0;
+    const resumed = row.quota_resumed === true;
+    let at, reason = null;
+    if (retry.class === 'quota') {
+      // Queued runs of this seat wait for the provider's reset even when this run is not resumed again.
+      // A reset already past says nothing about the next one, so it counts as unknown.
+      const reset = retry.resume_at === null || retry.resume_at * 1000 <= now ? now + quotaFallbackMs : retry.resume_at * 1000;
+      at = Math.min(now + quotaPauseMaxMs, reset);
+      for (const seat of Object.keys(this.queue.paused ?? {})) if (!paused(this.queue, seat, now)) delete this.queue.paused[seat];
+      this.queue.paused = {...this.queue.paused, [row.seat]: Math.max(this.queue.paused?.[row.seat] ?? 0, at)};
+      if (resumed) reason = 'quota already resumed once';
+    } else if (used >= retryDelaysMs.length) reason = 'retries exhausted';
+    else at = now + Math.min(retryDelayMaxMs, Math.max(retryDelaysMs[used], (retry.after_s ?? 0) * 1000));
+    // The successor needs a slot; reserving it at grant keeps every promotion possible.
+    if (!reason && this.queue.records.length + retryReserved(this.queue.records) >= capacity) reason = 'queue full';
+    row.retry = reason ? {state: 'refused', class: retry.class, reason}
+      : {state: 'pending', class: retry.class, at, retry_attempt: retry.class === 'quota' ? used : used + 1, quota_resumed: resumed || retry.class === 'quota'};
+  }
+  stoppedCheck(row, reason = null, known = null) { return this.repairCheck(row, 'stopped', reason, known); }
+  async repairCheck(row, outcome, reason, known = null, checkId = null) {
     const request = known ?? await this.request(row);
     row.check_repaired = true;
-    await this.save(); // Persist non-observation before a repair can become externally visible.
-    row.outcome = 'stopped';
-    try { await this.api(`/repos/${request.repository}/check-runs/${request.check_run_id}`, 'PATCH', {status: 'completed', conclusion: 'cancelled', output: {title: 'stopped', summary: `outcome: stopped\nseat: ${request.seat_login}/${request.provider}\nharness: ${request.harness}\nmodel: unobserved\nbudget: ${request.timeout_seconds}s\nlog: https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/${row.run_id ?? ''}${reason ? `\nreason: ${reason}` : ''}`}}); }
+    await this.saveChanged(); // Persist non-observation before a repair can become externally visible.
+    row.outcome = outcome;
+    // A successor check never had a run; like a queued check it links the ops workflow runs.
+    const log = checkId ? `https://github.com/${opsName}/actions` : `https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/${row.run_id ?? ''}`;
+    try { await this.api(`/repos/${request.repository}/check-runs/${checkId ?? request.check_run_id}`, 'PATCH', {status: 'completed', conclusion: outcomes[outcome], output: {title: outcome, summary: `outcome: ${outcome}\nseat: ${request.seat_login}/${request.provider}\nharness: ${request.harness}\nmodel: unobserved\nbudget: ${request.timeout_seconds}s\nlog: ${log}${reason ? `\nreason: ${reason}` : ''}`}}); }
     catch (error) {
       if (!(error instanceof Failure) || error.upstreamStatus !== 404 || !positive(request.repository_id)) throw error;
       const repository = await this.api(`/repos/${request.repository}`, 'GET', undefined, true, false, 200);
       if (repository !== null) throw error;
+    }
+  }
+  // A cancelled or refused retry completes the original's `retrying` check, and a successor check
+  // created before the cancellation, before the original row may retire.
+  async closeRetry(row) {
+    const cancelled = row.retry.state === 'cancelled';
+    const request = await this.request(row);
+    await this.repairCheck(row, cancelled ? 'stopped' : 'blocked', cancelled ? 'pending retry stopped before its run'
+      : row.retry.class === 'quota' ? `provider quota used up; run not resumed (${row.retry.reason})` : `transient failure; retry not scheduled (${row.retry.reason})`, request);
+    let successor = row.retry.check_run_id;
+    // A lost creation response leaves a queued check that only the listing finds. A retry refused
+    // at grant never had a check; a vanished target has nothing left to close.
+    // Best effort: a listing that keeps failing must not keep the retry, and its row, open forever.
+    if (!positive(successor) && row.retry.at !== undefined && row.retry.reason !== 'target unavailable') {
+      try {
+        const found = await this.retryCheck(request, await this.successorId(row));
+        if (found && found.status !== 'completed') successor = found.id;
+      } catch (error) { deferred('retry_orphan', error); }
+    }
+    if (positive(successor)) await this.repairCheck(row, 'stopped', 'retry stopped before its run', request, successor);
+    row.outcome = cancelled ? 'stopped' : 'blocked';
+    row.retry.closed = true;
+  }
+  successorId(row) { return retryId(row.retry_of ?? row.id, row.retry.retry_attempt, row.retry.quota_resumed); }
+  // Listing defaults to the latest check per name; successors share the name and head.
+  // Beyond one page an earlier lost creation stays invisible and can leave an orphaned queued check.
+  async retryCheck(request, id) {
+    const name = `golem/${request.golem}`;
+    const listing = await this.api(`/repos/${request.repository}/commits/${request.head_sha}/check-runs?check_name=${encodeURIComponent(name)}&filter=all&app_id=4605060&per_page=100`);
+    if (!Array.isArray(listing?.check_runs)) throw new Failure(503, 'retry_check');
+    return listing.check_runs.find(check => check.external_id === id && check.name === name && check.head_sha === request.head_sha && check.app?.id === 4605060) ?? null;
+  }
+  // Persist each step before the next non-idempotent call. A replay finds the check by its external
+  // ID, recovers the request tag, and deduplicates the row or its receipt, so one successor exists.
+  async promote() {
+    const row = this.queue.records.filter(row => row.state === 'terminal' && row.retry?.state === 'pending' && row.retry.at <= Date.now())
+      .sort((a, b) => a.retry.at - b.retry.at)[0];
+    if (!row || this.calls + 4 + saveCallsMax > 45) return;
+    try { await this.promoteRow(row); }
+    catch (error) {
+      // A conflicting immutable request can never become this successor; close it instead of parking every later retry.
+      if (error instanceof Failure && error.status === 409 && error.upstreamStatus === null) {
+        Object.assign(row.retry, {state: 'refused', reason: 'conflicting request'});
+        await this.save();
+        return;
+      }
+      // Back off so other due retries go first, and give up instead of trying every minute forever.
+      const failures = (row.retry.failures ?? 0) + 1;
+      if (failures >= promotionFailuresMax) Object.assign(row.retry, {state: 'refused', reason: 'promotion failed', failures});
+      else Object.assign(row.retry, {at: Date.now() + failures * 60000, failures});
+      // Maintenance persists either. A failure that also leaves no budget or time to save is not
+      // counted; promotion starts each step only with headroom, so that needs GitHub to stall.
+      throw error;
+    }
+  }
+  async promoteRow(row) {
+    const retry = row.retry;
+    const request = await this.request(row);
+    const root = row.retry_of ?? row.id;
+    const id = await this.successorId(row);
+    if (retry.check_run_id === undefined) {
+      const repository = await this.api(`/repos/${request.repository}`, 'GET', undefined, true, false, 200);
+      if (!positive(request.repository_id) || repository?.id !== request.repository_id) {
+        Object.assign(row.retry, {state: 'refused', reason: 'target unavailable'});
+        await this.save();
+        return;
+      }
+      const name = `golem/${request.golem}`;
+      // Retries run on the original commit, even after the default branch moved.
+      const check = await this.retryCheck(request, id) ?? await this.api(`/repos/${request.repository}/check-runs`, 'POST', {name, head_sha: request.head_sha, status: 'queued', external_id: id, output: {title: 'Golem queued',
+        summary: `outcome: queued\nseat: ${request.seat_login}/${request.provider}\nharness: ${request.harness}\nmodel: ${request.model ?? 'default'}\nbudget: ${request.timeout_seconds}s\nlog: https://github.com/${opsName}/actions${request.fallback ? `\nfallback: ${request.fallback}` : ''}\nretry: ${[retry.retry_attempt ? `transient ${retry.retry_attempt} of ${retryDelaysMs.length}` : '', retry.quota_resumed ? 'resumed after a provider quota reset' : ''].filter(Boolean).join(', ')}\nStop: @isp-golem-xiv stop`}});
+      if (!positive(check?.id)) throw new Failure(503, 'retry_check');
+      retry.check_run_id = check.id;
+      await this.save(); // The request tag names this check; never create another.
+    }
+    if (this.calls + 5 + 2 * saveCallsMax > 45) return;
+    const {queue_generation, ...original} = request;
+    // Key order follows the immutable original, so a replay rebuilds identical tag text.
+    await this.enqueue({...original, delivery_id: id, check_run_id: retry.check_run_id}, {retry_of: root, retry_attempt: retry.retry_attempt, ...(retry.quota_resumed ? {quota_resumed: true} : {})}, row);
+    // An existing successor row or its receipt deduplicated the admission: only close the retry.
+    if (retry.state !== 'enqueued') {
+      retry.state = 'enqueued';
+      await this.save();
     }
   }
   // Every v2 grant follows a persisted bind on a non-terminal row, and a stopped row
@@ -612,17 +811,21 @@ export class Coordinator {
     let selected = null;
     for (let i = this.queue.records.length - 1; i >= 0; i--) {
       const row = this.queue.records[i];
-      if (row.state === 'terminal' || !row.resource.startsWith(`${body.repository.toLowerCase()}/`)) continue;
+      const retrying = row.state === 'terminal' && row.retry?.state === 'pending';
+      if ((row.state === 'terminal' && !retrying) || !row.resource.startsWith(`${body.repository.toLowerCase()}/`)) continue;
       const request = await this.request(row);
       if (!['mention', 'dashboard'].includes(request.trigger) || request.issue_number !== body.issue_number) continue;
-      if (row.state === 'pending' || (row.state === 'stop_requested' && !row.dispatched)) {
+      if (retrying || row.state === 'pending' || (row.state === 'stop_requested' && !row.dispatched)) {
         selected ??= row;
       } else {
         selected = row;
         break; // Latest active mention wins over any newer pending mentions.
       }
     }
-    if (selected) {
+    if (selected?.state === 'terminal') {
+      selected.retry.state = 'cancelled'; // Maintenance completes its checks; no successor follows.
+      await this.save();
+    } else if (selected) {
       if (selected.state !== 'stop_requested' || !Number.isSafeInteger(selected.stop_requested_at)) selected.stop_requested_at = Date.now();
       selected.state = 'stop_requested';
       await this.save();
@@ -671,7 +874,8 @@ export class Coordinator {
     if (!positive(request.repository_id) || repository?.id !== request.repository_id) throw new Failure(503);
     const lines = typeof check.output?.summary === 'string' ? check.output.summary.split('\n') : [];
     const outcome = lines.find(line => line.startsWith('outcome: '))?.slice(9);
-    const valid = check.status === 'completed' && Object.hasOwn(outcomes, outcome) && check.conclusion === outcomes[outcome]
+    // Without a runner `complete`, a `retrying` check promises a run that never follows.
+    const valid = check.status === 'completed' && Object.hasOwn(outcomes, outcome) && outcome !== 'retrying' && check.conclusion === outcomes[outcome]
       && lines.includes(`seat: ${request.seat_login}/${request.provider}`) && lines.includes(`harness: ${request.harness}`)
       && lines.some(line => /^model: \S[^\r\n]*$/.test(line)) && lines.includes(`budget: ${request.timeout_seconds}s`)
       && lines.includes(`log: https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/${row.run_id}`)
@@ -724,6 +928,12 @@ export class Coordinator {
         const single = prefix => { const found = lines.filter(line => line.startsWith(prefix)); return found.length === 1 ? found[0].slice(prefix.length) : null; };
         if (single('seat: ') !== `${request.seat_login}/${request.provider}` || single('harness: ') !== request.harness || single('budget: ') !== `${request.timeout_seconds}s` || single('log: ') !== (log ?? 'https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/')) throw new Failure(503);
         const reported = single('outcome: ');
+        // A `retrying` check without a scheduled successor promises a run that never follows.
+        if (reported === 'retrying' && row.retry?.state !== 'enqueued') {
+          // The repair and maintenance's closing save need room; otherwise a later pass repairs it.
+          if (!inspect && row.state === 'terminal' && this.calls + 2 + 2 * saveCallsMax <= 45) await this.repairCheck(row, 'blocked', 'runner reported a retry the coordinator did not schedule', request);
+          return inspect ? null : false;
+        }
         if (Object.hasOwn(outcomes, reported) && check.conclusion === outcomes[reported] && (reported !== 'no_change' || lines.some(line => /^reason: \S/.test(line)))) outcome = reported;
         const observed = single('model: ');
         // Legacy stopped/repair checks can echo a preference without an observation.
@@ -775,7 +985,7 @@ export class Coordinator {
     // An audit uses at most ten ordinary calls with immutable request reads reused.
     // Leave the closing save + five legacy listings + reserve retries + dispatch and its receipt.
     // A resource-blocked successor needs reconciliation, not dispatch headroom yet.
-    const dispatchWaiting = rows.some(dispatchEligible);
+    const dispatchWaiting = rows.some((row, i, records) => this.dispatchable(row, i, records));
     const maintenanceLimit = dispatchWaiting ? 14 : 30;
     for (let offset = 0; offset < rows.length && checked < 4; offset++) {
       if (this.calls > maintenanceLimit) break;
@@ -809,6 +1019,16 @@ export class Coordinator {
           continue;
         }
         if (row.state === 'terminal') {
+          // An open retry keeps its row unaudited: the original check can still change outcome.
+          // Paused-seat refusals complete their queued check here if admission could not.
+          if (row.paused_refusal && !row.refusal_closed) {
+            if (this.calls + refusalCallsMax <= 45) await this.closeRefusal(row);
+            continue;
+          }
+          if (retryOpen(row)) {
+            if (row.retry.state !== 'pending' && this.calls + closeCallsMax <= 45) await this.closeRetry(row);
+            continue;
+          }
           if (await this.adminAudit(row) === 'validated' && !retired && !dispatchWaiting && this.calls + 3 + saveCallsMax <= 45) {
             await this.ensureReceipt(row);
             retired = row;
@@ -843,11 +1063,13 @@ export class Coordinator {
     await this.saveChanged();
   }
   nextRequests(records, verified) {
-    return records.filter((row, index) => waiting(row) && verified.has(row.id) && dispatchEligible(row, index, records)).map(row => row.id);
+    return records.filter((row, index) => waiting(row) && verified.has(row.id) && this.dispatchable(row, index, records)).map(row => row.id);
   }
   publicQueueRow(row) {
     if (!queueSeat.test(row.seat) || !queueResource.test(row.resource)) throw new Failure(503);
-    return {id: row.id, resource: row.resource, seat: row.seat, state: row.state, run_id: row.run_id, attempt: row.attempt, dispatched: row.dispatched};
+    return {id: row.id, resource: row.resource, seat: row.seat, state: row.state, run_id: row.run_id, attempt: row.attempt, dispatched: row.dispatched,
+      ...(row.retry_of ? {retry_of: row.retry_of, retry_attempt: row.retry_attempt, quota_resumed: row.quota_resumed === true} : {}),
+      ...(retryOpen(row) ? {retry: {state: row.retry.state, at: positive(row.retry.at) ? new Date(row.retry.at).toISOString() : null}} : {})};
   }
   async queueView() {
     const verified = new Set();
@@ -865,7 +1087,8 @@ export class Coordinator {
         trigger: ['mention', 'event', 'schedule', 'dashboard'].includes(request?.trigger) ? request.trigger : null,
         harness: ['claude', 'codex', 'pi'].includes(request?.harness) ? request.harness : null});
     }
-    return {snapshot_at, rows, next: this.nextRequests(records, verified)};
+    const pauses = Object.entries(this.queue.paused ?? {}).filter(([seat]) => paused(this.queue, seat)).map(([seat, until]) => ({seat, until: new Date(until).toISOString()}));
+    return {snapshot_at, rows, next: this.nextRequests(records, verified), paused: pauses};
   }
   async checkIdentity(request) {
     const repo = await this.api(`/repos/${request.repository}`, 'GET', undefined, true, false, 200);
@@ -875,6 +1098,11 @@ export class Coordinator {
   }
   async queueProof(row, operation) {
     if (row.credential && operation === 'release') return {reason:'identity'};
+    if (row.state === 'terminal' && operation === 'cancel' && row.retry?.state === 'pending') {
+      // The original check already completed as `retrying`; only the request identity is rechecked.
+      try { await this.request(row, true); } catch { return {reason: 'identity'}; }
+      return {reason: null, retry: {at: row.retry.at, retry_attempt: row.retry.retry_attempt, quota_resumed: row.retry.quota_resumed}};
+    }
     if (row.state === 'terminal') return {reason: 'terminal'};
     if (operation === 'cancel' && (row.state !== 'pending' || !waiting(row))) return {reason: 'not_pending'};
     if (operation === 'release' && (row.run_id === null || !row.dispatched || !['bound', 'stop_requested'].includes(row.state))) return {reason: waiting(row) ? 'not_running' : 'unbound'};
@@ -938,7 +1166,9 @@ export class Coordinator {
     const current = await this.api(`${indexPath}?ref=golem-state`);
     if (Date.now() >= expires || current?.sha !== this.sha || current.encoding !== 'base64' || typeof current.content !== 'string' || current.content.length > journalLimit * 2 || atob(current.content.replace(/\s/g, '')) !== this.journalBytes) throw new Failure(409, 'preview_changed');
     const audit = {operation: input.operation, actor_id: actor.id, actor_login: actor.login, at: new Date().toISOString(), preview_sha: this.sha};
-    if (input.operation === 'cancel') {
+    if (input.operation === 'cancel' && row.state === 'terminal') {
+      row.retry.state = 'cancelled';
+    } else if (input.operation === 'cancel') {
       row.state = 'stop_requested';
       row.stop_requested_at = Date.now();
     } else {
@@ -965,13 +1195,21 @@ export class Coordinator {
     catch (error) { if (tick) await this.arm(); throw error; }
     if (tick) {
       // Cron keeps checking GitHub. Do not perpetuate another wakeup for a known empty journal.
-      if (this.queue.records.length) { await this.arm(); await this.reconcile(); await this.advance(); }
+      if (this.queue.records.length) {
+        await this.arm();
+        for (const seat of Object.keys(this.queue.paused ?? {})) if (!paused(this.queue, seat)) delete this.queue.paused[seat];
+        // A due retry goes first so maintenance cannot starve it; reconciliation adapts to the remaining budget.
+        try { await this.promote(); } catch (error) { deferred('retry', error); }
+        await this.reconcile();
+        await this.advance();
+      }
       return {state: 'ok'};
     }
     if (body.action === 'credential_release') return this.releaseCredential(body);
     if (body.action === 'enqueue') {
       const row = await this.enqueue(body.request);
       await this.advance();
+      if (row.paused_refusal) return {state: 'refused', request_id: row.id, paused_until: row.paused_until};
       return {state: ['pending', 'reserved'].includes(row.state) ? 'pending' : 'dispatched', request_id: row.id};
     }
     if (body.action === 'bind' || body.action === 'complete') return this.callback(body);

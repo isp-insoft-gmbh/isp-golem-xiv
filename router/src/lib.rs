@@ -602,6 +602,26 @@ pub fn refusal(reason: &str, golems: &[Golem]) -> String {
     format!("<!-- isp-golem-xiv kind=refused reason={reason} -->\n{explanation}")
 }
 
+/// New work for a seat out of provider quota; `until` is the coordinator's `YYYY-MM-DDTHH:MMZ`.
+fn paused_explanation(until: &str) -> Option<String> {
+    valid_minute(until).then(|| {
+        format!(
+            "Your seat is paused until {} {} UTC because its provider quota is used up. Start the golem again after that.",
+            until.get(..10).unwrap_or_default(),
+            until.get(11..16).unwrap_or_default()
+        )
+    })
+}
+
+/// Refusal of a mention while the person's seat is paused; `None` for a malformed time.
+#[must_use]
+pub fn paused_refusal(until: &str) -> Option<String> {
+    Some(format!(
+        "<!-- isp-golem-xiv kind=refused reason=seat-paused -->\n{}",
+        paused_explanation(until)?
+    ))
+}
+
 pub const ONBOARDING_TITLE: &str = "Enable golems";
 pub const ONBOARDING_BRANCH: &str = "golems/enable";
 pub const HOUSE_RULES: &str = "You are a golem working unattended in this repository.";
@@ -717,11 +737,12 @@ fn wakes(front: &Frontmatter) -> String {
 }
 
 /// Outcomes a finished run reports (SPEC "Runs").
-pub const OUTCOMES: [&str; 6] = [
+pub const OUTCOMES: [&str; 7] = [
     "changed",
     "replied",
     "no_change",
     "incomplete",
+    "retrying",
     "blocked",
     "stopped",
 ];
@@ -763,7 +784,7 @@ pub struct LastResult {
     pub provider: String,
     pub harness: String,
     pub model: String,
-    /// UTC minute as `YYYY-MM-DDTHH:MMZ`, see [`utc_minute`].
+    /// UTC minute as `YYYY-MM-DDTHH:MMZ`, see [`utc_minute`]; for `retrying`, when the fresh run is due.
     pub at: String,
     /// Private ops Actions run id, not a check id.
     pub run_id: u64,
@@ -879,6 +900,12 @@ fn last_summary(last: Option<&LastResult>, repository: &str) -> String {
             }
         ),
         Some((RunLink::Check(_), url)) => format!("[blocked: see check]({url})"),
+        // The board has no clock: always name the day, since a retry can be due tomorrow.
+        None if outcome == "retrying" => format!(
+            "retrying at {} {} UTC",
+            last.at.get(..10).unwrap_or_default(),
+            last.at.get(11..16).unwrap_or_default()
+        ),
         None => outcome.into(),
     }
 }
@@ -893,11 +920,16 @@ fn last_audit(last: Option<&LastResult>, compact: bool) -> String {
         (last.model.clone(), "log")
     };
     format!(
-        "{} on {}/{}, {}, model {model}, {} {} UTC, [{log}](https://github.com/{OPS}/actions/runs/{})",
+        "{} on {}/{}, {}, model {model}, {}{} {} UTC, [{log}](https://github.com/{OPS}/actions/runs/{})",
         last.outcome,
         last.login,
         last.provider,
         last.harness,
+        if last.outcome == "retrying" {
+            "fresh run due "
+        } else {
+            ""
+        },
         last.at.get(..10).unwrap_or_default(),
         last.at.get(11..16).unwrap_or_default(),
         last.run_id
@@ -1145,6 +1177,26 @@ pub fn dashboard_refusal(login: &str, reason: &str, golems: &[String]) -> String
             .split_once('\n')
             .map_or_default(|(_, explanation)| explanation.to_owned())
     };
+    dashboard_refusal_text(login, reason, &explanation, golems)
+}
+
+/// Refusal of a run box while the ticker's seat is paused; `None` for a malformed time.
+#[must_use]
+pub fn dashboard_paused_refusal(login: &str, golem: &str, until: &str) -> Option<String> {
+    Some(dashboard_refusal_text(
+        login,
+        "seat-paused",
+        &paused_explanation(until)?,
+        &[golem.to_owned()],
+    ))
+}
+
+fn dashboard_refusal_text(
+    login: &str,
+    reason: &str,
+    explanation: &str,
+    golems: &[String],
+) -> String {
     format!(
         "<!-- isp-golem-xiv kind=refused reason={reason} -->\n@{login}, the run box of {} did not start a run. {explanation}",
         golems
