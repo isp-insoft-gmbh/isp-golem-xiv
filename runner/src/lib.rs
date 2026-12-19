@@ -41,7 +41,9 @@ pub struct ProviderStop {
     /// was still reconnecting. The result is then the ordinary incomplete one, as the timeout
     /// promise says, so verified partial work still publishes. Only when the agent left no
     /// candidate changes does the run end in this failure instead: a transient or quota one is
-    /// retried, a sign-in one blocks. Other failures at the deadline keep their error.
+    /// retried, a sign-in one blocks. Other failures at the deadline keep their error. A Claude or
+    /// Pi timeout during their own provider retries, with no final failure record, stays the
+    /// plain incomplete result.
     pub at_deadline: Option<&'static str>,
     /// The provider's quota reset in Unix seconds for a usage-limit result, including one at the
     /// deadline: only structured data the agent container passed, never inferred from text.
