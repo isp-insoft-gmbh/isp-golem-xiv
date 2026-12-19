@@ -164,7 +164,7 @@ The credential is encrypted in the browser; the router stores it without ever se
 
 | Provider | Sign-in | Behaviour |
 |---|---|---|
-| `anthropic` | `claude setup-token` | valid for a year, does not change |
+| `anthropic` | `claude setup-token`, a token starting `sk-ant-oat01-` or `sk-ant-oat02-` | valid for a year, does not change |
 | `openai-codex` | a fresh sign-in used only for golems | refreshes when the provider requires it; the run writes the new sign-in back |
 
 - A refreshing sign-in must be separate from the one a person uses daily; otherwise one of them is logged out.
