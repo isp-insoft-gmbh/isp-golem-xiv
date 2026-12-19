@@ -538,7 +538,7 @@ fn compact_dashboard_says_when_a_retrying_golem_runs_again_and_survives_rerender
         router::RunLink::Check(7.try_into().unwrap()),
     ));
     let body = router::dashboard_body(DASH_REPO, &golems, None, &[("flaky".into(), retrying)]);
-    assert!(body.contains("Last run: retrying at 10:04 UTC <!--"));
+    assert!(body.contains("Last run: retrying at 2026-11-13 10:04 UTC <!--"));
     assert!(body.contains(
         "retrying on member/anthropic, claude, model `m`, fresh run due 2026-11-13 10:04 UTC"
     ));
@@ -554,6 +554,27 @@ fn compact_dashboard_says_when_a_retrying_golem_runs_again_and_survives_rerender
     let replied =
         router::dashboard_with_last(&body, DASH_REPO, "flaky", &last("replied", "m", 51)).unwrap();
     assert!(replied.contains("Last run: replied <!--") && !replied.contains("retrying"));
+}
+
+#[test]
+fn paused_seat_refusals_name_the_reset_in_utc_and_reject_malformed_times() {
+    assert_eq!(
+        router::paused_refusal("2026-11-13T10:04Z").as_deref(),
+        Some(
+            "<!-- isp-golem-xiv kind=refused reason=seat-paused -->\nYour seat is paused until 2026-11-13 10:04 UTC because its provider quota is used up. Start the golem again after that."
+        )
+    );
+    let board = router::dashboard_paused_refusal("member", "flaky", "2026-11-13T10:04Z").unwrap();
+    assert!(board.starts_with(
+        "<!-- isp-golem-xiv kind=refused reason=seat-paused -->\n@member, the run box of `flaky` did not start a run. Your seat is paused until 2026-11-13 10:04 UTC"
+    ));
+    for until in ["", "2026-11-13 10:04", "2026-11-13T10:04:00Z", "<b>"] {
+        assert_eq!(router::paused_refusal(until), None);
+        assert_eq!(
+            router::dashboard_paused_refusal("member", "flaky", until),
+            None
+        );
+    }
 }
 
 #[test]

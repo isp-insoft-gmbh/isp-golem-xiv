@@ -78,6 +78,10 @@ async function github(request) {
       const existing = state.queue.find(request => request.delivery_id === body.request.delivery_id);
       if (existing) assert.deepEqual(body.request,existing,'admission replay must preserve exact check/request');
       else state.queue.push(body.request);
+      if (state.pauseNextEnqueue) {
+        const until = state.pauseNextEnqueue; state.pauseNextEnqueue = null;
+        return answer(200, {state:'refused', request_id:body.request.delivery_id, paused_until:until});
+      }
     } else {
       state.internal.push(body);
       if (body.action === 'tick') state.refs.set('refs/heads/golem-state', head);
@@ -1024,6 +1028,13 @@ try {
   assert.equal(admittedMention.trigger,'mention');
   assert.equal(admittedMention.seat_login,'member');
   assert.equal(state.queue.filter(req => req.delivery_id === mentionDeliveryId).length,1,'restarted mention admits exactly once');
+  // A seat paused for provider quota refuses the mention at admission, answered like any refusal.
+  const beforePaused = state.comments.length;
+  state.pauseNextEnqueue = '2030-01-01T12:00Z';
+  assert.equal((await deliver('v2-mention-paused',payload())).status,202);
+  await eventually(() => state.comments.length > beforePaused,'paused seat refusal');
+  assert.equal(state.comments.at(-1),'<!-- isp-golem-xiv kind=refused reason=seat-paused -->\nYour seat is paused until 2030-01-01 12:00 UTC because its provider quota is used up. Start the golem again after that.');
+  await eventually(() => !state.documents.has(`/repos/${ops}/contents/events-v2/${deliveryId('v2-mention-paused')}.json`),'refused mention retires its event work');
   // Branch-level write races retry in the webhook itself; no cron recovery is needed.
   state.branchConflicts = 2;
   const racedId = deliveryId('v2-mention-branch-race');

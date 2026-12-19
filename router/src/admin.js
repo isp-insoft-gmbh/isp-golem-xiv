@@ -68,7 +68,8 @@
   const operationLabel = (repo, golem) => `${repo} / ${golem}`;
   const validRepo = repo => /^isp-insoft-gmbh\/[A-Za-z0-9_.-]+$/.test(repo) && !['.', '..'].includes(repo.split('/')[1]);
   const readable = value => unknown(value).replaceAll('_', ' ');
-  const time = value => typeof value === 'string' && Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString() : 'Unknown';
+  // UTC like the repository dashboard and check runs, so times read the same everywhere.
+  const time = value => typeof value === 'string' && Number.isFinite(Date.parse(value)) ? `${new Date(value).toISOString().slice(0, 16).replace('T', ' ')} UTC` : 'Unknown';
   const runLink = id => Number.isSafeInteger(id) && id > 0 ? link(`Ops run ${id}`, `https://github.com/isp-insoft-gmbh/isp-golem-xiv-ops/actions/runs/${id}`) : null;
   const facts = entries => {
     const list = el('dl', undefined, 'facts');

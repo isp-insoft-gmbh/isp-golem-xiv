@@ -203,15 +203,16 @@ A run started by a person always answers that person; `no_change` is the outcome
 A run is retried only as a fresh run, and only when the runner itself reports a transient failure or a used-up quota after its containers were destroyed and before anything was published.
 An outcome inferred after a run vanished, a stopped run and an operator's release are never retried.
 The failed run ends as `retrying` with a neutral check and frees its seat at once.
-The fresh run is a new request with its own `golem/<name>` check on the same commit, seat, trigger and instructions.
+The fresh run is a new request with its own `golem/<name>` check on the original run's commit, even if the default branch moved since, with the same seat, trigger and instructions.
 Transient failures and quota have separate budgets, so a request makes at most four runs.
 After a transient failure a request is retried at most twice, after about 5 and 20 minutes.
-A used-up quota pauses that seat until the provider's reset, at most seven days and an hour when the reset is unknown; the seat's queued runs wait, nothing is dropped, and the request resumes once after the reset.
+A used-up quota pauses that seat until the provider's reset, at most seven days and an hour when the reset is unknown or already past; the request resumes once after the reset.
+While a seat is paused, runs already queued for it wait, and new runs for it are refused at once: a person is told `seat paused until <UTC time>`, and unattended runs end `blocked` with that reason.
 A resumed run keeps the transient retries it has left; if it uses up the quota again, it ends `blocked` with that reason while the seat still pauses.
-Each pending retry keeps a place in the queue: new requests are refused while queued requests and pending retries together reach the queue's limit, so a retry is never dropped for want of room.
-A retry that cannot be scheduled ends `blocked` with the reason.
+Each scheduled retry keeps a place in the queue: new requests are refused while queued requests and scheduled retries together reach the queue's limit, so a scheduled retry always finds room.
+A run that ends while the queue is full cannot schedule its retry and ends `blocked` with that reason, like any retry beyond its budget.
 A person who started the run gets no reply until the final result.
-`@isp-golem-xiv stop` in the thread, or an owner's cancellation in the admin queue, also cancels a pending retry.
+`@isp-golem-xiv stop` in the thread cancels the newest running mention there, or, if none runs, the newest waiting one, including a pending retry; an owner's cancellation in the admin queue cancels one exact pending retry.
 
 ## Human interface
 

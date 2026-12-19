@@ -39,12 +39,18 @@ try {
 
 // A due retry starts only with room for its next persisted step; otherwise a later tick resumes it.
 const promoter = new Coordinator({storage:{sql:{exec() {}}}}, {});
-promoter.api = () => assert.fail('promotion must not start without headroom');
+const reads = [];
+promoter.request = async row => { reads.push(row.id); throw new Error('fixture request unavailable'); };
 const due = {id:'00000000-0000-4000-8000-000000000001', state:'terminal', retry:{state:'pending', class:'transient', at:1, retry_attempt:1, quota_resumed:false}};
-promoter.queue = {records:[due, {...due, id:'00000000-0000-4000-8000-000000000002', retry:{...due.retry, at:Date.now() + 60000}}]};
+const later = {...due, id:'00000000-0000-4000-8000-000000000002', retry:{...due.retry, at:Date.now() + 60000}};
+promoter.queue = {records:[later, due]};
 promoter.calls = 36;
 await promoter.promote();
-promoter.queue.records.shift();
+assert.deepEqual(reads, [], 'no promotion without room for its first persisted step');
 promoter.calls = 0;
-await promoter.promote(); // Not yet due.
-assert.equal(promoter.queue.records[0].retry.state, 'pending');
+const before = Date.now();
+await assert.rejects(promoter.promote(), /fixture request unavailable/);
+assert.deepEqual(reads, [due.id], 'only the due retry starts');
+assert.equal(due.retry.failures, 1);
+assert.ok(due.retry.at >= before + 60000, 'a failed promotion yields to other due retries');
+assert.equal(later.retry.failures, undefined);

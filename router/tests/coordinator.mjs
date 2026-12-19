@@ -218,6 +218,7 @@ class Fixture {
       return json(200, {total_count: runs.length, check_runs: runs});
     }
     if (/^\/repos\/[^/]+\/[^/]+\/check-runs$/.test(p) && req.method === 'POST') {
+      if (this.checkCreateFailure) return json(503);
       const id = 500 + (this.created ??= []).length;
       this.created.push(body);
       this.checkState.set(id, {...body, id, app: {id: 4605060}, conclusion: null, completed_at: null});
@@ -1683,7 +1684,8 @@ async function retrying(f, req, retry = {class: 'transient'}, status = 200) {
   const row = f.row(req.delivery_id);
   Object.assign(f.runs.get(row.run_id), {status: 'completed', conclusion: 'success'});
   Object.assign(f.checkState.get(req.check_run_id), {status: 'completed', conclusion: 'neutral', output: {summary: retrySummary(req, row.run_id)}});
-  return f.call('complete', {request_id: row.id, generation: row.generation, run_id: row.run_id, attempt: row.attempt, containers_destroyed: true, publication_complete: true, retry}, status);
+  // 'none' sends the `retrying` check without a retry request.
+  return f.call('complete', {request_id: row.id, generation: row.generation, run_id: row.run_id, attempt: row.attempt, containers_destroyed: true, publication_complete: true, ...(retry === 'none' ? {} : {retry})}, status);
 }
 // Let scheduled delays and pauses elapse in the authoritative journal.
 function elapse(f) {
@@ -1971,17 +1973,191 @@ await scenario('a crash after each retry persist step converges on one check, ta
   assert.ok(f.refs.has(`refs/tags/golem-request/${id}`));
   assert.equal(f.row(id), undefined);
   const recovered = f.refs.get(`refs/tags/golem-request/${id}`);
-  f.journalFaults = Array.from({length: 6}, () => ({match: journal => journal.records.some(row => row.retry?.state === 'enqueued'), mode: 'transient'}));
-  elapse(f); await f.restart(); await f.call('tick', {}, 503);
+  const failures = f.row(req.delivery_id).retry.failures;
+  // The one write admitting the successor and closing the retry fails all its attempts: neither half lands.
+  f.journalFaults = Array.from({length: 3}, () => ({match: journal => journal.records.some(row => row.id === id), mode: 'transient'}));
+  elapse(f); await f.restart(); await f.call('tick');
+  assert.equal(f.journalFaults.length, 0);
+  assert.equal(f.row(id), undefined);
+  assert.deepEqual([f.row(req.delivery_id).retry.state, f.row(req.delivery_id).retry.failures], ['pending', failures + 1]);
+  assert.equal(f.refs.get(`refs/tags/golem-request/${id}`), recovered);
+  elapse(f); await f.restart(); await f.call('tick'); await f.call('tick');
   assert.equal(f.row(id).tag, recovered, 'the recovered request tag is reused, never replaced');
   assert.notEqual(recovered, tag);
-  assert.equal(f.row(req.delivery_id).retry.state, 'pending');
-  elapse(f); await f.restart(); await f.call('tick'); await f.call('tick');
   const original = f.row(req.delivery_id);
   assert.ok(original ? original.retry.state === 'enqueued' : f.refs.has(`refs/tags/golem-terminal/${req.delivery_id}`), 'promoted, or retired with a receipt');
   assert.equal(f.queue().records.filter(row => row.id === id).length, 1);
   assert.equal(f.created.length, 1, 'never a second check');
   assert.equal(f.row(id).state, 'pending', 'the successor waits for its seat');
+  promotedAtomically(f);
+});
+
+// No journal write ever holds a successor whose original still waits to promote it.
+function promotedAtomically(f) {
+  for (const records of f.puts) {
+    for (const row of records.filter(row => row.retry_of)) {
+      const origin = records.find(other => other.retry?.state === 'pending' && retryId(other.retry_of ?? other.id, other.retry.retry_attempt, other.retry.quota_resumed) === row.id);
+      assert.equal(origin, undefined, 'successor and enqueued state share one write');
+    }
+  }
+}
+
+await scenario('a cancel after a failed successor admission never dispatches it', async f => {
+  f.enforceCallBudget = true;
+  const req = request(); await f.enqueue(req); await f.bind(req, 1000); await retrying(f, req);
+  const id = retryId(req.delivery_id, 1);
+  elapse(f);
+  f.journalFaults = Array.from({length: 3}, () => ({match: journal => journal.records.some(row => row.id === id), mode: 'transient'}));
+  await f.call('tick');
+  assert.equal(f.journalFaults.length, 0);
+  assert.equal(f.row(id), undefined);
+  assert.equal(f.row(req.delivery_id).retry.state, 'pending');
+  assert.equal((await f.call('stop', {repository, issue_number: 1})).count, 1);
+  elapse(f);
+  await ticks(f, () => f.row(req.delivery_id)?.retry?.closed === true);
+  for (let i = 0; i < 3; i++) await f.call('tick');
+  assert.equal(f.queue().records.some(row => row.id === id), false);
+  assert.equal(f.dispatches.some(sent => sent.delivery_id === id), false, 'the cancelled successor never runs');
+  for (const check of [10, 500]) assert.match(f.checkState.get(check).output.summary, /^outcome: stopped$/m);
+  promotedAtomically(f);
+});
+
+await scenario('a promotion failing on its last allowed attempt is refused without a successor', async f => {
+  f.enforceCallBudget = true;
+  const req = request(); await f.enqueue(req); await f.bind(req, 1000); await retrying(f, req);
+  const id = retryId(req.delivery_id, 1);
+  f.rewrite(req.delivery_id, row => { row.retry.failures = 47; row.retry.at = Date.now() - 1; });
+  f.journalFaults = Array.from({length: 3}, () => ({match: journal => journal.records.some(row => row.id === id), mode: 'transient'}));
+  await f.call('tick');
+  assert.equal(f.journalFaults.length, 0);
+  assert.deepEqual([f.row(req.delivery_id).retry.state, f.row(req.delivery_id).retry.reason, f.row(req.delivery_id).retry.failures], ['refused', 'promotion failed', 48]);
+  assert.equal(f.row(id), undefined, 'the refusal never lands beside a successor');
+  await ticks(f, () => f.row(req.delivery_id)?.retry?.closed === true);
+  assert.match(f.checkState.get(10).output.summary, /^reason: transient failure; retry not scheduled \(promotion failed\)$/m);
+  assert.match(f.checkState.get(500).output.summary, /^outcome: stopped$/m, 'its created successor check is closed');
+  assert.match(f.checkState.get(500).output.summary, /^log: https:\/\/github.com\/isp-insoft-gmbh\/isp-golem-xiv-ops\/actions$/m, 'a check without a run links no run');
+  for (let i = 0; i < 2; i++) { elapse(f); await f.call('tick'); }
+  assert.equal(f.dispatches.some(sent => sent.delivery_id === id), false);
+  promotedAtomically(f);
+});
+
+await scenario('promotion failures back off and give up after about a day', async f => {
+  f.enforceCallBudget = true;
+  const req = request(); await f.enqueue(req); await f.bind(req, 1000); await retrying(f, req);
+  // The successor check creation keeps failing; its lost response is never seen.
+  f.checkCreateFailure = true;
+  for (const failures of [1, 2]) {
+    elapse(f); const before = Date.now(); await f.call('tick');
+    const retry = f.row(req.delivery_id).retry;
+    assert.equal(retry.failures, failures);
+    assert.ok(retry.at >= before + failures * 60000, 'each failure waits one minute longer');
+  }
+  f.rewrite(req.delivery_id, row => { row.retry.failures = 47; row.retry.at = Date.now() - 1; });
+  await f.call('tick');
+  assert.deepEqual([f.row(req.delivery_id).retry.state, f.row(req.delivery_id).retry.reason], ['refused', 'promotion failed']);
+  await ticks(f, () => f.row(req.delivery_id)?.retry?.closed === true);
+  assert.match(f.checkState.get(10).output.summary, /^outcome: blocked$/m);
+  assert.equal(f.created, undefined, 'no check was ever created');
+});
+
+await scenario('new work for a quota-paused seat is refused at admission; queued work and the resumption wait', async f => {
+  f.enforceCallBudget = true;
+  const req = request(), queued = request('member', 'queued', {check_run_id: 11});
+  await f.enqueue(req); await f.enqueue(queued); await f.bind(req, 1000);
+  const reset = Math.floor(Date.now() / 1000) + 7200;
+  await retrying(f, req, {class: 'quota', resume_at: reset});
+  const minute = `${new Date(reset * 1000).toISOString().slice(0, 16)}Z`;
+  const text = `seat paused until ${minute.slice(0, 10)} ${minute.slice(11, 16)} UTC`;
+  // Completing the refused check fails once: maintenance still completes it.
+  const fresh = request('member', 'fresh', {check_run_id: 12, trigger: 'schedule', comment_id: null, actor_id: null, actor_login: null, owner: 'member'});
+  f.fault = {method: 'PATCH', path: /\/check-runs\/12$/, mode: 'refused'};
+  assert.deepEqual(await f.enqueue(fresh), {state: 'refused', request_id: fresh.delivery_id, paused_until: minute});
+  assert.equal(f.checkState.get(12).status, 'queued');
+  assert.deepEqual([f.row(fresh.delivery_id).state, f.row(fresh.delivery_id).outcome, f.row(fresh.delivery_id).reason], ['terminal', 'blocked', text]);
+  const tags = f.tags.size;
+  assert.deepEqual(await f.enqueue(fresh), {state: 'refused', request_id: fresh.delivery_id, paused_until: minute}, 'a replay is deduplicated');
+  assert.equal(f.tags.size, tags);
+  await ticks(f, () => f.checkState.get(12).status === 'completed');
+  assert.equal(f.checkState.get(12).conclusion, 'failure');
+  assert.match(f.checkState.get(12).output.summary, new RegExp(`^reason: ${text}$`, 'm'));
+  assert.equal(f.row(queued.delivery_id).state, 'pending', 'already queued work waits for the reset');
+  // Other seats are admitted as usual.
+  assert.equal((await f.enqueue(request('other', 'elsewhere', {check_run_id: 13}))).state, 'dispatched');
+  elapse(f); await f.call('tick');
+  assert.ok(f.row(retryId(req.delivery_id, 0, true)), 'the scheduled resumption is admitted, not refused');
+  assert.ok(f.dispatches.some(sent => sent.delivery_id === queued.delivery_id));
+  assert.equal(f.dispatches.some(sent => sent.delivery_id === fresh.delivery_id), false, 'refused work never runs');
+  await ticks(f, () => f.row(fresh.delivery_id) === undefined, 8);
+  assert.equal(JSON.parse(f.tags.get(f.refs.get(`refs/tags/golem-admin/${fresh.delivery_id}`)).message).outcome, 'blocked');
+});
+
+await scenario('retry timing honours after_s and resume_at within their caps', async f => {
+  const now = () => Date.now();
+  const cases = [
+    ['later', {class: 'transient', after_s: 3600}, start => [start + 3600000, now() + 3600000]],
+    ['capped', {class: 'transient', after_s: 30 * 86400}, start => [start + 86400000, now() + 86400000]],
+    ['past', {class: 'quota', resume_at: Math.floor(Date.now() / 1000) - 60}, start => [start + 3600000, now() + 3600000]],
+    ['millis', {class: 'quota', resume_at: Date.now() + 3600000}, start => [start + 7 * 86400000, now() + 7 * 86400000]],
+  ];
+  for (const [i, [seat, retry, bounds]] of cases.entries()) {
+    const req = request(seat, seat, {check_run_id: 20 + i}); await f.enqueue(req); await f.bind(req, 1000 + i);
+    const start = now();
+    await retrying(f, req, retry);
+    const [low, high] = bounds(start);
+    const at = f.row(req.delivery_id).retry.at;
+    assert.ok(at >= low && at <= high, `${seat}: ${at} within ${low}..${high}`);
+    if (retry.class === 'quota') assert.equal(f.queue().paused[`${seat}/anthropic`], at);
+  }
+});
+
+await scenario('a replayed completion with another retry request changes nothing', async f => {
+  const req = request(); await f.enqueue(req); await f.bind(req, 1000);
+  await retrying(f, req);
+  const journal = f.index.content;
+  for (const retry of [{class: 'quota', resume_at: Math.floor(Date.now() / 1000) + 3600}, {class: 'transient', after_s: 7200}, 'none']) {
+    assert.equal((await retrying(f, req, retry)).state, 'terminal');
+    assert.equal(f.index.content, journal);
+  }
+  assert.equal(f.queue().paused, undefined);
+});
+
+await scenario('a retrying check without a scheduled successor is closed as blocked', async f => {
+  f.enforceCallBudget = true;
+  const req = request(); await f.enqueue(req); await f.bind(req, 1000);
+  await retrying(f, req, 'none'); // The runner wrote `retrying` but asked for nothing.
+  assert.equal(f.row(req.delivery_id).retry, undefined);
+  await ticks(f, () => f.row(req.delivery_id) === undefined, 8);
+  assert.match(f.checkState.get(10).output.summary, /^outcome: blocked$/m);
+  assert.match(f.checkState.get(10).output.summary, /^reason: runner reported a retry the coordinator did not schedule$/m);
+  assert.equal(JSON.parse(f.tags.get(f.refs.get(`refs/tags/golem-admin/${req.delivery_id}`)).message).outcome, 'blocked');
+});
+
+await scenario('journal retry fields load when valid and halt the coordinator only when malformed', async f => {
+  const req = request(); await f.enqueue(req); await f.bind(req, 1000); await retrying(f, req, {class: 'quota'});
+  const other = request('other', 'later', {check_run_id: 11}); await f.enqueue(other);
+  const valid = f.queue();
+  valid.records.push({...valid.records[1], id: randomUUID(), retry_of: req.delivery_id, retry_attempt: 1, quota_resumed: true});
+  const write = q => { f.index = {sha: f.sha(), content: Buffer.from(JSON.stringify(q)).toString('base64')}; };
+  write(valid);
+  await f.call('tick');
+  for (const [name, mutate] of [
+    ['retry on an active row', q => { q.records[1].retry = {...q.records[0].retry}; }],
+    ['attempt beyond the budget', q => { q.records[2].retry_attempt = 3; }],
+    ['provenance using no budget', q => { q.records[2].retry_attempt = 0; delete q.records[2].quota_resumed; }],
+    ['resumed without provenance', q => { q.records[1].quota_resumed = true; }],
+    ['unknown retry state', q => { q.records[0].retry.state = 'waiting'; }],
+    ['too many failures', q => { q.records[0].retry.failures = 49; }],
+    ['pause for a malformed seat', q => { q.paused = {'Member/anthropic': Date.now() + 60000}; }],
+    ['pause list', q => { q.paused = []; }],
+  ]) {
+    const broken = structuredClone(valid);
+    mutate(broken);
+    write(broken);
+    const failed = await f.call('tick', {}, 503);
+    assert.equal(failed.error, 'queue operation failed', name);
+  }
+  write(valid);
+  await f.call('tick');
 });
 
 await scenario('a conflicting successor request is refused without parking later retries', async f => {

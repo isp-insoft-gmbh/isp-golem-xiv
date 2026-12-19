@@ -60,13 +60,18 @@ A run first prepares the agent image: usually it loads a cached image within abo
 The ops `agent-image` workflow fills that cache on a miss after any trunk change to `runner.yml` or `agent-image.yml`, daily at 00:05 UTC, and when started by hand before an important run.
 
 A `retrying` check means the runner reported a transient failure or a used-up quota before publishing anything.
-A fresh run with its own `golem/<name>` check follows, at most twice per request after transient failures, about 5 and then 20 minutes later; the dashboard says when.
-A used-up quota pauses that seat until the provider's reset, at most seven days and an hour when unknown, and its queued runs wait; the request then resumes once, keeping its transient retries.
+A fresh run with its own `golem/<name>` check on the original commit follows, at most twice per request after transient failures, about 5 and then 20 minutes later; the dashboard says when, in UTC.
+A used-up quota pauses that seat until the provider's reset, at most seven days and an hour when unknown or already past, and its queued runs wait; the request then resumes once, keeping its transient retries.
+While the seat is paused, new runs for it are refused at once with `seat paused until <UTC time>`: a mention or run box gets a refusal reply, other runs a `blocked` check; there is no early resume.
 A resumed run that hits the quota again ends `blocked` with `provider quota used up; run not resumed (quota already resumed once)`.
-Each pending retry holds one of the coordinator's 32 queue places, so admissions are refused earlier while retries are pending; a retry always finds room.
+Each scheduled retry holds one of the coordinator's 32 queue places, so admissions are refused earlier while retries are scheduled, and a scheduled retry always finds room.
+A run that ends while the queue is full cannot schedule its retry and ends `blocked` with `retry not scheduled (queue full)`.
+A promotion that keeps failing backs off a minute more each time and gives up after 48 attempts, about 20 hours, with `promotion failed`.
 A mention gets its reply from the final run only.
+After a cancelled or refused retry the repository dashboard keeps its `retrying at …` line until that golem's next run updates it; the checks show the final outcome.
 
-Comment `@isp-golem-xiv stop` in the run's thread to request cancellation; it also cancels a pending retry.
+Comment `@isp-golem-xiv stop` in the run's thread to request cancellation.
+It selects one request in the thread: the newest running mention, otherwise the newest waiting one, including a pending retry.
 The stop reaches the run when its runner admits it, right after preparation, so a stop during a cached start takes about a minute.
 Cancellation acknowledgment alone does not release execution ownership; reconciliation waits for a confirmed terminal workflow.
 Do not replay a delivery merely because a reply is slow.
@@ -315,7 +320,8 @@ A runner change reaches golems in this order:
 5. The next golem run must log `golem image: loaded from cache`.
 
 Deploy a router that understands `retry` before pinning a runner that sends it.
-Rolling the router back to a version without retries is safe but drops every pending retry and seat pause: older coordinators ignore those journal fields, retire such rows and dispatch paused seats, and the affected `retrying` checks stay as they are.
+Rolling the router back to a version without retries drops every pending retry and seat pause: older coordinators ignore those journal fields, retire such rows and dispatch paused seats, and the affected `retrying` checks stay as they are.
+An older coordinator rejects an existing `retrying` admin audit, so a row whose audit says `retrying` stays in the journal, holding a queue place, until the router rolls forward; an older admin dashboard counts such audits as malformed.
 Runners that never send `retry` behave as before.
 For the compact issue dashboard, deploy the compatible router before pinning the new ordinary runner.
 Existing issues adopt the compact format on the normal dashboard re-render; until then the new runner writes the legacy format without destination metadata.
