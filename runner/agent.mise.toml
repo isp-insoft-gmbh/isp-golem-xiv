@@ -1,6 +1,6 @@
 [tools]
-"npm:@anthropic-ai/claude-code" = { version = "2.1.317", allow_builds = ["@anthropic-ai/claude-code"] }
-"npm:@earendil-works/pi-coding-agent" = "1.5.1"
-"npm:@openai/codex" = "0.167.1"
+"npm:@anthropic-ai/claude-code" = { version = "2.1.353", allow_builds = ["@anthropic-ai/claude-code"] }
+"npm:@earendil-works/pi-coding-agent" = "1.10.0"
+"npm:@openai/codex" = "0.179.0"
 # Not a harness: project MCP servers and skills commonly start with `uvx`.
 uv = "0.13.7"

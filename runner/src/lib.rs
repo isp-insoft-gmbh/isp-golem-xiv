@@ -1693,7 +1693,7 @@ mod tests {
         records.extend(reported(&completed));
         let output = pi_writable_result(&pi_stream(&records), &guard).unwrap();
         assert_eq!(output.text, "the answer");
-        // A project extension registering golem_report is a startup conflict: Pi 1.5.1 exits 1
+        // A project extension registering golem_report is a startup conflict: Pi 1.10.0 exits 1
         // before any event, so there is never a report to accept.
 
         assert_eq!(
