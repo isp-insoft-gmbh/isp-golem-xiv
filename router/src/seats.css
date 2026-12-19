@@ -1,0 +1,10 @@
+/* Seat registration: readable on narrow screens; long commands scroll inside their block. */
+:root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { max-width: 46rem; margin-inline: auto; padding: 1rem; overflow-wrap: anywhere; }
+pre { overflow-x: auto; padding: .75rem; border: 1px solid color-mix(in srgb, currentColor 25%, transparent); border-radius: .4rem; }
+pre code { overflow-wrap: normal; }
+textarea { display: block; width: 100%; font: .9rem/1.4 ui-monospace, monospace; }
+button, select { font-size: 1rem; }
+button, select { min-height: 2.5rem; }

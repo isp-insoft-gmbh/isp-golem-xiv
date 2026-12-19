@@ -72,6 +72,16 @@ pub(super) fn html(page: String) -> Result<Response> {
     secured(Response::ok(page)?, "text/html; charset=utf-8")
 }
 
+/// Pages with a same-origin stylesheet; scripts and connections keep the base policy.
+pub(super) fn styled_html(page: String) -> Result<Response> {
+    let mut response = html(page)?;
+    response.headers_mut().set(
+        "Content-Security-Policy",
+        &format!("{CONTENT_SECURITY_POLICY}; style-src 'self'"),
+    )?;
+    Ok(response)
+}
+
 pub(super) fn json_answer(value: &Value) -> Result<Response> {
     secured(Response::from_json(value)?, "application/json")
 }
@@ -123,6 +133,8 @@ pub(super) async fn route(
     let result = match (method, path) {
         (Method::Get, "/seats.js") => Response::ok(SCRIPT)
             .and_then(|script| secured(script, "text/javascript; charset=utf-8")),
+        (Method::Get, "/seats.css") => Response::ok(include_str!("../seats.css"))
+            .and_then(|style| secured(style, "text/css; charset=utf-8")),
         (Method::Get, "/seats") => bounded(seats(request, env), 20_000).await,
         (Method::Get, "/admin") => bounded(super::admin::page(request, env), 25_000).await,
         (Method::Post, "/v1/admin/onboarding") => {
@@ -197,7 +209,7 @@ async fn seats(request: &Request, env: &Env) -> Result<Response> {
     let preferred = preferred_seat(&github, &session.login).await?;
     let csrf = policy::csrf_token(&session.key, &session.value)
         .ok_or_else(|| failure("csrf derivation failed"))?;
-    html(policy::seats_page(
+    styled_html(policy::seats_page(
         &session.login,
         &seats,
         preferred.as_deref(),
