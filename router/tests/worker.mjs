@@ -1026,7 +1026,7 @@ try {
   assert.equal(state.queue.filter(req => req.delivery_id === racedId).length,1,'retried write admits exactly once');
   files.clear();
   files.set('echo.md','---\ntriggers: [issue_comment.created]\nowner: member\n---\nQuote the triggering comment.');
-  await eventually(() => !state.documents.has(mentionPath) && !state.refs.has(`refs/tags/golem-event/${mentionDeliveryId}`),'previous mention fully retires before side-effect snapshot');
+  await eventually(() => [mentionDeliveryId, racedId].every(id => !state.documents.has(`/repos/${ops}/contents/events-v2/${id}.json`) && !state.refs.has(`refs/tags/golem-event/${id}`)),'previous mentions fully retire before side-effect snapshot');
   const apiBeforeContextRejection = state.calls;
   const refsBeforeContextRejection = state.refs.size;
   const documentsBeforeContextRejection = state.documents.size;
