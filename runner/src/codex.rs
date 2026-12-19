@@ -192,7 +192,7 @@ fn access_account(token: &str) -> Option<String> {
 }
 
 impl CodexAuth {
-    /// The same sign-in as Pi 1.5.1 stores it in `<agent dir>/auth.json`:
+    /// The same sign-in as Pi 1.10.0 stores it in `<agent dir>/auth.json`:
     /// `{"openai-codex": {type: "oauth", access, refresh, expires, accountId}}`, `expires` in
     /// milliseconds. Pi refreshes five minutes before `expires`, so it is the access token's
     /// own `exp`, as Codex uses it.
@@ -297,7 +297,7 @@ fn rfc3339(time: std::time::SystemTime) -> Option<String> {
 /// and discards the refreshed `id_token`, so the result has the original Codex file's fields
 /// (keys re-serialized in sorted order) with new tokens and `last_refresh` stamped by the
 /// runner at read-back; every other field, including the `id_token` and unknown fields Codex
-/// owns, keeps its value. Codex 0.167.1 reads the `id_token` only for claims (email, plan,
+/// owns, keeps its value. Codex 0.179.0 reads the `id_token` only for claims (email, plan,
 /// account), never its expiry, and keeps it itself when a refresh response lacks one. The account is compared on the access tokens' claims, which
 /// both harnesses send with every request; the result then passes the Codex checks.
 #[must_use]

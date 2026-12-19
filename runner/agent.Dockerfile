@@ -32,12 +32,12 @@ RUN mise --version | grep '^2026.11.14 ' \
     && grep -F -- '--allowedTools' /tmp/claude-help \
     && grep -F -- '--settings' /tmp/claude-help \
     && rm -f /tmp/claude-help \
-    && mise exec -- pi --version | grep -F '1.5.1' \
+    && mise exec -- pi --version | grep -F '1.10.0' \
     && PI_OFFLINE=1 mise exec -- pi --help >/tmp/pi-help \
     && for flag in --mode --no-session --session-dir --approve --extension --no-themes --provider --model; \
          do grep -F -- "$flag" /tmp/pi-help; done \
     && rm -rf /tmp/pi-help /root/.pi \
-    && mise exec -- codex --version | grep -F 'codex-cli 0.167.1' \
+    && mise exec -- codex --version | grep -F 'codex-cli 0.179.0' \
     && mise exec -- codex exec --help >/tmp/codex-help \
     && for flag in --json --output-schema --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox \
          --ephemeral --ignore-user-config --dangerously-bypass-hook-trust --color --config --model; do grep -F -- "$flag" /tmp/codex-help; done \
@@ -129,8 +129,9 @@ RUN --network=none set -eu; \
     grep -F 'Tool "golem_report" conflicts with' "$root/conflict.err"; \
     /usr/local/bin/node -e 'const fs = require("node:fs"); const records = fs.readFileSync(process.argv[1], "utf8").trim().split("\n").map(JSON.parse); const allowed = ["message_end", "tool_execution_start", "tool_execution_end", "agent_settled"]; const ends = records.filter(r => r.type === "message_end"); if (records.some(r => !allowed.includes(r.type)) || ends.length === 0 || ends.at(-1).message.stopReason !== "error" || records.filter(r => r.type === "agent_settled").length !== 1 || records.some(r => r.toolName === "golem_report")) process.exit(1);' "$root/offline.out"
 # Codex through the real entry, production flags and stream filter, offline, with an invented
-# sign-in. Startup, flags and every --config override must load (a config error exits before
-# any event, with "Error loading config" on stderr) and the thread must start, which needs no
+# sign-in. Startup, flags and every --config override must load (a key outside Codex's frozen
+# --config vocabulary exits before any event with "unknown configuration field" on stderr, an
+# invalid value with "Error loading config") and the thread must start, which needs no
 # network; the turn cannot complete without network, and offline Codex retries until killed.
 # The project's .codex/config.toml declares a stdio MCP server that only leaves a marker:
 # without the trust override it must stay absent for 30 s (the trusted server started within
@@ -167,15 +168,15 @@ RUN --network=none set -eu; \
     codex_probe 30; \
     test ! -e /tmp/golem-codex-mcp-marker; \
     codex_probe 120 --config 'projects={"/workspace"={trust_level="trusted"}}'; \
-    if grep -F -e 'Error loading config' -e 'unexpected argument' "$root/err"; then exit 1; fi; \
+    if grep -F -e 'Error loading config' -e 'unknown configuration field' -e 'unexpected argument' "$root/err"; then exit 1; fi; \
     test -e /tmp/golem-codex-mcp-marker; \
     /usr/local/bin/node -e 'const fs = require("node:fs"); const text = fs.readFileSync(process.argv[1], "utf8").trim(); const records = text ? text.split("\n").map(JSON.parse) : []; const allowed = ["thread.started", "turn.started", "turn.completed", "turn.failed", "error", "item.completed"]; if (!records.some(r => r.type === "thread.started") || records.some(r => !allowed.includes(r.type)) || records.some(r => r.type === "turn.completed") || records.some(r => r.type === "item.completed" && !["agent_message", "error"].includes(r.item?.type))) process.exit(1);' "$root/out"
 # Pi on an OpenAI Codex seat through the real entry, production flags and stream filter,
 # offline, with an invented sign-in in Pi's format in /golem-pi whose expiry is far ahead, so
 # Pi does not refresh. With only an Anthropic token, no model resolves and startup exits 1:
 # the entry forwards no Anthropic token on a Codex seat. With the file, Pi selects
-# openai-codex, its default model without --model and the requested one with
-# --provider/--model, and the request fails without network, reported as an assistant error
+# openai-codex, its default model (gpt-6.2-sol in Pi 1.10.0) without --model and the requested
+# one with --provider/--model, and the request fails without network, reported as an assistant error
 # event while exiting 0; the file is left as it was. This proves the agent directory, the file
 # shape and the flags, not authentication, refresh or write-back (those require a live run).
 RUN --network=none set -eu; \
@@ -200,9 +201,10 @@ RUN --network=none set -eu; \
     cp /golem-pi/auth.json "$root/seat.json"; \
     codex_pi_probe default; \
     codex_pi_probe chosen --provider openai-codex --model gpt-6.1-sol; \
-    for name in default chosen; do \
+    for probe in default:gpt-6.2-sol chosen:gpt-6.1-sol; do \
+      name="${probe%%:*}"; model="${probe#*:}"; \
       test "$(cat "$root/$name.code")" -eq 0; \
-      /usr/local/bin/node -e 'const fs = require("node:fs"); const records = fs.readFileSync(process.argv[1], "utf8").trim().split("\n").map(JSON.parse); const allowed = ["message_end", "tool_execution_start", "tool_execution_end", "agent_settled"]; const ends = records.filter(r => r.type === "message_end"); if (records.some(r => !allowed.includes(r.type)) || ends.length === 0 || ends.at(-1).message.stopReason !== "error" || ends.at(-1).message.model !== "gpt-6.1-sol" || records.filter(r => r.type === "agent_settled").length !== 1) process.exit(1);' "$root/$name.out"; \
+      /usr/local/bin/node -e 'const fs = require("node:fs"); const records = fs.readFileSync(process.argv[1], "utf8").trim().split("\n").map(JSON.parse); const allowed = ["message_end", "tool_execution_start", "tool_execution_end", "agent_settled"]; const ends = records.filter(r => r.type === "message_end"); if (records.some(r => !allowed.includes(r.type)) || ends.length === 0 || ends.at(-1).message.stopReason !== "error" || ends.at(-1).message.model !== process.argv[2] || records.filter(r => r.type === "agent_settled").length !== 1) process.exit(1);' "$root/$name.out" "$model"; \
     done; \
     cmp "$root/seat.json" /golem-pi/auth.json
 # Claude with the production read-only flags, offline and unseated, against a project allow

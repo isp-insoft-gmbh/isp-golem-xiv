@@ -823,7 +823,9 @@ fn configure_codex(create: &mut Command, home: &Path, model: Option<&str>) -> Re
     Ok(())
 }
 
-/// Checked against codex-rs 0.167.1 `config_toml.rs`; unknown keys would be ignored silently.
+/// Checked against codex-rs 0.179.0 `config_toml.rs` and the frozen `--config` vocabulary in
+/// `utils/cli/src/legacy_fields.rs`: a key outside that vocabulary makes Codex exit 1 before any
+/// event ("unknown configuration field"), and new config keys never join it.
 /// `--config` layers sit above project layers, so these few keys win over `.codex/config.toml`.
 /// Trust is an inline table on purpose: `overrides.rs` splits dotted keys on every `.` without
 /// honoring quotes, so `projects."/workspace".trust_level` would name a key with literal quotes
@@ -1547,7 +1549,7 @@ mod tests {
         assert!(dockerfile.contains(&format!("COPY codex-result-schema.json {CODEX_SCHEMA}")));
         assert!(dockerfile.contains("/opt/golem/codex-entry"));
         assert!(
-            include_str!("../agent.mise.toml").contains("\"npm:@openai/codex\" = \"0.167.1\""),
+            include_str!("../agent.mise.toml").contains("\"npm:@openai/codex\" = \"0.179.0\""),
             "codex pinned exactly"
         );
     }
