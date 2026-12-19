@@ -176,7 +176,9 @@ A quota stop sets `paused[<seat>] = <ms>` in `queue.json`, from `resume_at`, or 
 A second quota stop still pauses the seat, but is refused.
 `dispatchable` skips paused seats; ticks and each new pause prune ended pauses, so seats bound their number.
 While a seat is paused, `enqueue` admits new non-successor work as a terminal `blocked` row with `paused_refusal`, `paused_until` (`YYYY-MM-DDTHH:MMZ`) and `reason: "seat paused until <UTC minute>"`, completes its queued check and answers `{state: "refused", paused_until}`; the row deduplicates replays and retires normally.
+`paused_until` and the reason round the pause end up to the minute, so the stated time is never early.
 The edge answers a mention or run box with a `seat-paused` refusal; credential requests still queue.
+Like other refusals that reply is at least once: a replayed admission after a lost event retirement posts it again, and a reply that keeps failing to post until the refusal row retires never appears, because a later replay finds only the receipt; the blocked check still records the refusal.
 `refusal_closed` records the completed check, because `check_repaired` is persisted before the PATCH and maintenance retries until then.
 A retry that cannot be granted, because its budget is used or the journal has no slot left, is recorded as `refused` with a reason, and maintenance closes the runner's `retrying` check as `blocked`.
 A pending retry reserves a journal slot: admissions fail with 429 when rows plus pending retries reach 32, so a successor always fits.
@@ -189,6 +191,8 @@ The successor row carries `retry_of` (the root delivery ID), `retry_attempt` and
 The same CAS write records the original's `retry.state = "enqueued"`, so no cancel can fall between admission and closing the retry; a failed write leaves neither in memory.
 The original then audits as `retrying` and retires normally; a `retrying` check on a terminal row without an enqueued retry is closed as `blocked` instead of audited.
 A failed promotion records `retry.failures` and waits that many minutes; the 48th failure, about 20 hours in, refuses the retry with `promotion failed`, and a permanently conflicting request tag refuses it at once.
+Maintenance persists the count; a failure that also leaves no call budget or time to save is not counted, which needs GitHub to stall, since each step starts only with headroom.
+When closing a retry, the lookup of an orphaned successor check is best effort: a listing that keeps failing is logged and the retry still closes.
 `stop` and the operator cancel set `retry.state = "cancelled"`; maintenance closes the original check and any successor check as `stopped`, recorded or found once by external ID, and marks the retry `closed` before the row may retire.
 A lost check response beyond the first 100 checks of that name on the commit can still leave one orphaned queued check.
 Rolling the router back drops pending retries and pauses, as OPERATIONS.md describes; deploy the router before a runner sends `retry`.

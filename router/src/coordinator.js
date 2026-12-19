@@ -45,11 +45,15 @@ const retryStates = new Set(['pending', 'enqueued', 'cancelled', 'refused']);
 // Until promoted, closed or retired, a retry keeps its original row and reserves one journal slot.
 const retryOpen = row => row.retry !== undefined && (row.retry.state === 'pending' || (['cancelled', 'refused'].includes(row.retry.state) && row.retry.closed !== true));
 const retryReserved = records => records.filter(row => row.retry?.state === 'pending').length;
-const utcText = ms => `${new Date(ms).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+// Rounded up, so a stated "until" minute is never before the pause really ends.
+const untilMinute = ms => new Date(Math.ceil(ms / 60000) * 60000).toISOString().slice(0, 16);
+const utcText = ms => `${untilMinute(ms).replace('T', ' ')} UTC`;
 // A failing promotion backs off one more minute each time; after this many it gives up (about 20 hours).
 const promotionFailuresMax = 48;
 // Closing a retry: request, two check repairs with their saves, PATCHes and 404 probes, one listing, and maintenance's closing save.
 const closeCallsMax = 1 + 2 * (saveCallsMax + 2) + 1 + saveCallsMax;
+// Closing a paused-seat refusal: request, the repair's save, PATCH and 404 probe, its closing save, and maintenance's.
+const refusalCallsMax = 1 + saveCallsMax + 2 + 2 * saveCallsMax;
 const paused = (queue, seat, now = Date.now()) => Number.isSafeInteger(queue.paused?.[seat]) && queue.paused[seat] > now;
 const shares = (a, b) => a.seat === b.seat || a.resource === b.resource;
 const waiting = row => ['pending', 'reserved'].includes(row.state) && !row.dispatched && row.run_id === null && row.attempt === null;
@@ -255,7 +259,8 @@ export class Coordinator {
         || (r.retry_of !== undefined && (!uuid.test(r.retry_of) || !validProvenance(r.retry_attempt, r.quota_resumed)))) throw new Failure(503);
       ids.add(r.id);
     }
-    // Pauses are pruned on every write and keyed by seat, so the journal size limit bounds them.
+    // Keyed by seat, so seats bound their number; ticks and each new pause prune ended ones, and the
+    // journal size limit bounds the rest. Load accepts every well-formed entry, ended or not.
     if (q.paused !== undefined && (q.paused === null || typeof q.paused !== 'object' || Array.isArray(q.paused)
       || !Object.entries(q.paused).every(([seat, until]) => queueSeat.test(seat) && positive(until)))) throw new Failure(503);
     if (operational) this.project();
@@ -436,7 +441,7 @@ export class Coordinator {
     // Queued rows and scheduled successors still wait; the row keeps admission deduplicated.
     if (!retry && paused(this.queue, row.seat)) {
       const until = this.queue.paused[row.seat];
-      Object.assign(row, {state: 'terminal', outcome: 'blocked', reason: `seat paused until ${utcText(until)}`, paused_until: `${new Date(until).toISOString().slice(0, 16)}Z`, terminal_at: new Date().toISOString(), paused_refusal: true});
+      Object.assign(row, {state: 'terminal', outcome: 'blocked', reason: `seat paused until ${utcText(until)}`, paused_until: `${untilMinute(until)}Z`, terminal_at: new Date().toISOString(), paused_refusal: true});
     }
     // One CAS write admits the successor and closes its original's retry, so no cancel can race between.
     const prior = origin?.retry.state;
@@ -709,11 +714,12 @@ export class Coordinator {
     let successor = row.retry.check_run_id;
     // A lost creation response leaves a queued check that only the listing finds. A retry refused
     // at grant never had a check; a vanished target has nothing left to close.
+    // Best effort: a listing that keeps failing must not keep the retry, and its row, open forever.
     if (!positive(successor) && row.retry.at !== undefined && row.retry.reason !== 'target unavailable') {
-      let found = null;
-      try { found = await this.retryCheck(request, await this.successorId(row)); }
-      catch (error) { if (!(error instanceof Failure) || error.upstreamStatus !== 404) throw error; }
-      if (found && found.status !== 'completed') successor = found.id;
+      try {
+        const found = await this.retryCheck(request, await this.successorId(row));
+        if (found && found.status !== 'completed') successor = found.id;
+      } catch (error) { deferred('retry_orphan', error); }
     }
     if (positive(successor)) await this.repairCheck(row, 'stopped', 'retry stopped before its run', request, successor);
     row.outcome = cancelled ? 'stopped' : 'blocked';
@@ -746,7 +752,9 @@ export class Coordinator {
       const failures = (row.retry.failures ?? 0) + 1;
       if (failures >= promotionFailuresMax) Object.assign(row.retry, {state: 'refused', reason: 'promotion failed', failures});
       else Object.assign(row.retry, {at: Date.now() + failures * 60000, failures});
-      throw error; // Maintenance persists either.
+      // Maintenance persists either. A failure that also leaves no budget or time to save is not
+      // counted; promotion starts each step only with headroom, so that needs GitHub to stall.
+      throw error;
     }
   }
   async promoteRow(row) {
@@ -922,7 +930,8 @@ export class Coordinator {
         const reported = single('outcome: ');
         // A `retrying` check without a scheduled successor promises a run that never follows.
         if (reported === 'retrying' && row.retry?.state !== 'enqueued') {
-          if (!inspect && row.state === 'terminal') await this.repairCheck(row, 'blocked', 'runner reported a retry the coordinator did not schedule', request);
+          // The repair and maintenance's closing save need room; otherwise a later pass repairs it.
+          if (!inspect && row.state === 'terminal' && this.calls + 2 + 2 * saveCallsMax <= 45) await this.repairCheck(row, 'blocked', 'runner reported a retry the coordinator did not schedule', request);
           return inspect ? null : false;
         }
         if (Object.hasOwn(outcomes, reported) && check.conclusion === outcomes[reported] && (reported !== 'no_change' || lines.some(line => /^reason: \S/.test(line)))) outcome = reported;
@@ -1013,7 +1022,7 @@ export class Coordinator {
           // An open retry keeps its row unaudited: the original check can still change outcome.
           // Paused-seat refusals complete their queued check here if admission could not.
           if (row.paused_refusal && !row.refusal_closed) {
-            await this.closeRefusal(row);
+            if (this.calls + refusalCallsMax <= 45) await this.closeRefusal(row);
             continue;
           }
           if (retryOpen(row)) {

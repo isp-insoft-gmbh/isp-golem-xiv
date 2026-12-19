@@ -214,6 +214,7 @@ class Fixture {
     if (/^\/repos\/[^/]+\/[^/]+\/commits\/[0-9a-f]{40}\/check-runs$/.test(p)) {
       // Like GitHub: no external_id filter, and only `filter=all` lists superseded runs of one name.
       assert.equal(url.searchParams.get('filter'), 'all');
+      if (this.checkListFailure) return json(this.checkListFailure);
       const runs = [...this.checkState.values()].filter(check => check.name === url.searchParams.get('check_name') && check.head_sha === p.split('/')[5]);
       return json(200, {total_count: runs.length, check_runs: runs});
     }
@@ -2041,6 +2042,19 @@ await scenario('a promotion failing on its last allowed attempt is refused witho
   promotedAtomically(f);
 });
 
+await scenario('a refused retry closes and retires even when the orphan-check listing keeps failing', async f => {
+  f.enforceCallBudget = true;
+  const req = request(); await f.enqueue(req); await f.bind(req, 1000); await retrying(f, req);
+  f.checkListFailure = 422; // Promotion and the closing lookup both need this listing.
+  f.rewrite(req.delivery_id, row => { row.retry.failures = 47; row.retry.at = Date.now() - 1; });
+  await f.call('tick');
+  assert.deepEqual([f.row(req.delivery_id).retry.state, f.row(req.delivery_id).retry.reason], ['refused', 'promotion failed']);
+  await ticks(f, () => f.row(req.delivery_id) === undefined, 8);
+  assert.match(f.checkState.get(10).output.summary, /^reason: transient failure; retry not scheduled \(promotion failed\)$/m);
+  assert.ok(f.refs.has(`refs/tags/golem-terminal/${req.delivery_id}`));
+  assert.equal(f.created, undefined);
+});
+
 await scenario('promotion failures back off and give up after about a day', async f => {
   f.enforceCallBudget = true;
   const req = request(); await f.enqueue(req); await f.bind(req, 1000); await retrying(f, req);
@@ -2064,9 +2078,11 @@ await scenario('new work for a quota-paused seat is refused at admission; queued
   f.enforceCallBudget = true;
   const req = request(), queued = request('member', 'queued', {check_run_id: 11});
   await f.enqueue(req); await f.enqueue(queued); await f.bind(req, 1000);
-  const reset = Math.floor(Date.now() / 1000) + 7200;
+  // One second into a minute: the stated end rounds up, never before the pause really ends.
+  const minuteMs = (Math.floor(Date.now() / 60000) + 120) * 60000;
+  const reset = minuteMs / 1000 + 1;
   await retrying(f, req, {class: 'quota', resume_at: reset});
-  const minute = `${new Date(reset * 1000).toISOString().slice(0, 16)}Z`;
+  const minute = `${new Date(minuteMs + 60000).toISOString().slice(0, 16)}Z`;
   const text = `seat paused until ${minute.slice(0, 10)} ${minute.slice(11, 16)} UTC`;
   // Completing the refused check fails once: maintenance still completes it.
   const fresh = request('member', 'fresh', {check_run_id: 12, trigger: 'schedule', comment_id: null, actor_id: null, actor_login: null, owner: 'member'});

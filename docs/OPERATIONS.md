@@ -321,6 +321,7 @@ A runner change reaches golems in this order:
 
 Deploy a router that understands `retry` before pinning a runner that sends it.
 Rolling the router back to a version without retries drops every pending retry and seat pause: older coordinators ignore those journal fields, retire such rows and dispatch paused seats, and the affected `retrying` checks stay as they are.
+A paused-seat refusal whose check was not yet completed keeps a queued `golem/<name>` check under an older coordinator, which never completes it.
 An older coordinator rejects an existing `retrying` admin audit, so a row whose audit says `retrying` stays in the journal, holding a queue place, until the router rolls forward; an older admin dashboard counts such audits as malformed.
 Runners that never send `retry` behave as before.
 For the compact issue dashboard, deploy the compatible router before pinning the new ordinary runner.
