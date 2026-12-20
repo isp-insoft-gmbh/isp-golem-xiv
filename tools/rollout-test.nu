@@ -251,6 +251,20 @@ def --wrapped idempotent [...args] {
 
 def initial-world [root: string] {
   let read = {|path| open --raw ($root | path join $path) | encode base64 }
+  # The mocked ops repository pins a fixed earlier release (v37, whose tag the world below holds),
+  # not whatever the checkout pins today, so the tests stay the same after every real rollout.
+  let real = runner-pins (open --raw ($root | path join ops runner.yml) | decode utf-8)
+  let fixture_sha256 = 1..32 | each { "ef" } | str join
+  let fixture = {|path|
+    let text = open --raw ($root | path join $path) | decode utf-8
+    match $path {
+      "ops/runner.yml" => ($text
+        | str replace --regex '(?m)^( {10}RUNNER_RELEASE_URL: https://github\.com/isp-insoft-gmbh/isp-golem-xiv/releases/download/)v\d+$' '${1}v37'
+        | str replace --regex '(?m)^( {10}RUNNER_SHA256: )[0-9a-f]{64}$' ('${1}' + $fixture_sha256))
+      "tools/repair-unbound-test.mjs" => ($text | str replace --all $real.sha256 $fixture_sha256)
+      _ => $text
+    } | encode base64
+  }
   let mirrored = [
     [ops code];
     [".github/workflows/runner.yml" ops/runner.yml]
@@ -258,8 +272,8 @@ def initial-world [root: string] {
     [".github/workflows/ci.yml" ops/ci.yml]
     [".github/actionlint.yaml" ops/actionlint.yaml]
     ["mise.toml" ops/mise.toml]
-  ] | insert content {|pair| do $read $pair.code }
-  let repair = do $read tools/repair-unbound-test.mjs
+  ] | insert content {|pair| do $fixture $pair.code }
+  let repair = do $fixture tools/repair-unbound-test.mjs
   let credential = do $read ops-staging/credential-runner.yml
   let id = {|content| $content | hash sha256 | str substring 0..39 }
   let blobs = $mirrored | get content | append [$repair $credential] | reduce --fold {} {|c, all| $all | merge {(do $id $c): $c} }
