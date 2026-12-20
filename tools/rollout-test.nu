@@ -237,16 +237,19 @@ def hand [method: string, path: string, body: record] {
 }
 def new-commit [repo: string, parent: string] { (hand POST mock/commit {repo: $repo, parent: $parent}).sha }
 def move-trunk [repo: string, parent?: string] { (hand POST mock/move-trunk {repo: $repo, parent: $parent}).sha }
-# Rewrites one file of a commit in place, as if a merge had produced other bytes.
-def change-commit-file [repo: string, commit: string, path: string, content: string] {
+# Rewrites files (path: content) of a commit in place, as if a merge had produced other bytes.
+def change-commit-files [repo: string, commit: string, files: record] {
   change-world {|w|
     let r = repo-of $w $repo
     let c = $r.commits | transpose key value | where key == $commit | get 0.value
-    let base64 = $content | encode base64
-    let id = $base64 | hash sha256 | str substring 0..39
-    let changed = $c | merge {files: ($c.files | merge {($path): $id})}
-    with-repo ($w | merge {blobs: ($w.blobs | merge {($id): $base64})}) $repo ($r | merge {commits: ($r.commits | merge {($commit): $changed})})
+    let changes = $files | transpose path content | insert base64 {|f| $f.content | encode base64 } | insert id {|f| $f.base64 | hash sha256 | str substring 0..39 }
+    let blobs = $changes | reduce --fold $w.blobs {|f, all| $all | merge {($f.id): $f.base64} }
+    let changed = $c | merge {files: ($changes | reduce --fold $c.files {|f, all| $all | merge {($f.path): $f.id} })}
+    with-repo ($w | merge {blobs: $blobs}) $repo ($r | merge {commits: ($r.commits | merge {($commit): $changed})})
   }
+}
+def change-commit-file [repo: string, commit: string, path: string, content: string] {
+  change-commit-files $repo $commit {($path): $content}
 }
 def change-commit-parents [repo: string, commit: string, parents: list] {
   change-world {|w|
@@ -261,7 +264,7 @@ def hand-merge [repo: string, number: int, head: string] {
 # A pull request into ops trunk from a new branch whose one commit sets `changes` (path: content).
 def ops-pull [branch: string, changes: record] {
   let head = new-commit $OPS (ref-of $OPS heads/trunk)
-  for change in ($changes | transpose path content) { change-commit-file $OPS $head $change.path $change.content }
+  change-commit-files $OPS $head $changes
   set-ref $OPS $"heads/($branch)" $head
   {number: (hand POST $"repos/($OPS)/pulls" {head: $branch, base: trunk}).number, head: $head}
 }
@@ -566,6 +569,11 @@ def state-machine [root: string] {
   change-world {|w| $w | merge {checks: {($head): failure}} }
   refuses "ci concluded failure" merge-ops
   change-world {|w| $w | merge {checks: {}} }
+  set-faults [tree-truncated]
+  refuses "cannot list the tree" merge-ops
+  set-faults [checks-paged]
+  refuses "more ci check runs than one page lists" merge-ops
+  set-faults []
 
   # Merges by hand: adopted only with the recorded head, and attributed by what the tool sent.
   let gated = snapshot
@@ -673,6 +681,10 @@ def state-machine [root: string] {
   assert equal (file-text $CODE $mirrored.mirror_head $mirrored.evidence_name) $released.evidence
   repair-test-passes $root $runner
   idempotent mirror
+  # What a commit changes comes from complete trees; one GitHub cannot list completely refuses.
+  set-faults [tree-truncated]
+  refuses "cannot list the tree" mirror
+  set-faults []
 
   # trunk moved during review: BEHIND refuses; the mirror step is reset and rebuilt on new trunk.
   change-pull $CODE $mirrored.mirror_pr {|p| $p | merge {merge_state: BEHIND} }
@@ -808,6 +820,24 @@ def ops-change-flow [root: string] {
     assert (not ($state | path exists)) "a refused start recorded state"
     restore $start
   }
+
+  # GitHub's comparison lists at most 300 files. A pull request hiding a runner pin change behind
+  # 300 other files is judged from the complete trees and refused all the same.
+  let noise = 1..300 | reduce --fold {} {|i, all| $all | merge {($"docs/note-($i).md"): $"note ($i)\n"} }
+  let hidden = ops-pull renovate/many ($noise | merge {".github/workflows/runner.yml": (replaced $workflow $pins.sha256 (1..32 | each { "bb" } | str join))})
+  let listed = hand GET $"repos/($OPS)/compare/($ops_start)...($hidden.head)" {} | get files.filename
+  assert equal ($listed | length) 300
+  assert (".github/workflows/runner.yml" not-in $listed) "the mock's comparison must hide runner.yml"
+  refuses "changes a runner binary pin" ops-change --pr $hidden.number
+  assert (not ($state | path exists)) "a refused start recorded state"
+  restore $start
+  # A tree GitHub cannot list completely is never judged.
+  let plain = ops-pull renovate/plain {"renovate.json": "{}\n"}
+  set-faults [tree-truncated]
+  refuses "cannot list the tree" ops-change --pr $plain.number
+  set-faults []
+  assert (not ($state | path exists)) "a refused start recorded state"
+  restore $start
 
   # Nothing mirrored: renovate.json added and the credential workflow changed.
   # The credential workflow's mise-action digest may move; its Mise version may not (above).

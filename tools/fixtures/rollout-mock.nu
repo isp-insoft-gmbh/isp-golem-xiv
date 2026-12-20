@@ -181,6 +181,23 @@ def handle-repo [world: record, name: string, method: string, rest: string, quer
     let made = new-id $world tree
     return (ok ($made.world | merge {trees: ($made.world.trees | merge {($made.id): $files})}) {sha: $made.id})
   }
+  if (do $match '^git/blobs/(?<sha>[0-9a-f]+)$') != null and $method == GET {
+    let sha = (do $match '^git/blobs/(?<sha>[0-9a-f]+)$').sha
+    let content = lookup $world.blobs $sha
+    if $content == null { return (fail $world "Not Found (HTTP 404)") }
+    return (ok $world {sha: $sha, encoding: base64, content: ($content | split chars | chunks 60 | each {|c| $c | str join } | str join "\n")})
+  }
+  if (do $match '^git/trees/(?<sha>[0-9a-f]+)$') != null and $method == GET {
+    let files = lookup $world.trees (do $match '^git/trees/(?<sha>[0-9a-f]+)$').sha
+    if $files == null { return (fail $world "Not Found (HTTP 404)") }
+    let blobs = $files | transpose path sha | each {|f| {path: $f.path, mode: "100644", type: blob, sha: $f.sha} }
+    # Recursive listings include every directory, whose ID changes with anything below it.
+    let dirs = $blobs | get path | each {|p| $p | path dirname } | where {|d| $d != "" } | uniq | each {|d|
+      let below = $blobs | where {|b| $b.path | str starts-with $"($d)/" } | to json --raw
+      {path: $d, mode: "040000", type: tree, sha: ($below | hash sha256 | str substring 0..39)}
+    }
+    return (ok $world {truncated: (fault $world tree-truncated), tree: ($dirs ++ $blobs)})
+  }
   if $rest == "git/commits" and $method == POST {
     let made = new-commit $world $name $body.parents (lookup $world.trees $body.tree) $body.message
     return (ok $made.world {sha: $made.id})
@@ -219,7 +236,10 @@ def handle-repo [world: record, name: string, method: string, rest: string, quer
     let before = files-of $repo $range.base
     let after = files-of $repo $range.head
     let paths = ($before | columns) ++ ($after | columns) | uniq | where {|p| (lookup $before $p) != (lookup $after $p) }
-    return (ok $world {status: (if $ahead == 0 { "identical" } else { "ahead" }), ahead_by: $ahead, behind_by: 0, files: ($paths | each {|p| {filename: $p} })})
+    # GitHub lists at most 300 files, in no order a client may rely on; this mock lists them in
+    # reverse, so its cap drops .github/ first.
+    let listed = $paths | sort --reverse | first 300 | each {|p| {filename: $p} }
+    return (ok $world {status: (if $ahead == 0 { "identical" } else { "ahead" }), ahead_by: $ahead, behind_by: 0, files: $listed})
   }
   if $rest == "pulls" and $method == GET {
     let branch = $query.head | split row ":" | last
@@ -253,7 +273,9 @@ def handle-repo [world: record, name: string, method: string, rest: string, quer
     let sha = (do $match '^commits/(?<sha>[0-9a-f]+)/check-runs$').sha
     let conclusion = lookup $world.checks $sha | default success
     let check = if $conclusion == pending { {status: in_progress, conclusion: null} } else { {status: completed, conclusion: $conclusion} }
-    return (ok $world {total_count: 1, check_runs: [({name: ci, head_sha: $sha, app: {slug: github-actions}} | merge $check)]})
+    # Fault: more check runs than one page lists; only the count matters here.
+    let total = if (fault $world checks-paged) { 101 } else { 1 }
+    return (ok $world {total_count: $total, check_runs: [({name: ci, head_sha: $sha, app: {slug: github-actions}} | merge $check)]})
   }
   if (do $match '^actions/workflows/(?<wf>[^/]+)/dispatches$') != null {
     let trunk = lookup $repo.refs heads/trunk

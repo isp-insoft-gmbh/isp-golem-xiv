@@ -363,6 +363,7 @@ Read every comment and thread at the review points before resuming.
 
 `mise run rollout -- status` shows the recorded progress and the next command.
 Each step re-reads GitHub and refuses on drift, such as a moved `trunk`, a changed head or a changed production pin, instead of repairing it.
+What a commit changes is computed from the complete recursive trees of both commits, never from GitHub's comparison, which lists at most 300 files; a tree GitHub cannot list completely, or more `ci` check runs than one page shows, refuses.
 Rerunning a step resumes it without repeating a completed write.
 Progress lives in `isp-golem-xiv-rollout.json` in the clone's Git common directory (`git rev-parse --git-common-dir`), so it survives reboots and every worktree of the clone shares it.
 `reset` archives it next to itself and changes nothing on GitHub.

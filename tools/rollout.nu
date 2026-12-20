@@ -368,12 +368,44 @@ def pull-facts [repo: string, number: int] {
   }
 }
 
-def compare-files [repo: string, base: string, head: string] {
+def tree-of [repo: string, commit: string] { (api $"repos/($repo)/git/commits/($commit)").tree.sha }
+
+# How many commits `head` is ahead of `base`, refusing unless it strictly descends from it. The
+# comparison's `files` list stops at 300 files, so it never decides what a change contains.
+def commits-ahead [repo: string, base: string, head: string] {
   let comparison = api $"repos/($repo)/compare/($base)...($head)"
   if $comparison.status != "ahead" or $comparison.behind_by != 0 {
     error make {msg: $"($repo) ($head) is not strictly ahead of ($base)"}
   }
-  {ahead: $comparison.ahead_by, files: ($comparison.files | get filename | sort)}
+  $comparison.ahead_by
+}
+
+# Every path whose blob, mode or type differs between two commits, from their complete recursive
+# trees, with its blob on each side (null where it is absent or not a blob). A tree GitHub cannot
+# list completely refuses.
+def changed-paths [repo: string, base: string, head: string] {
+  let entries = {|commit|
+    let tree = api $"repos/($repo)/git/trees/(tree-of $repo $commit)?recursive=1"
+    if $tree.truncated? != false { error make {msg: $"GitHub cannot list the tree of ($repo)@($commit) completely; refusing to judge its changes"} }
+    $tree.tree | where type != tree | each {|entry|
+      {path: $entry.path, key: $"($entry.mode) ($entry.type) ($entry.sha)", blob: (if $entry.type == blob { $entry.sha })}
+    }
+  }
+  let before = do $entries $base | rename path before before_blob
+  let after = do $entries $head | rename path after after_blob
+  $before | join --outer $after path | where {|entry| $entry.before? != $entry.after? }
+    | each {|entry| {path: $entry.path, before: $entry.before_blob?, after: $entry.after_blob?} } | sort-by path
+}
+
+# What `head` changes on `base`, which it strictly descends from.
+def compare-files [repo: string, base: string, head: string] {
+  {ahead: (commits-ahead $repo $base $head), files: (changed-paths $repo $base $head | get path)}
+}
+
+# A blob's text; "" for a path absent on that side.
+def blob-text [repo: string, blob] {
+  if $blob == null { return "" }
+  (api $"repos/($repo)/git/blobs/($blob)").content | str replace --all "\n" "" | decode base64 | decode utf-8
 }
 
 # --- waiting ------------------------------------------------------------------------------------
@@ -398,7 +430,11 @@ def wait-for [what: string, timeout: duration, check: closure] {
 
 # The `ci` check GitHub Actions reports on exactly this commit.
 def ci-check [repo: string, sha: string] {
-  let checks = api $"repos/($repo)/commits/($sha)/check-runs?check_name=ci" | get check_runs | where {|c| $c.app?.slug? == "github-actions" }
+  let listed = api $"repos/($repo)/commits/($sha)/check-runs?check_name=ci&per_page=100"
+  # GitHub lists the latest check run per check suite by default, so this is normally one; an
+  # incomplete listing could still hide a failed one, so it refuses rather than judge part of it.
+  if $listed.total_count > ($listed.check_runs | length) { error make {msg: $"($repo)@($sha) has more ci check runs than one page lists; check them by hand"} }
+  let checks = $listed.check_runs | where {|c| $c.app?.slug? == "github-actions" }
   if ($checks | is-empty) or ($checks | any {|c| $c.status != "completed" }) { return null }
   let failed = $checks | where conclusion != "success"
   if ($failed | is-not-empty) { error make {msg: $"ci concluded ($failed.0.conclusion) on ($repo)@($sha)"} }
@@ -1035,7 +1071,7 @@ def finish-mirror [state: record, deployed?: string] {
     error make {msg: $"($deployed) is not the current trunk ($current)"}
   }
   if $target != $merge {
-    compare-files $CODE $merge $target | ignore
+    commits-ahead $CODE $merge $target | ignore
     print $"checking the deploy of trunk ($target), which contains the mirror merge ($merge)"
   }
   wait-workflow $CODE ci.yml $target 60min | ignore
@@ -1068,12 +1104,6 @@ def finish [state: record] {
 
 # --- ops change ---------------------------------------------------------------------------------
 
-def text-or-empty [repo: string, path: string, ref: string] {
-  if (api-or-null $"repos/($repo)/contents/($path)?ref=($ref)") == null { "" } else { (file $repo $path $ref).text }
-}
-
-def tree-of [repo: string, commit: string] { (api $"repos/($repo)/git/commits/($commit)").tree.sha }
-
 # Records a reviewed ops pull request for `ops-change`: open into trunk, its head containing ops
 # trunk, no runner pin changed, production pinning ops trunk and the mirror equal to live ops.
 # Every later step refuses drift from these exact commits.
@@ -1093,9 +1123,10 @@ def start-ops-change [number: int] {
   if not (contains $OPS $base $head) {
     error make {msg: $"ops #($number) at ($head) does not contain ops trunk ($base); bring the branch up to date with trunk first"}
   }
-  let files = (compare-files $OPS $base $head).files
+  let changes = changed-paths $OPS $base $head
+  let files = $changes | get path
   if ($files | is-empty) { error make {msg: $"ops #($number) changes no file"} }
-  refuse $"ops #($number) is not an ops change:" ($files | each {|path| pin-changes $path (text-or-empty $OPS $path $base) (text-or-empty $OPS $path $head) } | flatten)
+  refuse $"ops #($number) is not an ops change:" ($changes | each {|change| pin-changes $change.path (blob-text $OPS $change.before) (blob-text $OPS $change.after) } | flatten)
   print $"ops change #($number) at ($head) on ops trunk ($base): ($files | str join ', ')"
   save-state ($EMPTY | merge {kind: ops-change, ops_pr: $number, ops_base: $base, ops_head: $head, ops_files: $files})
 }
