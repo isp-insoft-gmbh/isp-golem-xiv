@@ -331,7 +331,7 @@ A runner change reaches golems through `mise run rollout -- <step>`, one step at
    It creates the next annotated tag `v<n>` on exactly that commit and waits for its single release run.
    It then runs `tools/verify-release.mjs`, which ties the tag to that source and run, compares the asset's SHA-256 with GitHub's digest, the `.sha256` sidecar and `SHA256SUMS`, and requires the embedded image to assert the Mise version of the source's `agent.Dockerfile`.
    A release that fails in CI costs its number: fix `trunk`, `reset`, and release again, with the same summary if you like.
-   If an interrupted release left the latest tag annotated by the tool with this summary, that tag is adopted wherever `trunk` moved since, once `ci` and `deploy` passed on its target, unless its release run failed or ops already pins it.
+   If an interrupted release left the latest tag annotated by the tool under the configured author email with this summary, that tag is adopted wherever `trunk` moved since, once `ci` and `deploy` passed on its target, unless its release run failed or ops already pins it.
 2. `pin-ops` requires the mirror in `ops/` here to be byte-identical to live ops.
    Through the contents API it commits to `pin/runner-v<n>` only the new `RUNNER_RELEASE_URL` and `RUNNER_SHA256` in `.github/workflows/runner.yml`, plus its Mise `version` when the release's image asserts a new Mise, since the image copies the host's Mise.
    It opens the pull request, waits for `ci` on its head and stops for review.
@@ -354,7 +354,9 @@ The gate requires an open pull request in a `CLEAN` merge state, `ci` green on t
 It also requires the Codex bot to have completed code and security review of that exact head without unresolved findings; the tool never merges without that review.
 Codex reviews a pull request only once, when it opens, so its security review names the first commit: any later push leaves the gate unpassable and the merge manual.
 When Codex cannot review, Oliver decides on a merge by hand on GitHub, squashed and with the head unchanged; then rerun the step.
-It adopts that merge only if the head at merge equals the head it recorded, and for ops only if the merged `runner.yml` blob equals the pin it committed, or for the mirror only if the mirrored files are still byte-identical to live ops.
+It adopts that merge only into `trunk`, as one squash commit, with the head at merge equal to the head it recorded.
+For ops the merge must sit on the commit the pin was made on, carry the pinned `runner.yml` bytes and still be ops `trunk`; for the mirror its files must still be byte-identical to live ops and `trunk` must contain it.
+Every check runs before anything is recorded, so a refused adoption leaves the state as it was.
 It prints and records `merged outside the tool at <sha>; Codex gate not applied by this tool`, and every later check runs unchanged.
 If the tool sent its own merge request after the gate passed but never received the answer, it cannot tell that merge from one by hand and records exactly that instead.
 Read every comment and thread at the review points before resuming.
@@ -365,7 +367,8 @@ Rerunning a step resumes it without repeating a completed write.
 Progress lives in `isp-golem-xiv-rollout.json` in the clone's Git common directory (`git rev-parse --git-common-dir`), so it survives reboots and every worktree of the clone shares it.
 `reset` archives it next to itself and changes nothing on GitHub.
 One step runs at a time: each holds `isp-golem-xiv-rollout.json.lock` next to the state until it ends.
-A step killed by a signal leaves the lock behind; once no step runs, delete it or use `reset --force`, and `reset` alone refuses while it exists.
+Every step, `reset` included, refuses while the lock exists, and says when its holder looks stale: recorded on this host by a process that no longer runs.
+A step killed by a signal leaves the lock behind; once no step runs, `mise run rollout -- unlock` removes it and changes nothing else.
 No step prints secrets or log contents.
 `rollout release` is the normal path; `mise run release` and `mise run verify-release` stay for manual use, such as a release that is not rolled out.
 

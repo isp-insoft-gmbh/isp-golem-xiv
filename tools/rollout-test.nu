@@ -85,7 +85,8 @@ def pure-checks [root: string] {
   assert equal (review-gate ($clean | merge {reviews: {totalCount: 1, nodes: [{author: {login: someone}, state: APPROVED}]}}) $head operator).failures []
 
   # A merge by hand is adopted only with the recorded head and content.
-  let merged = {merged: true, merge_commit_sha: (sha merge), head: {sha: $head}}
+  let merged = {merged: true, merge_commit_sha: (sha merge), head: {sha: $head}, base: {ref: trunk}}
+  assert equal (adoption-failures ($merged | merge {base: {ref: main}}) $head []) ["pull request base is main, not trunk"]
   assert equal (adoption-failures $merged $head [[runner.yml (sha blob) (sha blob)]]) []
   assert equal (adoption-failures ($merged | merge {head: {sha: (sha pushed)}}) $head []) [$"head at merge was (sha pushed), the tool recorded ($head)"]
   assert equal (adoption-failures $merged $head [[runner.yml (sha other) (sha blob)]]) [$"runner.yml at the merge is (sha other), expected (sha blob)"]
@@ -161,6 +162,12 @@ def file-text [name: string, commit: string, path: string] {
 }
 def state [] { open --raw $env.GOLEM_ROLLOUT_STATE | decode utf-8 | from json }
 def change-state [change: closure] { do $change (state) | to json | save --force $env.GOLEM_ROLLOUT_STATE }
+# Refuses like `refuses` and leaves the state file byte for byte as it was.
+def --wrapped refuses-unchanged [expected: string, ...args] {
+  let before = open --raw $env.GOLEM_ROLLOUT_STATE | decode utf-8
+  refuses $expected ...$args
+  assert equal (open --raw $env.GOLEM_ROLLOUT_STATE | decode utf-8) $before "a refused adoption changed the state"
+}
 def lock-free [] { assert (not ($"($env.GOLEM_ROLLOUT_STATE).lock" | path exists)) "a step left its lock behind" }
 
 # World and state, to try a branch of the rollout and return to where it was.
@@ -192,6 +199,13 @@ def change-commit-file [repo: string, commit: string, path: string, content: str
     let id = $base64 | hash sha256 | str substring 0..39
     let changed = $c | merge {files: ($c.files | merge {($path): $id})}
     with-repo ($w | merge {blobs: ($w.blobs | merge {($id): $base64})}) $repo ($r | merge {commits: ($r.commits | merge {($commit): $changed})})
+  }
+}
+def change-commit-parents [repo: string, commit: string, parents: list] {
+  change-world {|w|
+    let r = repo-of $w $repo
+    let c = $r.commits | transpose key value | where key == $commit | get 0.value
+    with-repo $w $repo ($r | merge {commits: ($r.commits | merge {($commit): ($c | merge {parents: $parents})})})
   }
 }
 def hand-merge [repo: string, number: int, head: string] {
@@ -262,7 +276,7 @@ def initial-world [root: string] {
       ($CODE): {
         refs: {"heads/trunk": $code, "tags/v37": $previous}
         # An earlier rollout with the same summary, which ops already pins.
-        tags: {($previous): {sha: $previous, tag: v37, message: "Bump harnesses\n", tagger: {name: "isp-golem-xiv agent"}, object: {sha: (sha old-source), type: commit}}}
+        tags: {($previous): {sha: $previous, tag: v37, message: "Bump harnesses\n", tagger: {name: "isp-golem-xiv agent", email: "agent@example.invalid"}, object: {sha: (sha old-source), type: commit}}}
         commits: {($code): {parents: [], files: $code_files, message: start}}
         pulls: [], variables: {CREDENTIAL_WORKFLOW_SHA: $ops}, runs: [(do $run 1 ci.yml) (do $run 2 deploy.yml)], logs: {}
       }
@@ -352,6 +366,17 @@ def release-adoption [code_start: string] {
   assert equal (writes | length) $before "adopting the interrupted release wrote"
   restore $start
 
+  # Another tagger with the same summary, by name or by email, is not this rollout.
+  for other in [{name: "someone else"} {email: "someone@example.invalid"}] {
+    let foreign = hand POST $"repos/($CODE)/git/tags" ($tag | merge {tagger: ($tagger | merge $other)})
+    hand POST $"repos/($CODE)/git/refs" {ref: refs/tags/v38, sha: $foreign.sha} | ignore
+    let moved = move-trunk $CODE
+    let out = succeeds release "Bump harnesses"
+    assert (not ($out | str contains "adopting v38")) $"adopted a tag by ($other)"
+    assert equal [(state).tag (state).source] [v39 $moved]
+    restore $start
+  }
+
   set-faults [release-fails]
   let failed = hand POST $"repos/($CODE)/git/tags" $tag
   hand POST $"repos/($CODE)/git/refs" {ref: refs/tags/v38, sha: $failed.sha} | ignore
@@ -373,12 +398,17 @@ def state-machine [root: string] {
   assert ((succeeds status) | str contains "no rollout")
   # One step at a time: a held lock refuses every step and reset, until reset --force clears it.
   let lock = $"($state).lock"
-  '{"pid": 1, "command": "probe"}' | save $lock
-  refuses "another rollout step holds" pin-ops
-  refuses "reset refuses unless --force" reset
+  {pid: 999999999, host: (sys host | get hostname), command: probe} | to json --raw | save $lock
+  refuses "it looks stale: process 999999999 no longer runs on this host" pin-ops
+  refuses "mise run rollout -- unlock" reset
+  {pid: 999999999, host: elsewhere, command: probe} | to json --raw | save --force $lock
+  let elsewhere = rollout pin-ops
+  assert ($elsewhere.exit_code != 0)
+  assert (not ($elsewhere.stderr | str contains "looks stale")) "a holder on another host looked stale"
   assert ((succeeds status) | str contains "a step holds")
-  assert ((succeeds reset --force) | str contains "removed lock")
+  assert ((succeeds unlock) | str contains "removing")
   lock-free
+  assert ((succeeds unlock) | str contains "no lock")
   refuses "comes after release" pin-ops
   lock-free
   refuses "one-line summary" release
@@ -436,6 +466,13 @@ def state-machine [root: string] {
   ]
   assert equal (writes | get 3.body.author.name) "isp-golem-xiv agent"
   idempotent pin-ops
+  # unlock removes the lock and nothing else: no archive, no reset.
+  let kept = open --raw $state | decode utf-8
+  '{"command": "pin-ops"}' | save $lock
+  succeeds unlock | ignore
+  lock-free
+  assert equal (open --raw $state | decode utf-8) $kept
+  assert equal (ls ($state | path dirname) | where name =~ 'abandoned|done' | length) 0
 
   # The merge gate: no review, unexpected comment, review thread, drift and a moved head refuse.
   let pr = $pinned.ops_pr
@@ -470,13 +507,23 @@ def state-machine [root: string] {
   let pushed = new-commit $OPS $head
   set-ref $OPS heads/pin/runner-v38 $pushed
   hand-merge $OPS $pr $pushed
-  refuses $"head at merge was ($pushed)" merge-ops
-  assert equal [(state).ops_merge (state).ops_review] [null null] "a refused merge was adopted"
+  refuses-unchanged $"head at merge was ($pushed)" merge-ops
   restore $gated
   hand-merge $OPS $pr $head
   change-commit-file $OPS (ref-of $OPS heads/trunk) ".github/workflows/runner.yml" "other bytes\n"
-  refuses $"runner.yml at the merge is" merge-ops
-  assert equal [(state).ops_merge (state).ops_review] [null null] "a refused merge was adopted"
+  refuses-unchanged $"runner.yml at the merge is" merge-ops
+  restore $gated
+  hand-merge $OPS $pr $head
+  change-pull $OPS $pr {|p| $p | merge {base_ref: main} }
+  refuses-unchanged "pull request base is main, not trunk" merge-ops
+  restore $gated
+  hand-merge $OPS $pr $head
+  move-trunk $OPS | ignore
+  refuses-unchanged "not adopting: ops trunk is" merge-ops
+  restore $gated
+  hand-merge $OPS $pr $head
+  change-commit-parents $OPS (ref-of $OPS heads/trunk) [$ops_start $head]
+  refuses-unchanged "is not a squash merge: it has 2 parents" merge-ops
   restore $gated
   change-pull $OPS $pr {|p| $p | merge {comments: [(codex-comment $head failed)]} }
   hand-merge $OPS $pr $head
@@ -597,13 +644,24 @@ def state-machine [root: string] {
   let pushed = new-commit $CODE $mirrored.mirror_head
   set-ref $CODE heads/ops/runner-v38 $pushed
   hand-merge $CODE $mirror_pr $pushed
-  refuses $"head at merge was ($pushed)" merge-mirror
-  assert equal [(state).mirror_merge (state).mirror_review] [null null] "a refused merge was adopted"
+  refuses-unchanged $"head at merge was ($pushed)" merge-mirror
   restore $unmerged
   hand-merge $CODE $mirror_pr $mirrored.mirror_head
   change-commit-file $CODE (ref-of $CODE heads/trunk) ops/runner.yml "other bytes\n"
-  refuses "is not byte-identical to live ops" merge-mirror
-  assert equal [(state).mirror_merge (state).mirror_review] [null null] "a refused merge was adopted"
+  refuses-unchanged "is not byte-identical to live ops" merge-mirror
+  restore $unmerged
+  hand-merge $CODE $mirror_pr $mirrored.mirror_head
+  change-pull $CODE $mirror_pr {|p| $p | merge {base_ref: main} }
+  refuses-unchanged "pull request base is main, not trunk" merge-mirror
+  restore $unmerged
+  hand-merge $CODE $mirror_pr $mirrored.mirror_head
+  change-commit-parents $CODE (ref-of $CODE heads/trunk) [$mirrored.mirror_base $mirrored.mirror_head]
+  refuses-unchanged "is not a squash merge: it has 2 parents" merge-mirror
+  restore $unmerged
+  hand-merge $CODE $mirror_pr $mirrored.mirror_head
+  let merged_by_hand = ref-of $CODE heads/trunk
+  move-trunk $CODE $mirrored.mirror_base | ignore
+  refuses-unchanged $"does not contain the merge ($merged_by_hand)" merge-mirror
   restore $unmerged
   change-pull $CODE $mirror_pr {|p| $p | merge {comments: [(codex-comment $mirrored.mirror_head failed)]} }
   hand-merge $CODE $mirror_pr $mirrored.mirror_head
@@ -671,6 +729,10 @@ def main [] {
       GOLEM_ROLLOUT_STATE: ($scratch | path join state.json)
       GOLEM_ROLLOUT_POLL_SECONDS: "0"
       GOLEM_ROLLOUT_TIMEOUT_SECONDS: "0"
+      # The author email the tool tags with and compares, whatever this machine's Git config says.
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: "user.email"
+      GIT_CONFIG_VALUE_0: "agent@example.invalid"
     } {
       initial-world $root | to json | save $env.GOLEM_ROLLOUT_WORLD
       state-machine $root

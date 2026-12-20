@@ -188,6 +188,7 @@ export def adoption-failures [pr: record, head: string, checks: list] {
     [($pr.merged == true) "pull request is not merged"]
     [($pr.merge_commit_sha? != null) "pull request has no merge commit"]
     [($pr.head.sha == $head) $"head at merge was ($pr.head.sha), the tool recorded ($head)"]
+    [($pr.base.ref == "trunk") $"pull request base is ($pr.base.ref), not trunk"]
   ] ++ ($checks | each {|check| [($check.1 == $check.2) $"($check.0) at the merge is ($check.1), expected ($check.2)"] })
   | where {|check| not $check.0 } | each {|check| $check.1 }
 }
@@ -482,9 +483,9 @@ def latest-tag [] {
     | insert number {|t| tag-number $t.tag }
   if ($tags | is-empty) { return null }
   let latest = $tags | sort-by number | last
-  if $latest.type != "tag" { return ($latest | insert target $latest.object | insert message null | insert tagger null) }
+  if $latest.type != "tag" { return ($latest | insert target $latest.object | insert message null | insert tagger null | insert tagger_email null) }
   let annotation = api $"repos/($CODE)/git/tags/($latest.object)"
-  $latest | insert target $annotation.object.sha | insert message ($annotation.message | str trim) | insert tagger $annotation.tagger?.name?
+  $latest | insert target $annotation.object.sha | insert message ($annotation.message | str trim) | insert tagger $annotation.tagger?.name? | insert tagger_email $annotation.tagger?.email?
 }
 
 def require-deployed-trunk [trunk: string] {
@@ -520,7 +521,8 @@ def tag-release [state: record] {
   # An interrupted release left this rollout's own tag: annotated by the tool with this summary.
   # Adopt it wherever trunk is now, if its target was a green, deployed trunk commit. A tag whose
   # release failed, or that ops already pins, belongs to an earlier rollout with the same summary.
-  let own = $latest != null and $latest.type == "tag" and $latest.tagger == $AGENT and $latest.message == $state.summary
+  let own = ($latest != null and $latest.type == "tag" and $latest.tagger == $AGENT and $latest.tagger_email == (author).email
+    and $latest.message == $state.summary)
   let failed = $own and (release-outcome $latest.tag $latest.target) == "failed"
   let finished = $own and (tag-number $latest.tag) <= (tag-number $ops_pins)
   if $failed { print $"not adopting ($latest.tag): its release run failed" }
@@ -611,6 +613,20 @@ def expected-ops-workflow [state: record] {
   pin-runner (file $OPS $RUNNER_WORKFLOW $state.ops_base).text $state.tag $state.sha256 $state.mise
 }
 
+# The one parent of a squash merge; any other shape refuses.
+def squash-parent [repo: string, commit: string] {
+  let parents = (api $"repos/($repo)/git/commits/($commit)").parents | get sha
+  if ($parents | length) != 1 { error make {msg: $"($commit) is not a squash merge: it has ($parents | length) parents"} }
+  $parents.0
+}
+
+# Whether `commit` is `ancestor` or descends from it.
+def contains [repo: string, ancestor: string, commit: string] {
+  if $ancestor == $commit { return true }
+  let comparison = api $"repos/($repo)/compare/($ancestor)...($commit)"
+  $comparison.status == "ahead" and $comparison.behind_by == 0
+}
+
 def verify-ops-commit [state: record, commit: string] {
   let changed = compare-files $OPS $state.ops_base $commit
   if $changed != {ahead: 1, files: [$RUNNER_WORKFLOW]} { error make {msg: $"ops ($commit) is not exactly one runner.yml commit on ($state.ops_base)"} }
@@ -694,14 +710,19 @@ def merge-ops-step [] {
   mut state = require merge-ops
   if $state.ops_merge == null {
     let pr = pull $OPS $state.ops_pr
-    let merge = if $pr.merged {
+    if $pr.merged {
+      # Every refusal comes before the first write: a refused adoption leaves the state as it was.
       let blob = (api $"repos/($OPS)/contents/($RUNNER_WORKFLOW)?ref=($pr.merge_commit_sha)").sha
       let failures = adoption-failures $pr $state.ops_head [[runner.yml $blob $state.ops_pin_blob]]
       if ($failures | is-not-empty) { error make {msg: (["not adopting the merge of ops #" + ($state.ops_pr | into string) + ":"] ++ ($failures | each {|f| $"  - ($f)" }) | str join "\n")} }
+      # One parent, and exactly one commit ahead of the pin's base: so that parent is the base.
+      squash-parent $OPS $pr.merge_commit_sha | ignore
+      verify-ops-commit $state $pr.merge_commit_sha
+      let trunk = ref-sha $OPS heads/trunk
+      if $trunk != $pr.merge_commit_sha { error make {msg: $"not adopting: ops trunk is ($trunk), not the merge ($pr.merge_commit_sha)"} }
       let note = merge-attribution $state.ops_merge_request $pr.merge_commit_sha
       print $note
-      $state = save-state ($state | merge {ops_review: $note})
-      $pr.merge_commit_sha
+      $state = save-state ($state | merge {ops_review: $note, ops_merge: $pr.merge_commit_sha})
     } else {
       verify-ops-pr $state | ignore
       let trunk = ref-sha $OPS heads/trunk
@@ -716,10 +737,8 @@ def merge-ops-step [] {
         if ($error.msg =~ '\(HTTP 4\d\d\)') { save-state ($sent | merge {ops_merge_request: failed}) | ignore }
         $error.raw
       }
-      $state = save-state ($sent | merge {ops_merge_request: done, ops_review: $gate.review})
-      $merged.sha
+      $state = save-state ($sent | merge {ops_merge_request: done, ops_review: $gate.review, ops_merge: $merged.sha})
     }
-    $state = save-state ($state | merge {ops_merge: $merge})
   }
   let trunk = ref-sha $OPS heads/trunk
   if $trunk != $state.ops_merge { error make {msg: $"ops trunk is ($trunk), not the pin merge ($state.ops_merge); the probe would test another commit"} }
@@ -921,14 +940,16 @@ def merge-mirror-step [deployed?: string] {
   if $state.mirror_merge == null {
     require-ops-pinned $state
     let pr = pull $CODE $state.mirror_pr
-    let merge = if $pr.merged {
-      require-mirrored $state $pr.merge_commit_sha
+    if $pr.merged {
+      # Every refusal comes before the first write: a refused adoption leaves the state as it was.
       let failures = adoption-failures $pr $state.mirror_head []
       if ($failures | is-not-empty) { error make {msg: (["not adopting the merge of #" + ($state.mirror_pr | into string) + ":"] ++ ($failures | each {|f| $"  - ($f)" }) | str join "\n")} }
+      verify-mirror-commit $state (squash-parent $CODE $pr.merge_commit_sha) $pr.merge_commit_sha
+      let trunk = ref-sha $CODE heads/trunk
+      if not (contains $CODE $pr.merge_commit_sha $trunk) { error make {msg: $"not adopting: trunk ($trunk) does not contain the merge ($pr.merge_commit_sha)"} }
       let note = merge-attribution $state.mirror_merge_request $pr.merge_commit_sha
       print $note
-      $state = save-state ($state | merge {mirror_review: $note})
-      $pr.merge_commit_sha
+      $state = save-state ($state | merge {mirror_review: $note, mirror_merge: $pr.merge_commit_sha})
     } else {
       verify-mirror-pr $state | ignore
       if (ci-check $CODE $state.mirror_head) == null { error make {msg: $"ci has not finished on ($state.mirror_head)"} }
@@ -940,15 +961,11 @@ def merge-mirror-step [deployed?: string] {
         if ($error.msg =~ '\(HTTP 4\d\d\)') { save-state ($sent | merge {mirror_merge_request: failed}) | ignore }
         $error.raw
       }
-      $state = save-state ($sent | merge {mirror_merge_request: done, mirror_review: $gate.review})
-      $merged.sha
+      $state = save-state ($sent | merge {mirror_merge_request: done, mirror_review: $gate.review, mirror_merge: $merged.sha})
     }
-    $state = save-state ($state | merge {mirror_merge: $merge})
   }
   let merge = $state.mirror_merge
-  let parents = (api $"repos/($CODE)/git/commits/($merge)").parents | get sha
-  if ($parents | length) != 1 { error make {msg: $"($merge) is not a squash merge"} }
-  verify-mirror-commit $state $parents.0 $merge
+  verify-mirror-commit $state (squash-parent $CODE $merge) $merge
   let current = ref-sha $CODE heads/trunk
   let target = $deployed | default $merge
   if $current != $target {
@@ -1039,15 +1056,23 @@ def reset-step [step?: string] {
 
 def lock-path [] { $"(state-path).lock" }
 
+# Why a step cannot run. A holder on this host whose process is gone looks stale, but only an
+# explicit unlock removes it: the pid may have been reused, or the holder may run elsewhere.
+def lock-held [path: string] {
+  let text = if ($path | path exists) { open --raw $path | decode utf-8 } else { "unreadable" }
+  let holder = try { $text | from json } catch { {} }
+  let stale = ($holder.host? == (sys host | get hostname) and ($holder.pid? | describe) == "int"
+    and (ps | where pid == $holder.pid | is-empty))
+  let hint = if $stale { $"; it looks stale: process ($holder.pid) no longer runs on this host" } else { "" }
+  $"another rollout step holds ($path): ($text)($hint); wait for it, or if none runs any more: mise run rollout -- unlock"
+}
+
 # One step at a time per clone. Node creates the lock exclusively ('wx'), which Nu cannot.
 def with-lock [command: string, body: closure] {
   let path = lock-path
-  let holder = {pid: $nu.pid, command: $command, since: (date now | date to-timezone UTC | format date "%Y-%m-%dT%H:%M:%SZ")} | to json --raw
+  let holder = {pid: $nu.pid, host: (sys host | get hostname), command: $command, since: (date now | date to-timezone UTC | format date "%Y-%m-%dT%H:%M:%SZ")} | to json --raw
   let created = ^node -e "require('node:fs').writeFileSync(process.argv[1], process.argv[2], {flag: 'wx'})" $path $holder | complete
-  if $created.exit_code != 0 {
-    let current = if ($path | path exists) { open --raw $path | decode utf-8 } else { "unreadable" }
-    error make {msg: $"another rollout step holds ($path): ($current); wait for it, or if none runs any more, delete that file or use `mise run rollout -- reset --force`"}
-  }
+  if $created.exit_code != 0 { error make {msg: (lock-held $path)} }
   # Nu has no finally: release on both paths, then rethrow. An interrupted process leaves the lock.
   let failure = try { do $body; null } catch {|error| $error }
   rm --force $path
@@ -1075,19 +1100,19 @@ def "main merge-mirror" [
 
 def "main reset" [
   --step: string # only `mirror`: forget an unmerged mirror commit and pull request, keep everything before it
-  --force # remove a lock left by an interrupted step first
-] {
-  if (lock-path | path exists) {
-    if not $force { error make {msg: $"a rollout step holds (lock-path): (open --raw (lock-path) | decode utf-8); reset refuses unless --force"} }
-    rm --force (lock-path)
-    print $"removed lock (lock-path)"
-  }
-  with-lock reset {|| reset-step $step }
+] { with-lock reset {|| reset-step $step } }
+
+# Removes a lock an interrupted step left behind, and nothing else.
+def "main unlock" [] {
+  let path = lock-path
+  if not ($path | path exists) { print $"no lock at ($path)"; return }
+  print $"removing ($path), held by (open --raw $path | decode utf-8)"
+  rm --force $path
 }
 
 # Roll a runner change out: release, ops pin, probe, mirror. `status` shows where a rollout is.
 def main [] {
-  print "usage: mise run rollout -- <release '<summary>'|pin-ops|merge-ops|probe|mirror|merge-mirror [--trunk <sha>]|status|reset [--step mirror] [--force]>"
+  print "usage: mise run rollout -- <release '<summary>'|pin-ops|merge-ops|probe|mirror|merge-mirror [--trunk <sha>]|status|reset [--step mirror]|unlock>"
   print "Steps run in that order, resume when rerun, and stop for review after pin-ops and mirror."
   print $"state: (state-path)"
   resume-hint (next-step (load-state))
