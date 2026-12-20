@@ -11,9 +11,9 @@ def sha [name: string] { $name | hash sha256 | str substring 0..39 }
 
 # Codex's summary comment. It reviews once when a pull request opens, so its security review can
 # name an older commit than the head.
-def codex-comment [head: string, status: string, --findings, --security-on: string, --typename: string = "Bot"] {
+def codex-comment [head: string, status: string, --findings, --security-findings, --security-on: string, --typename: string = "Bot"] {
   let review = {commit_sha: $head, has_any_findings: $findings, has_unresolved_findings: ($findings or $status != "completed"), status: $status}
-  let security = $review | merge {commit_sha: ($security_on | default $head), has_any_findings: null, has_unresolved_findings: (if $findings { true } else { null })}
+  let security = $review | merge {commit_sha: ($security_on | default $head), has_any_findings: null, has_unresolved_findings: (if $findings or $security_findings { true } else { null })}
   let state = {code_review: $review, security_review: $security}
   {author: {login: "chatgpt-codex-connector", __typename: $typename}, body: $"<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 ($state | to json --raw) -->\nsummary"}
 }
@@ -53,6 +53,7 @@ def pure-checks [root: string] {
   assert (not (codex-review [((codex-comment $head completed) | merge {author: {login: mallory, __typename: Bot}})] $head).passed)
   assert (not (codex-review [(codex-comment $head completed --typename User)] $head).passed) "a user named like the bot"
   assert (not (codex-review [(codex-comment $head completed --security-on (sha first-commit))] $head).passed)
+  assert (not (codex-review [(codex-comment $head completed --security-findings)] $head).passed) "security findings with a clean code review"
   assert (not (codex-review [] $head).passed)
 
   let clean = {
@@ -182,6 +183,17 @@ def hand [method: string, path: string, body: record] {
 }
 def new-commit [repo: string, parent: string] { (hand POST mock/commit {repo: $repo, parent: $parent}).sha }
 def move-trunk [repo: string, parent?: string] { (hand POST mock/move-trunk {repo: $repo, parent: $parent}).sha }
+# Rewrites one file of a commit in place, as if a merge had produced other bytes.
+def change-commit-file [repo: string, commit: string, path: string, content: string] {
+  change-world {|w|
+    let r = repo-of $w $repo
+    let c = $r.commits | transpose key value | where key == $commit | get 0.value
+    let base64 = $content | encode base64
+    let id = $base64 | hash sha256 | str substring 0..39
+    let changed = $c | merge {files: ($c.files | merge {($path): $id})}
+    with-repo ($w | merge {blobs: ($w.blobs | merge {($id): $base64})}) $repo ($r | merge {commits: ($r.commits | merge {($commit): $changed})})
+  }
+}
 def hand-merge [repo: string, number: int, head: string] {
   hand PUT $"repos/($repo)/pulls/($number)/merge" {merge_method: squash, sha: $head} | ignore
 }
@@ -459,6 +471,12 @@ def state-machine [root: string] {
   set-ref $OPS heads/pin/runner-v38 $pushed
   hand-merge $OPS $pr $pushed
   refuses $"head at merge was ($pushed)" merge-ops
+  assert equal [(state).ops_merge (state).ops_review] [null null] "a refused merge was adopted"
+  restore $gated
+  hand-merge $OPS $pr $head
+  change-commit-file $OPS (ref-of $OPS heads/trunk) ".github/workflows/runner.yml" "other bytes\n"
+  refuses $"runner.yml at the merge is" merge-ops
+  assert equal [(state).ops_merge (state).ops_review] [null null] "a refused merge was adopted"
   restore $gated
   change-pull $OPS $pr {|p| $p | merge {comments: [(codex-comment $head failed)]} }
   hand-merge $OPS $pr $head
@@ -574,6 +592,28 @@ def state-machine [root: string] {
   # Mirror merge: Codex review on the exact head, then deploy, health and image checks.
   let mirror_pr = $mirrored.mirror_pr
   refuses "no Codex review summary" merge-mirror
+  # Mirror merges by hand: adopted only with the recorded head and byte-identical mirrored files.
+  let unmerged = snapshot
+  let pushed = new-commit $CODE $mirrored.mirror_head
+  set-ref $CODE heads/ops/runner-v38 $pushed
+  hand-merge $CODE $mirror_pr $pushed
+  refuses $"head at merge was ($pushed)" merge-mirror
+  assert equal [(state).mirror_merge (state).mirror_review] [null null] "a refused merge was adopted"
+  restore $unmerged
+  hand-merge $CODE $mirror_pr $mirrored.mirror_head
+  change-commit-file $CODE (ref-of $CODE heads/trunk) ops/runner.yml "other bytes\n"
+  refuses "is not byte-identical to live ops" merge-mirror
+  assert equal [(state).mirror_merge (state).mirror_review] [null null] "a refused merge was adopted"
+  restore $unmerged
+  change-pull $CODE $mirror_pr {|p| $p | merge {comments: [(codex-comment $mirrored.mirror_head failed)]} }
+  hand-merge $CODE $mirror_pr $mirrored.mirror_head
+  let by_hand = ref-of $CODE heads/trunk
+  let out = succeeds merge-mirror
+  assert ($out | str contains $"merged outside the tool at ($by_hand); Codex gate not applied by this tool")
+  assert ($out | str contains "rollout of v38 complete")
+  assert equal [(state).done (state).mirror_merge (state).mirror_review (state).deploy_trunk] [true $by_hand $"merged outside the tool at ($by_hand); Codex gate not applied by this tool" $by_hand]
+  assert equal (writes | where method == PUT and path =~ $"pulls/($mirror_pr)/merge$" | length) 1 "only the hand merge"
+  restore $unmerged
   change-pull $CODE $mirror_pr {|p| $p | merge {comments: [(codex-comment $mirrored.mirror_head completed)]} }
   set-variable (sha someone-else)
   refuses "production CREDENTIAL_WORKFLOW_SHA is" merge-mirror

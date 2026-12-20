@@ -134,6 +134,8 @@ export def codex-review [comments: list, head: string] {
   if $state == null { return {passed: false, why: "unreadable Codex review state"} }
   let code = $state.code_review? | default {}
   let security = $state.security_review? | default {}
+  # Clean completed reviews on #134 and #136 report the security review's findings as null, not
+  # false; only a review with findings reports true. So code review must say false, security not true.
   let passed = (
     $code.commit_sha? == $head and $code.status? == "completed" and $code.has_unresolved_findings? == false
     and $security.commit_sha? == $head and $security.status? == "completed" and $security.has_unresolved_findings? != true
