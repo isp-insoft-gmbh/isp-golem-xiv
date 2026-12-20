@@ -251,7 +251,7 @@ def handle-repo [world: record, name: string, method: string, rest: string, quer
   }
   if $rest == "pulls" and $method == POST {
     let number = ($repo.pulls | length) + 100
-    let pr = {number: $number, state: OPEN, merged: false, merge_commit_sha: null, head_ref: $body.head, head_sha: (lookup $repo.refs $"heads/($body.head)"), base_ref: $body.base, merge_state: CLEAN, threads: 0, reviews: [], comments: []}
+    let pr = {number: $number, state: OPEN, merged: false, merge_commit_sha: null, head_ref: $body.head, head_sha: (lookup $repo.refs $"heads/($body.head)"), base_ref: $body.base, merge_state: CLEAN, threads: [], reviews: []}
     return (ok (with-repo $world $name ($repo | merge {pulls: ($repo.pulls ++ [$pr])})) (pull-rest $repo $pr))
   }
   if (do $match '^pulls/(?<n>\d+)/merge$') != null {
@@ -339,11 +339,15 @@ def handle-graphql [world: record, fields: record] {
   let repo = repo $world $name
   let pr = $repo.pulls | where number == ($fields.number | into int) | get 0
   let rest = pull-rest $repo $pr
+  # Like GitHub: the first page of 100 with the total count, and only the review states the
+  # query asks for.
+  let page = {|nodes| {totalCount: ($nodes | length), nodes: ($nodes | first 100)} }
+  let decisive = $fields.query | str contains "reviews(first: 100, states: [APPROVED, CHANGES_REQUESTED, DISMISSED])"
+  let reviews = if $decisive { $pr.reviews | where state in [APPROVED CHANGES_REQUESTED DISMISSED] } else { $pr.reviews }
   ok $world {data: {repository: {pullRequest: {
     state: $pr.state, headRefOid: $rest.head.sha, baseRefName: $pr.base_ref, mergeStateStatus: $pr.merge_state
-    reviewThreads: {totalCount: $pr.threads}
-    reviews: {totalCount: ($pr.reviews | length), nodes: $pr.reviews}
-    comments: {totalCount: ($pr.comments | length), nodes: $pr.comments}
+    reviewThreads: (do $page $pr.threads)
+    reviews: (do $page $reviews)
   }}}}
 }
 

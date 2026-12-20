@@ -15,7 +15,6 @@ const HEALTH = "https://isp-golem-xiv.isp-insoft-gmbh.workers.dev/health"
 const RUNNER_WORKFLOW = ".github/workflows/runner.yml"
 const CREDENTIAL_WORKFLOW = ".github/workflows/credential-runner.yml"
 const AGENT = "isp-golem-xiv agent"
-const CODEX_BOT = "chatgpt-codex-connector"
 # The probe job ignores both inputs, which the workflow requires; these match earlier manual probes.
 const PROBE_INPUTS = {repo: "isp-insoft-gmbh/isp-golem-xiv", golem: "identity-probe"}
 # Live ops file and its byte-for-byte mirror in this repository.
@@ -143,63 +142,55 @@ export def pin-changes [path: string, before: string, after: string] {
   ] | where {|check| $check.0 } | each {|check| $check.1 }
 }
 
-def bot-login [login] { $login | default "" | str replace --regex '\[bot\]$' "" }
-
-# Whether Codex completed code and security review of exactly `head` without unresolved findings.
-export def codex-review [comments: list, head: string] {
-  let states = $comments
-    | where {|c| (bot-login $c.author?.login?) == $CODEX_BOT and $c.author?.__typename? == "Bot" }
-    | each {|c| $c.body | parse --regex 'codex-review-state:v1 (?<state>\{.*\}) -->' | get -o 0.state }
-    | compact
-  if ($states | is-empty) { return {passed: false, why: "no Codex review summary"} }
-  let state = try { $states | last | from json } catch { null }
-  if $state == null { return {passed: false, why: "unreadable Codex review state"} }
-  let code = $state.code_review? | default {}
-  let security = $state.security_review? | default {}
-  # Clean completed reviews on #134 and #136 report the security review's findings as null, not
-  # false; only a review with findings reports true. So code review must say false, security not true.
-  let passed = (
-    $code.commit_sha? == $head and $code.status? == "completed" and $code.has_unresolved_findings? == false
-    and $security.commit_sha? == $head and $security.status? == "completed" and $security.has_unresolved_findings? != true
-  )
-  {passed: $passed, why: $"Codex code review ($code.status? | default unknown) on ($code.commit_sha? | default none), security review ($security.status? | default unknown) on ($security.commit_sha? | default none)"}
+# Reviewers whose latest decision requests changes, as "<login> on <commit>". Per author, only
+# APPROVED, CHANGES_REQUESTED and DISMISSED decide: COMMENTED and PENDING reviews change nothing,
+# and GitHub turns a dismissed review itself into DISMISSED, which clears that author's request.
+# Reviews of deleted accounts have no author; each stands alone, so one never clears another.
+export def changes-requested [reviews: list] {
+  $reviews
+  | enumerate
+  | where item.state in [APPROVED CHANGES_REQUESTED DISMISSED]
+  | each {|r|
+    let login = $r.item.author?.login?
+    $r.item | merge {login: ($login | default ghost), key: ($login | default $"ghost #($r.index)"), at: ($r.item.submittedAt? | default "")}
+  }
+  | sort-by at
+  | group-by key
+  | values
+  | each {|decisions| $decisions | last }
+  | where state == CHANGES_REQUESTED
+  | each {|r| $"($r.login) on ($r.commit?.oid? | default unknown)" }
 }
 
-# The merge gate. `pr` is the GraphQL pull request. Without a completed clean Codex review of
-# exactly `head` the tool never merges; a merge done by hand is adopted by `adoption-failures`.
-export def review-gate [pr: record, head: string, operator: string] {
+# The merge gate, which defers to GitHub's rules and assumes no particular reviewer. `pr` is the
+# GraphQL pull request. A CLEAN merge state reflects whatever branch protection requires; the ops
+# repository has none, so there green ci alone makes it CLEAN. Beyond that no review thread may
+# be unresolved and no reviewer's latest decision may request changes. Comments and other reviews
+# from any person or bot never block, and no review is required: the person running the step
+# decides when to resume. A merge done by hand is adopted by `adoption-failures`.
+export def review-gate [pr: record, head: string] {
   mut failures = []
   if $pr.state != "OPEN" { $failures ++= [$"pull request is ($pr.state), not open"] }
   if $pr.mergeStateStatus != "CLEAN" { $failures ++= [$"merge state is ($pr.mergeStateStatus), not CLEAN"] }
   if $pr.headRefOid != $head { $failures ++= [$"head moved to ($pr.headRefOid), reviewed ($head)"] }
   if $pr.baseRefName != "trunk" { $failures ++= [$"base is ($pr.baseRefName), not trunk"] }
-  if $pr.reviewThreads.totalCount != 0 { $failures ++= [$"($pr.reviewThreads.totalCount) review threads; read them and resolve the change by hand"] }
-  if $pr.reviews.totalCount > ($pr.reviews.nodes | length) or $pr.comments.totalCount > ($pr.comments.nodes | length) {
-    $failures ++= ["too many reviews or comments to check"]
+  if $pr.reviewThreads.totalCount > ($pr.reviewThreads.nodes | length) or $pr.reviews.totalCount > ($pr.reviews.nodes | length) {
+    $failures ++= ["too many reviews or review threads to check"]
   }
-  for review in ($pr.reviews.nodes | where state != "APPROVED") {
-    $failures ++= [$"unexpected ($review.state) review by ($review.author?.login? | default ghost)"]
+  for thread in ($pr.reviewThreads.nodes | where isResolved != true) {
+    $failures ++= [$"unresolved review thread by ($thread.comments?.nodes?.0?.author?.login? | default ghost) on ($thread.path? | default unknown)"]
   }
-  let expected = [$CODEX_BOT $operator]
-  for comment in ($pr.comments.nodes | where {|c| (bot-login $c.author?.login?) not-in $expected }) {
-    $failures ++= [$"unexpected comment by ($comment.author?.login? | default ghost); read it"]
-  }
-  let codex = codex-review $pr.comments.nodes $head
-  if not $codex.passed {
-    $failures ++= [$"($codex.why); without that review only a merge by hand is possible, which the step then adopts"]
-  }
-  {failures: $failures, review: (if $codex.passed { "Codex review" } else { null })}
+  for reviewer in (changes-requested $pr.reviews.nodes) { $failures ++= [$"changes requested by ($reviewer)"] }
+  {failures: $failures, review: (if ($failures | is-empty) { "the tool's gate" } else { null })}
 }
-
-const OUTSIDE = "Codex gate not applied by this tool"
 
 # How an adopted merge came about. Only a merge request this tool sent, after its gate passed,
 # and whose answer it never recorded is ambiguous: it may have merged, or a person may have.
 export def merge-attribution [request, merge: string] {
   if $request == "sent" {
-    $"merged at ($merge) after the Codex gate passed; this tool sent the merge request but did not record its outcome, so a person may also have merged it by hand"
+    $"merged at ($merge) after the tool's gate passed; this tool sent the merge request but did not record its outcome, so a person may also have merged it by hand"
   } else {
-    $"merged outside the tool at ($merge); ($OUTSIDE)"
+    $"merged by hand at ($merge); the tool's gate was not applied"
   }
 }
 
@@ -347,17 +338,17 @@ def author [] {
   {name: $AGENT, email: (if ($email | is-empty) { $"($user.id)+($user.login)@users.noreply.github.com" } else { $email })}
 }
 
-def operator [] { (api user).login }
-
 def credential-pin [] {
   api-or-null $"repos/($CODE)/environments/production/variables/CREDENTIAL_WORKFLOW_SHA" | get -o value
 }
 
 def pull [repo: string, number: int] { api $"repos/($repo)/pulls/($number)" }
 
+# Only decisive reviews are listed: COMMENTED ones never block, so however many a bot leaves they
+# must not fill the page whose overflow `review-gate` refuses.
 def pull-facts [repo: string, number: int] {
   let name = $repo | split row "/"
-  let query = 'query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { state headRefOid baseRefName mergeStateStatus reviewThreads(first: 1) { totalCount } reviews(first: 100) { totalCount nodes { author { login } state } } comments(first: 100) { totalCount nodes { author { login __typename } body } } } } }'
+  let query = 'query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { state headRefOid baseRefName mergeStateStatus reviewThreads(first: 100) { totalCount nodes { isResolved path comments(first: 1) { nodes { author { login } } } } } reviews(first: 100, states: [APPROVED, CHANGES_REQUESTED, DISMISSED]) { totalCount nodes { author { login } state submittedAt commit { oid } } } } } }'
   let facts = {||
     gh api graphql -f $"query=($query)" -f $"owner=($name.0)" -f $"name=($name.1)" -F $"number=($number)" | from json | get data.repository.pullRequest
   }
@@ -554,11 +545,10 @@ def review-stop [what: string, url: string, head: string, step: string] {
   print ""
   print $"REVIEW POINT: ($what)"
   print $"  ($url) at ($head)"
-  print "  Read every comment, review and thread; the gate refuses any thread, any review other than an approval and any comment not by Codex or you."
-  print "  The gate also requires a CLEAN merge state, green ci on this exact head and a completed Codex review of it without unresolved findings."
+  print "  Read every comment, review and thread; the gate refuses an unresolved review thread and a reviewer whose latest review requests changes."
+  print "  It also requires a CLEAN merge state and green ci on this exact head, but no review: resuming is your decision."
   print $"  Resume after review: mise run rollout -- ($step)"
-  print "  Codex reviews only when the pull request opens; if it cannot review this head, merge by hand (squash, head unchanged)"
-  print $"  and rerun the same command: it adopts that merge, recording that the tool did not apply the Codex gate."
+  print "  Or merge by hand (squash, head unchanged) and rerun the same command: it adopts that merge, recording that the tool's gate was not applied."
 }
 
 # --- release ------------------------------------------------------------------------------------
@@ -738,7 +728,7 @@ def gate-merge [state: record, side: string, repo: string, ready: closure, conte
   }
   do $ready $pr
   if (ci-check $repo $head) == null { error make {msg: $"ci has not finished on ($head)"} }
-  let gate = review-gate (pull-facts $repo $number) $head (operator)
+  let gate = review-gate (pull-facts $repo $number) $head
   refuse $"($side) merge gate refused:" $gate.failures
   # Intent before the request, outcome after it: a lost answer stays distinguishable.
   let sent = save-state ($state | merge {($"($side)_merge_request"): sent})
