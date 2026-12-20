@@ -350,14 +350,17 @@ A runner change reaches golems through `mise run rollout -- <step>`, one step at
    If `trunk` moved past the merge, the step refuses; after checking what moved it, `merge-mirror --trunk <current trunk>` requires that commit to be the current `trunk` and to contain the merge, and runs the same deploy, pin line, `/health` and image checks on it instead.
 7. The next golem run must log `golem image: loaded from cache`.
 
-The gate requires an open pull request in a `CLEAN` merge state, `ci` green on the exact head, no review threads, no reviews other than approvals and no comments other than Codex's or the operator's.
-It also requires the Codex bot to have completed code and security review of that exact head without unresolved findings; the tool never merges without that review.
-Codex reviews a pull request only once, when it opens, so its security review names the first commit: any later push leaves the gate unpassable and the merge manual.
-When Codex cannot review, Oliver decides on a merge by hand on GitHub, squashed and with the head unchanged; then rerun the step.
+The gate defers to GitHub's rules and expects no particular reviewer, person or bot.
+It requires an open pull request into `trunk` at exactly the recorded head, in a `CLEAN` merge state, which reflects whatever branch protection requires, and `ci` green on that head.
+Ops has no branch protection, so there `CLEAN` follows from green `ci` alone.
+Beyond that, no review thread may be unresolved, whoever started it, and no reviewer's latest review may request changes; commented and pending reviews decide nothing, and a dismissed one clears that reviewer's request.
+More threads or reviews than one page of 100 lists refuse.
+Comments, approvals and other reviews never block, and no review is required: resuming a step at a review point is the operator's decision.
+A merge by hand on GitHub, squashed and with the head unchanged, is the alternative; then rerun the step.
 It adopts that merge only into `trunk`, as one squash commit, with the head at merge equal to the head it recorded.
 For ops the merge must sit on the commit the pin was made on, carry the pinned `runner.yml` bytes and still be ops `trunk`; for the mirror its files must still be byte-identical to live ops and `trunk` must contain it.
 Every check runs before anything is recorded, so a refused adoption leaves the state as it was.
-It prints and records `merged outside the tool at <sha>; Codex gate not applied by this tool`, and every later check runs unchanged.
+It prints and records `merged by hand at <sha>; the tool's gate was not applied`, and every later check runs unchanged.
 If the tool sent its own merge request after the gate passed but never received the answer, it cannot tell that merge from one by hand and records exactly that instead.
 Read every comment and thread at the review points before resuming.
 
@@ -387,7 +390,7 @@ Renovate's ops configuration keeps both of these Mise pins out of its pull reque
 It also refuses moving the push paths of `agent-image.yml` away from `IMAGE_PATHS` in `tools/rollout.nu`, which decides when it waits for the agent image; change both by hand.
 It records the pull request only while it is open into `trunk`, its head contains ops `trunk`, production pins ops `trunk` and the mirror in `ops/` equals live ops.
 It refuses deleting, renaming or changing the mode or type of a mirrored file or of `credential-runner.yml`, which the rollout reads after the merge; such a structural change needs a hand-made mirror change outside `ops-change`.
-A head behind `trunk` must be brought up to date first, which ends what Codex reviewed.
+A head behind `trunk` must be brought up to date before the first run, which records that head.
 It then merges exactly that head through the gate above, or adopts a merge by hand: one squash commit onto the recorded ops `trunk`, with the head's tree, that is still ops `trunk`.
 It probes and pins production exactly as `probe` does.
 If the change touched a mirrored file, it commits those files byte for byte to `ops/`, opens the pull request, waits for `ci` and stops for review.

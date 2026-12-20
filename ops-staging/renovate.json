@@ -25,7 +25,7 @@
       "groupName": "ops pins",
       "groupSlug": "ops-pins",
       "prBodyNotes": [
-        "Merge only with `mise run rollout -- ops-change --pr <this pull request>` in isp-insoft-gmbh/isp-golem-xiv: it merges this exact head after a clean Codex review, or adopts a squash merge by hand, then probes the merged commit, rotates production `CREDENTIAL_WORKFLOW_SHA` and redeploys the router.",
+        "Merge only with `mise run rollout -- ops-change --pr <this pull request>` in isp-insoft-gmbh/isp-golem-xiv: it merges this exact head once no review thread is unresolved and no reviewer requests changes, or adopts a squash merge by hand, then probes the merged commit, rotates production `CREDENTIAL_WORKFLOW_SHA` and redeploys the router.",
         "A merge that skips it moves ops trunk away from the production pin and leaves credential runs unavailable until a reviewed pin update."
       ]
     }
