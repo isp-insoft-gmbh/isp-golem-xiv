@@ -5,6 +5,8 @@
 # Each step re-reads GitHub, checks exact SHAs and refuses on drift instead of repairing it.
 # Steps record their progress in one JSON state file, so rerunning a step resumes it without
 # repeating a completed write; the two review points stop and print the exact resume command.
+# `ops-change` carries a reviewed ops pull request that pins no runner through the same merge gate,
+# probe, production pin, mirror and deploy checks; it shares the state file and lock with them.
 
 const CODE = "isp-insoft-gmbh/isp-golem-xiv"
 const OPS = "isp-insoft-gmbh/isp-golem-xiv-ops"
@@ -12,7 +14,6 @@ const OWNER = "isp-insoft-gmbh"
 const HEALTH = "https://isp-golem-xiv.isp-insoft-gmbh.workers.dev/health"
 const RUNNER_WORKFLOW = ".github/workflows/runner.yml"
 const CREDENTIAL_WORKFLOW = ".github/workflows/credential-runner.yml"
-const REPAIR_TEST = "tools/repair-unbound-test.mjs"
 const AGENT = "isp-golem-xiv agent"
 const CODEX_BOT = "chatgpt-codex-connector"
 # The probe job ignores both inputs, which the workflow requires; these match earlier manual probes.
@@ -26,8 +27,12 @@ const MIRROR = [
   [".github/actionlint.yaml" "ops/actionlint.yaml"]
   ["mise.toml" "ops/mise.toml"]
 ]
+# The push paths of ops/agent-image.yml: no other ops trunk push starts the agent image build.
+export const IMAGE_PATHS = [".github/workflows/runner.yml" ".github/workflows/agent-image.yml"]
 const EMPTY = {
   version: 1
+  # `runner` for a runner rollout, `ops-change` for an ops change.
+  kind: runner
   summary: null
   source: null
   tag: null
@@ -43,6 +48,8 @@ const EMPTY = {
   ops_head: null
   ops_pin_blob: null
   ops_pr: null
+  # An ops change: the ops paths its pull request changes.
+  ops_files: null
   ops_ci: false
   ops_review: null
   ops_merge_request: null
@@ -61,6 +68,7 @@ const EMPTY = {
   mirror_merge_request: null
   mirror_merge: null
   deploy_run: null
+  deploy_attempt: null
   deploy_trunk: null
   image: null
   done: false
@@ -103,22 +111,36 @@ export def pin-runner [workflow: string, tag: string, sha256: string, mise: stri
   $pinned
 }
 
-# tools/repair-unbound-test.mjs reconstructs historical workflows from the live one, so it names
-# the current digest and Mise pin; swap them, each of which must occur exactly once.
-export def swap-repair-pins [text: string, old: record, new: record] {
-  mut swapped = $text
-  let pairs = [
-    [("          RUNNER_SHA256: " + $old.sha256 + "\\n'") ("          RUNNER_SHA256: " + $new.sha256 + "\\n'")]
-    [("const currentMiseLine = '          version: " + $old.mise + "\\n';") ("const currentMiseLine = '          version: " + $new.mise + "\\n';")]
-  ]
-  for pair in $pairs {
-    if $pair.0 == $pair.1 { continue }
-    if (($swapped | split row $pair.0 | length) - 1) != 1 {
-      error make {msg: $"($REPAIR_TEST) must contain exactly once: ($pair.0)"}
-    }
-    $swapped = $swapped | str replace $pair.0 $pair.1
-  }
-  $swapped
+# The push paths that start the agent-image workflow, from its one-line `paths: [...]`.
+export def image-paths [workflow: string] {
+  $workflow | parse --regex '(?m)^    paths: \[(?<paths>[^\]]+)\]$' | get paths | each {|paths| $paths | split row ", " } | flatten
+}
+
+# The Mise `version` inputs of the mise-action steps of a workflow that hands its installed Mise
+# to a pinned runner, as runner.yml and credential-runner.yml do with `--prepare "$(command -v
+# mise)"`: the runner's embedded image asserts that exact Mise. Null for any other workflow.
+export def host-mise [workflow: string] {
+  if not ($workflow | str contains '"$(command -v mise)"') { return null }
+  let jobs = $workflow | from yaml | default {} | get -o jobs | default {}
+  $jobs | values | each {|job| $job.steps? | default [] } | flatten
+    | where {|step| ($step.uses? | default "") starts-with "jdx/mise-action@" }
+    | each {|step| $step.with?.version? | default "" | into string }
+}
+
+# Why an ops change may not carry this change of `path`. Runner binary pins, and the host Mise
+# version a pinned runner's agent image asserts, change only with a verified release: through
+# `rollout release` for runner.yml, by hand for credential-runner.yml. Push paths of
+# agent-image.yml other than IMAGE_PATHS would leave this tool waiting for the wrong image runs
+# and fail its own test on the mirror.
+export def pin-changes [path: string, before: string, after: string] {
+  let binary = {|text| $text | lines | where {|line| $line =~ '^\s*RUNNER_(RELEASE_URL|RELEASE|SHA256):' } | each {|line| $line | str trim } }
+  let mise = (host-mise $before) != (host-mise $after)
+  let triggers = $path == ".github/workflows/agent-image.yml" and (image-paths $after) != $IMAGE_PATHS
+  [
+    [((do $binary $before) != (do $binary $after)) $"($path) changes a runner binary pin; pinning a runner is the job of `mise run rollout -- release`"]
+    [$mise $"($path) changes the host Mise version its pinned runner's image asserts; that is a runner or credential runner pin change, outside ops-change"]
+    [$triggers $"($path) changes its push paths away from IMAGE_PATHS in tools/rollout.nu; change both by hand, outside ops-change"]
+  ] | where {|check| $check.0 } | each {|check| $check.1 }
 }
 
 def bot-login [login] { $login | default "" | str replace --regex '\[bot\]$' "" }
@@ -241,6 +263,7 @@ export def image-verdict [job: record, log: string] {
 
 # The step that continues a rollout in this state.
 export def next-step [state] {
+  if $state != null and $state.kind? == "ops-change" and not $state.done { return "ops-change" }
   if $state == null or $state.done or $state.evidence == null { return "release" }
   if not $state.ops_ci { return "pin-ops" }
   if not $state.ops_merged_ci { return "merge-ops" }
@@ -345,12 +368,67 @@ def pull-facts [repo: string, number: int] {
   }
 }
 
-def compare-files [repo: string, base: string, head: string] {
+def tree-of [repo: string, commit: string] { (api $"repos/($repo)/git/commits/($commit)").tree.sha }
+
+# How many commits `head` is ahead of `base`, refusing unless it strictly descends from it. The
+# comparison's `files` list stops at 300 files, so it never decides what a change contains.
+def commits-ahead [repo: string, base: string, head: string] {
   let comparison = api $"repos/($repo)/compare/($base)...($head)"
   if $comparison.status != "ahead" or $comparison.behind_by != 0 {
     error make {msg: $"($repo) ($head) is not strictly ahead of ($base)"}
   }
-  {ahead: $comparison.ahead_by, files: ($comparison.files | get filename | sort)}
+  $comparison.ahead_by
+}
+
+# Every file, symlink and submodule of a commit as {path, mode, type, sha}, from its complete
+# recursive tree; a tree GitHub cannot list completely refuses.
+def tree-entries [repo: string, commit: string] {
+  let tree = api $"repos/($repo)/git/trees/(tree-of $repo $commit)?recursive=1"
+  if $tree.truncated? != false { error make {msg: $"GitHub cannot list the tree of ($repo)@($commit) completely; refusing to judge its changes"} }
+  $tree.tree | where type != tree | select path mode type sha
+}
+
+# Every path whose blob, mode or type differs between two lists of tree entries, with its blob on
+# each side (null where it is absent or not a blob).
+def changed-paths [before: list, after: list] {
+  let side = {|entries, key, blob|
+    $entries | each {|entry| {path: $entry.path, ($key): $"($entry.mode) ($entry.type) ($entry.sha)", ($blob): (if $entry.type == blob { $entry.sha })} }
+  }
+  do $side $before before before_blob | join --outer (do $side $after after after_blob) path
+    | where {|entry| $entry.before? != $entry.after? }
+    | each {|entry| {path: $entry.path, before: $entry.before_blob?, after: $entry.after_blob?} } | sort-by path
+}
+
+# What `head` changes on `base`, which it strictly descends from.
+def compare-files [repo: string, base: string, head: string] {
+  let files = changed-paths (tree-entries $repo $base) (tree-entries $repo $head) | get path
+  {ahead: (commits-ahead $repo $base $head), files: $files}
+}
+
+# The ops paths the rollout reads at the merged ops commit: each mirrored file, which the mirror
+# copies and every later step compares, and the credential workflow the identity probe dispatches.
+export def required-ops-paths [] { $MIRROR | get ops | append $CREDENTIAL_WORKFLOW }
+
+# Why an ops change from tree entries `before` to `after` would leave the rollout unable to finish
+# after its merge: a required path missing, deleted or renamed, or changing its mode or type.
+export def structure-failures [before: list, after: list] {
+  required-ops-paths | each {|path|
+    let old = $before | where path == $path | get -o 0
+    let new = $after | where path == $path | get -o 0
+    if $old == null {
+      $"($path) is missing on ops trunk"
+    } else if $new == null {
+      $"($path) is deleted or renamed"
+    } else if [$new.mode $new.type] != [$old.mode $old.type] {
+      $"($path) changes from ($old.type) ($old.mode) to ($new.type) ($new.mode)"
+    }
+  } | compact
+}
+
+# A blob's text; "" for a path absent on that side.
+def blob-text [repo: string, blob] {
+  if $blob == null { return "" }
+  (api $"repos/($repo)/git/blobs/($blob)").content | str replace --all "\n" "" | decode base64 | decode utf-8
 }
 
 # --- waiting ------------------------------------------------------------------------------------
@@ -375,7 +453,11 @@ def wait-for [what: string, timeout: duration, check: closure] {
 
 # The `ci` check GitHub Actions reports on exactly this commit.
 def ci-check [repo: string, sha: string] {
-  let checks = api $"repos/($repo)/commits/($sha)/check-runs?check_name=ci" | get check_runs | where {|c| $c.app?.slug? == "github-actions" }
+  let listed = api $"repos/($repo)/commits/($sha)/check-runs?check_name=ci&per_page=100"
+  # GitHub lists the latest check run per check suite by default, so this is normally one; an
+  # incomplete listing could still hide a failed one, so it refuses rather than judge part of it.
+  if $listed.total_count > ($listed.check_runs | length) { error make {msg: $"($repo)@($sha) has more ci check runs than one page lists; check them by hand"} }
+  let checks = $listed.check_runs | where {|c| $c.app?.slug? == "github-actions" }
   if ($checks | is-empty) or ($checks | any {|c| $c.status != "completed" }) { return null }
   let failed = $checks | where conclusion != "success"
   if ($failed | is-not-empty) { error make {msg: $"ci concluded ($failed.0.conclusion) on ($repo)@($sha)"} }
@@ -436,13 +518,18 @@ def save-state [state: record] {
 # Moves the state aside, or with --keep copies it, next to the live state file.
 def archive-state [state: record, reason: string, --keep] {
   let path = state-path
-  let archived = $path | str replace --regex '\.json$' $"-($state.tag | default untagged)-($reason)-(date now | format date '%Y%m%dT%H%M%S').json"
+  let label = if $state.kind == "ops-change" { $"ops-change-($state.ops_pr)" } else { $state.tag | default untagged }
+  let archived = $path | str replace --regex '\.json$' $"-($label)-($reason)-(date now | format date '%Y%m%dT%H%M%S').json"
   if $keep { cp $path $archived } else { mv $path $archived }
   print $"archived ($path) as ($archived)"
 }
 
 def require [step: string] {
   let state = load-state
+  if $state != null and $state.kind == "ops-change" {
+    if not $state.done { error make {msg: $"the ops change of #($state.ops_pr) is in progress; finish it first: mise run rollout -- ops-change"} }
+    error make {msg: $"the ops change of #($state.ops_pr) is done; `mise run rollout -- release '<summary>'` starts a runner rollout"}
+  }
   if $state != null and $state.done {
     if $step == "merge-mirror" { return $state }
     error make {msg: $"the rollout of ($state.tag) is done; `mise run rollout -- release '<summary>'` starts the next"}
@@ -627,6 +714,42 @@ def contains [repo: string, ancestor: string, commit: string] {
   $comparison.status == "ahead" and $comparison.behind_by == 0
 }
 
+# Stops with every failure listed under `title`, if there is any.
+def refuse [title: string, failures: list] {
+  if ($failures | is-not-empty) { error make {msg: ([$title] ++ ($failures | each {|f| $"  - ($f)" }) | str join "\n")} }
+}
+
+# Merges the `side` (ops or mirror) pull request of `state` at exactly its recorded head once the
+# review gate passes, or adopts a merge done by hand. `ready` refuses an open pull request the tool
+# must not merge now. A merge by hand is adopted only when the `content` rows ([what, actual,
+# expected] at the merge commit) match and `verify` accepts the merge commit. Every refusal comes
+# before the first write: a refused adoption leaves the state as it was.
+def gate-merge [state: record, side: string, repo: string, ready: closure, content: closure, verify: closure] {
+  let number = $state | get $"($side)_pr"
+  let head = $state | get $"($side)_head"
+  let pr = pull $repo $number
+  if $pr.merged {
+    let merge = $pr.merge_commit_sha
+    refuse $"not adopting the merge of ($repo)#($number):" (adoption-failures $pr $head (if $merge == null { [] } else { do $content $merge }))
+    do $verify $merge
+    let note = merge-attribution ($state | get $"($side)_merge_request") $merge
+    print $note
+    return (save-state ($state | merge {($"($side)_review"): $note, ($"($side)_merge"): $merge}))
+  }
+  do $ready $pr
+  if (ci-check $repo $head) == null { error make {msg: $"ci has not finished on ($head)"} }
+  let gate = review-gate (pull-facts $repo $number) $head (operator)
+  refuse $"($side) merge gate refused:" $gate.failures
+  # Intent before the request, outcome after it: a lost answer stays distinguishable.
+  let sent = save-state ($state | merge {($"($side)_merge_request"): sent})
+  let merged = try { send PUT $"repos/($repo)/pulls/($number)/merge" {merge_method: squash, sha: $head} } catch {|error|
+    # GitHub refused (4xx): nothing merged. Anything else may have merged: the request stays sent.
+    if ($error.msg =~ '\(HTTP 4\d\d\)') { save-state ($sent | merge {($"($side)_merge_request"): failed}) | ignore }
+    $error.raw
+  }
+  save-state ($sent | merge {($"($side)_merge_request"): done, ($"($side)_review"): $gate.review, ($"($side)_merge"): $merged.sha})
+}
+
 def verify-ops-commit [state: record, commit: string] {
   let changed = compare-files $OPS $state.ops_base $commit
   if $changed != {ahead: 1, files: [$RUNNER_WORKFLOW]} { error make {msg: $"ops ($commit) is not exactly one runner.yml commit on ($state.ops_base)"} }
@@ -706,40 +829,26 @@ def pin-ops-step [] {
   review-stop $"ops pin of ($state.tag)" $pr.html_url $state.ops_head merge-ops
 }
 
+# Merges the ops pin through the gate, or adopts a merge by hand carrying exactly the pinned bytes.
+def merge-ops [state: record] {
+  gate-merge $state ops $OPS {|_|
+    verify-ops-pr $state | ignore
+    let trunk = ref-sha $OPS heads/trunk
+    if $trunk != $state.ops_base { error make {msg: $"ops trunk moved from ($state.ops_base) to ($trunk); the pin no longer applies to it"} }
+  } {|merge|
+    [[runner.yml (api $"repos/($OPS)/contents/($RUNNER_WORKFLOW)?ref=($merge)").sha $state.ops_pin_blob]]
+  } {|merge|
+    # One parent, and exactly one commit ahead of the pin's base: so that parent is the base.
+    squash-parent $OPS $merge | ignore
+    verify-ops-commit $state $merge
+    let trunk = ref-sha $OPS heads/trunk
+    if $trunk != $merge { error make {msg: $"not adopting: ops trunk is ($trunk), not the merge ($merge)"} }
+  }
+}
+
 def merge-ops-step [] {
   mut state = require merge-ops
-  if $state.ops_merge == null {
-    let pr = pull $OPS $state.ops_pr
-    if $pr.merged {
-      # Every refusal comes before the first write: a refused adoption leaves the state as it was.
-      let blob = (api $"repos/($OPS)/contents/($RUNNER_WORKFLOW)?ref=($pr.merge_commit_sha)").sha
-      let failures = adoption-failures $pr $state.ops_head [[runner.yml $blob $state.ops_pin_blob]]
-      if ($failures | is-not-empty) { error make {msg: (["not adopting the merge of ops #" + ($state.ops_pr | into string) + ":"] ++ ($failures | each {|f| $"  - ($f)" }) | str join "\n")} }
-      # One parent, and exactly one commit ahead of the pin's base: so that parent is the base.
-      squash-parent $OPS $pr.merge_commit_sha | ignore
-      verify-ops-commit $state $pr.merge_commit_sha
-      let trunk = ref-sha $OPS heads/trunk
-      if $trunk != $pr.merge_commit_sha { error make {msg: $"not adopting: ops trunk is ($trunk), not the merge ($pr.merge_commit_sha)"} }
-      let note = merge-attribution $state.ops_merge_request $pr.merge_commit_sha
-      print $note
-      $state = save-state ($state | merge {ops_review: $note, ops_merge: $pr.merge_commit_sha})
-    } else {
-      verify-ops-pr $state | ignore
-      let trunk = ref-sha $OPS heads/trunk
-      if $trunk != $state.ops_base { error make {msg: $"ops trunk moved from ($state.ops_base) to ($trunk); the pin no longer applies to it"} }
-      if (ci-check $OPS $state.ops_head) == null { error make {msg: $"ci has not finished on ($state.ops_head)"} }
-      let gate = review-gate (pull-facts $OPS $state.ops_pr) $state.ops_head (operator)
-      if ($gate.failures | is-not-empty) { error make {msg: (["ops merge gate refused:"] ++ ($gate.failures | each {|f| $"  - ($f)" }) | str join "\n")} }
-      # Intent before the request, outcome after it: a lost answer stays distinguishable.
-      let sent = save-state ($state | merge {ops_merge_request: sent})
-      let merged = try { send PUT $"repos/($OPS)/pulls/($sent.ops_pr)/merge" {merge_method: squash, sha: $sent.ops_head} } catch {|error|
-        # GitHub refused (4xx): nothing merged. Anything else may have merged: the request stays sent.
-        if ($error.msg =~ '\(HTTP 4\d\d\)') { save-state ($sent | merge {ops_merge_request: failed}) | ignore }
-        $error.raw
-      }
-      $state = save-state ($sent | merge {ops_merge_request: done, ops_review: $gate.review, ops_merge: $merged.sha})
-    }
-  }
+  if $state.ops_merge == null { $state = merge-ops $state }
   let trunk = ref-sha $OPS heads/trunk
   if $trunk != $state.ops_merge { error make {msg: $"ops trunk is ($trunk), not the pin merge ($state.ops_merge); the probe would test another commit"} }
   verify-ops-commit $state $state.ops_merge
@@ -757,8 +866,16 @@ def merge-ops-step [] {
 # --- probe and production pin -------------------------------------------------------------------
 
 def probe-step [fresh: bool] {
-  mut state = require probe
+  let state = require probe
   if $state.production_pinned { print $"production already pins ($state.ops_merge)"; resume-hint mirror; return }
+  probe-ops $state $fresh | ignore
+  resume-hint mirror
+}
+
+# Dispatches the no-seat identity probe on the merged ops commit and, once it passed, moves
+# production CREDENTIAL_WORKFLOW_SHA from the pre-merge ops trunk to that commit.
+def probe-ops [start: record, fresh: bool] {
+  mut state = $start
   let trunk = ref-sha $OPS heads/trunk
   if $trunk != $state.ops_merge { error make {msg: $"ops trunk is ($trunk), not the pin merge ($state.ops_merge)"} }
   let pinned = credential-pin
@@ -801,7 +918,8 @@ def probe-step [fresh: bool] {
   }
   let failures = probe-verdict $run (jobs $OPS $run.id) $state.ops_merge $state.probe_delivery
   if ($failures | is-not-empty) {
-    error make {msg: (["identity probe refused; production pin unchanged:"] ++ ($failures | each {|f| $"  - ($f)" }) ++ ["after investigating, dispatch another with: mise run rollout -- probe --fresh"] | str join "\n")}
+    let step = if $state.kind == "ops-change" { "ops-change" } else { "probe" }
+    error make {msg: (["identity probe refused; production pin unchanged:"] ++ ($failures | each {|f| $"  - ($f)" }) ++ [$"after investigating, dispatch another with: mise run rollout -- ($step) --fresh"] | str join "\n")}
   }
   # GitHub has no compare-and-set for variables: recheck right before writing, verify after.
   let current = credential-pin
@@ -812,8 +930,8 @@ def probe-step [fresh: bool] {
   }
   if (credential-pin) != $state.ops_merge { error make {msg: "production CREDENTIAL_WORKFLOW_SHA did not take the new value"} }
   $state = save-state ($state | merge {production_pinned: true})
-  print $"probe ($run.id) passed on ($state.ops_merge); production CREDENTIAL_WORKFLOW_SHA now pins it, the mirror merge deploys it"
-  resume-hint mirror
+  print $"probe ($run.id) passed on ($state.ops_merge); production CREDENTIAL_WORKFLOW_SHA now pins it, the next Worker deploy activates it"
+  $state
 }
 
 # --- mirror -------------------------------------------------------------------------------------
@@ -834,13 +952,25 @@ def require-mirrored [state: record, commit: string] {
   }
 }
 
-def mirror-files [state: record] { [ops/runner.yml $REPAIR_TEST $state.evidence_name] | sort }
+# The mirror pairs whose live ops file an ops change touches.
+def changed-mirror [state: record] { $MIRROR | where {|pair| $pair.ops in $state.ops_files } }
+
+# The command that merges and checks the mirror of this state.
+def resume-step [state: record] { if $state.kind == "ops-change" { "ops-change" } else { "merge-mirror" } }
+
+# What the mirror commit changes: a rollout's runner pin and integrity record, or the mirrored
+# files an ops change touched.
+def mirror-files [state: record] {
+  if $state.kind == "ops-change" { changed-mirror $state | get code | sort } else { [ops/runner.yml $state.evidence_name] | sort }
+}
 
 def verify-mirror-commit [state: record, base: string, commit: string] {
   let changed = compare-files $CODE $base $commit
   if $changed != {ahead: 1, files: (mirror-files $state)} { error make {msg: $"($commit) is not exactly the mirror commit on ($base)"} }
   require-mirrored $state $commit
-  if (file $CODE $state.evidence_name $commit).text != $state.evidence { error make {msg: $"($state.evidence_name) at ($commit) is not the verified record"} }
+  if $state.kind == "runner" {
+    if (file $CODE $state.evidence_name $commit).text != $state.evidence { error make {msg: $"($state.evidence_name) at ($commit) is not the verified record"} }
+  }
 }
 
 def verify-mirror-pr [state: record] {
@@ -863,7 +993,6 @@ def mirror-commit [state: record, base: string] {
     error make {msg: "ops/runner.yml on trunk is not the pre-rollout live workflow"}
   }
   if (api-or-null $"repos/($CODE)/contents/($state.evidence_name)?ref=($base)") != null { error make {msg: $"($state.evidence_name) already exists on trunk"} }
-  let repair = swap-repair-pins (file $CODE $REPAIR_TEST $base).text $state.ops_previous {sha256: $state.sha256, mise: $state.mise}
   let blob = {|base64| (send POST $"repos/($CODE)/git/blobs" {content: $base64, encoding: base64}).sha }
   let runner = do $blob $live.base64
   if $runner != $live.sha { error make {msg: "GitHub stored different bytes for ops/runner.yml"} }
@@ -871,7 +1000,6 @@ def mirror-commit [state: record, base: string] {
     base_tree: (api $"repos/($CODE)/git/commits/($base)").tree.sha
     tree: [
       {path: ops/runner.yml, mode: "100644", type: blob, sha: $runner}
-      {path: $REPAIR_TEST, mode: "100644", type: blob, sha: (do $blob ($repair | encode base64))}
       {path: $state.evidence_name, mode: "100644", type: blob, sha: (do $blob ($state.evidence | encode base64))}
     ]
   }
@@ -885,16 +1013,29 @@ def mirror-commit [state: record, base: string] {
 }
 
 def mirror-step [] {
-  mut state = require mirror
+  let state = require mirror
   require-ops-pinned $state
+  open-mirror $state $"ops/runner-($state.tag)" $"Mirror the ($state.tag) runner pin and record release integrity" [
+    $"Mirror ops #($state.ops_pr) at ($state.ops_merge)."
+    $"Release verification: run ($state.release_run) on ($state.source); SHA-256 ($state.sha256)."
+    $"No-seat identity probe ($state.probe_run) succeeded on the exact ops merge commit with the credential job skipped."
+    "Production CREDENTIAL_WORKFLOW_SHA now points to that commit; trunk deployment activates it."
+    $"Ops pin merged after ($state.ops_review)."
+    ""
+    "Created by `mise run rollout -- mirror`."
+  ] $"mirror of ($state.tag)" merge-mirror {|base| mirror-commit $state $base }
+}
+
+# Makes the mirror `commit` on current trunk once, opens its pull request from `branch`, waits for
+# `ci` and stops for review; rerunning resumes without a second commit or pull request.
+def open-mirror [start: record, branch: string, title: string, body: list, what: string, resume: string, commit: closure] {
+  mut state = $start
   if $state.mirror_head == null {
-    let branch = $"ops/runner-($state.tag)"
     if (ref-sha-or-null $CODE $"heads/($branch)") != null or (live-pulls $CODE $branch | is-not-empty) {
       error make {msg: $"($branch) or an open pull request from it exists; close the pull request and delete the branch first"}
     }
     let base = ref-sha $CODE heads/trunk
-    let commit = mirror-commit $state $base
-    $state = save-state ($state | merge {mirror_base: $base, mirror_head: $commit, mirror_branch: $"ops/runner-($state.tag)"})
+    $state = save-state ($state | merge {mirror_base: $base, mirror_head: (do $commit $base), mirror_branch: $branch})
   }
   let branch = ref-sha-or-null $CODE $"heads/($state.mirror_branch)"
   if $branch == null and $state.mirror_pr == null {
@@ -905,20 +1046,7 @@ def mirror-step [] {
   if $state.mirror_pr == null {
     let existing = live-pulls $CODE $state.mirror_branch
     let pr = if ($existing | is-empty) {
-      send POST $"repos/($CODE)/pulls" {
-        title: $"Mirror the ($state.tag) runner pin and record release integrity"
-        head: $state.mirror_branch
-        base: trunk
-        body: ([
-          $"Mirror ops #($state.ops_pr) at ($state.ops_merge)."
-          $"Release verification: run ($state.release_run) on ($state.source); SHA-256 ($state.sha256)."
-          $"No-seat identity probe ($state.probe_run) succeeded on the exact ops merge commit with the credential job skipped."
-          "Production CREDENTIAL_WORKFLOW_SHA now points to that commit; trunk deployment activates it."
-          $"Ops pin merged after ($state.ops_review)."
-          ""
-          "Created by `mise run rollout -- mirror`."
-        ] | str join "\n")
-      }
+      send POST $"repos/($CODE)/pulls" {title: $title, head: $state.mirror_branch, base: trunk, body: ($body | str join "\n")}
     } else if ($existing | length) == 1 and $existing.0.state == "open" and $existing.0.head.sha == $state.mirror_head {
       $existing.0
     } else {
@@ -929,80 +1057,249 @@ def mirror-step [] {
   let pr = verify-mirror-pr $state
   wait-ci $CODE $state.mirror_head
   $state = save-state ($state | merge {mirror_ci: true})
-  review-stop $"mirror of ($state.tag)" $pr.html_url $state.mirror_head merge-mirror
+  review-stop $what $pr.html_url $state.mirror_head $resume
 }
 
 # Merges the mirror, then checks the deploy that carries it. When trunk moved past the merge,
 # `deployed` names the current trunk, which must contain the merge; its deploy is checked instead.
 def merge-mirror-step [deployed?: string] {
-  mut state = require merge-mirror
+  let state = require merge-mirror
   if $state.done { print-summary $state; return }
-  if $state.mirror_merge == null {
-    require-ops-pinned $state
-    let pr = pull $CODE $state.mirror_pr
-    if $pr.merged {
-      # Every refusal comes before the first write: a refused adoption leaves the state as it was.
-      let failures = adoption-failures $pr $state.mirror_head []
-      if ($failures | is-not-empty) { error make {msg: (["not adopting the merge of #" + ($state.mirror_pr | into string) + ":"] ++ ($failures | each {|f| $"  - ($f)" }) | str join "\n")} }
-      verify-mirror-commit $state (squash-parent $CODE $pr.merge_commit_sha) $pr.merge_commit_sha
-      let trunk = ref-sha $CODE heads/trunk
-      if not (contains $CODE $pr.merge_commit_sha $trunk) { error make {msg: $"not adopting: trunk ($trunk) does not contain the merge ($pr.merge_commit_sha)"} }
-      let note = merge-attribution $state.mirror_merge_request $pr.merge_commit_sha
-      print $note
-      $state = save-state ($state | merge {mirror_review: $note, mirror_merge: $pr.merge_commit_sha})
-    } else {
-      verify-mirror-pr $state | ignore
-      if (ci-check $CODE $state.mirror_head) == null { error make {msg: $"ci has not finished on ($state.mirror_head)"} }
-      let gate = review-gate (pull-facts $CODE $state.mirror_pr) $state.mirror_head (operator)
-      if ($gate.failures | is-not-empty) { error make {msg: (["mirror merge gate refused:"] ++ ($gate.failures | each {|f| $"  - ($f)" }) | str join "\n")} }
-      let sent = save-state ($state | merge {mirror_merge_request: sent})
-      let merged = try { send PUT $"repos/($CODE)/pulls/($sent.mirror_pr)/merge" {merge_method: squash, sha: $sent.mirror_head} } catch {|error|
-        # GitHub refused (4xx): nothing merged. Anything else may have merged: the request stays sent.
-        if ($error.msg =~ '\(HTTP 4\d\d\)') { save-state ($sent | merge {mirror_merge_request: failed}) | ignore }
-        $error.raw
-      }
-      $state = save-state ($sent | merge {mirror_merge_request: done, mirror_review: $gate.review, mirror_merge: $merged.sha})
-    }
+  print-summary (finish-mirror (merge-mirror $state) $deployed)
+}
+
+# Merges the mirror through the gate, or adopts a merge by hand whose mirrored files are
+# byte-identical to live ops and that trunk contains.
+def merge-mirror [state: record] {
+  if $state.mirror_merge != null { return $state }
+  require-ops-pinned $state
+  gate-merge $state mirror $CODE {|_| verify-mirror-pr $state | ignore } {|_| [] } {|merge|
+    verify-mirror-commit $state (squash-parent $CODE $merge) $merge
+    let trunk = ref-sha $CODE heads/trunk
+    if not (contains $CODE $merge $trunk) { error make {msg: $"not adopting: trunk ($trunk) does not contain the merge ($merge)"} }
   }
+}
+
+# Checks the deploy of the mirror merge, or of `deployed`, the current trunk containing it, then
+# finishes the rollout.
+def finish-mirror [state: record, deployed?: string] {
   let merge = $state.mirror_merge
   verify-mirror-commit $state (squash-parent $CODE $merge) $merge
   let current = ref-sha $CODE heads/trunk
   let target = $deployed | default $merge
   if $current != $target {
     if $deployed == null {
-      error make {msg: $"trunk moved past the mirror merge ($merge) to ($current); after checking what moved it: mise run rollout -- merge-mirror --trunk ($current)"}
+      error make {msg: $"trunk moved past the mirror merge ($merge) to ($current); after checking what moved it: mise run rollout -- (resume-step $state) --trunk ($current)"}
     }
     error make {msg: $"($deployed) is not the current trunk ($current)"}
   }
   if $target != $merge {
-    compare-files $CODE $merge $target | ignore
+    commits-ahead $CODE $merge $target | ignore
     print $"checking the deploy of trunk ($target), which contains the mirror merge ($merge)"
   }
   wait-workflow $CODE ci.yml $target 60min | ignore
-  let deploy = wait-workflow $CODE deploy.yml $target 60min
-  $state = save-state ($state | merge {deploy_run: $deploy.id, deploy_trunk: $target})
+  finish (check-deploy $state (wait-workflow $CODE deploy.yml $target 60min) $target)
+}
+
+# Checks that `deploy` deployed exactly trunk `target` with production CREDENTIAL_WORKFLOW_SHA
+# pinning the merged ops commit, and that /health reports `target`.
+def check-deploy [start: record, deploy: record, target: string] {
+  let state = save-state ($start | merge {deploy_run: $deploy.id, deploy_attempt: $deploy.run_attempt, deploy_trunk: $target})
   let deploy_jobs = jobs $CODE $deploy.id
   if ($deploy_jobs | where conclusion == "success" | get name | sort) != [deploy validate] { error make {msg: $"deploy run ($deploy.id) did not pass validate and deploy"} }
-  let failures = deploy-verdict (job-log $CODE ($deploy_jobs | where name == deploy | get 0.id)) $target $state.ops_merge
-  if ($failures | is-not-empty) { error make {msg: (["deploy check refused:"] ++ ($failures | each {|f| $"  - ($f)" }) | str join "\n")} }
+  refuse "deploy check refused:" (deploy-verdict (job-log $CODE ($deploy_jobs | where name == deploy | get 0.id)) $target $state.ops_merge)
   wait-for $"/health to report ($target)" 10min {|| if (health-version) == $target { true } else { null } } | ignore
-  let image_run = wait-workflow $OPS agent-image.yml $state.ops_merge 60min
-  let warm = jobs $OPS $image_run.id
-  if ($warm | length) != 1 { error make {msg: $"agent-image run ($image_run.id) has ($warm | length) jobs"} }
-  let image = image-verdict $warm.0 (job-log $OPS $warm.0.id)
-  $state = save-state ($state | merge {image: $image, done: true})
+  $state
+}
+
+# Waits for the agent-image run the ops merge started, if it started one, and marks the rollout done.
+def finish [state: record] {
+  let image = if $state.kind == "runner" or ($state.ops_files | any {|path| $path in $IMAGE_PATHS }) {
+    let image_run = wait-workflow $OPS agent-image.yml $state.ops_merge 60min
+    let warm = jobs $OPS $image_run.id
+    if ($warm | length) != 1 { error make {msg: $"agent-image run ($image_run.id) has ($warm | length) jobs"} }
+    image-verdict $warm.0 (job-log $OPS $warm.0.id)
+  } else {
+    "not rebuilt: the change touched neither runner.yml nor agent-image.yml"
+  }
+  save-state ($state | merge {image: $image, done: true})
+}
+
+# --- ops change ---------------------------------------------------------------------------------
+
+# Records a reviewed ops pull request for `ops-change`: open into trunk, its head containing ops
+# trunk, no runner pin changed, production pinning ops trunk and the mirror equal to live ops.
+# Every later step refuses drift from these exact commits.
+def start-ops-change [number: int] {
+  let pr = pull $OPS $number
+  if $pr.state != "open" or $pr.base.ref != "trunk" {
+    error make {msg: $"ops #($number) is ($pr.state) into ($pr.base.ref); ops-change takes an open pull request into trunk"}
+  }
+  let base = ref-sha $OPS heads/trunk
+  let head = $pr.head.sha
+  let pinned = credential-pin
+  if $pinned != $base {
+    error make {msg: $"production CREDENTIAL_WORKFLOW_SHA is ($pinned | default unset), not ops trunk ($base); the probe could not rotate it"}
+  }
+  require-mirror $base (ref-sha $CODE heads/trunk)
+  # Then the squash merge has exactly the head's tree, which a merge by hand must match.
+  if not (contains $OPS $base $head) {
+    error make {msg: $"ops #($number) at ($head) does not contain ops trunk ($base); bring the branch up to date with trunk first"}
+  }
+  let before = tree-entries $OPS $base
+  let after = tree-entries $OPS $head
+  let changes = changed-paths $before $after
+  let files = $changes | get path
+  if ($files | is-empty) { error make {msg: $"ops #($number) changes no file"} }
+  refuse $"ops #($number) changes files the rollout reads after the merge; such a structural change needs a hand-made mirror change outside ops-change:" (structure-failures $before $after)
+  refuse $"ops #($number) is not an ops change:" ($changes | each {|change| pin-changes $change.path (blob-text $OPS $change.before) (blob-text $OPS $change.after) } | flatten)
+  print $"ops change #($number) at ($head) on ops trunk ($base): ($files | str join ', ')"
+  save-state ($EMPTY | merge {kind: ops-change, ops_pr: $number, ops_base: $base, ops_head: $head, ops_files: $files})
+}
+
+# Merges the ops change through the gate, or adopts a merge by hand: a squash of exactly the
+# recorded head onto the recorded ops trunk, with the head's tree, that is still ops trunk.
+def merge-ops-change [state: record] {
+  gate-merge $state ops $OPS {|pr|
+    if $pr.head.sha != $state.ops_head or $pr.base.ref != "trunk" {
+      error make {msg: $"ops #($state.ops_pr) is at ($pr.head.sha) into ($pr.base.ref), recorded ($state.ops_head) into trunk"}
+    }
+    let trunk = ref-sha $OPS heads/trunk
+    if $trunk != $state.ops_base { error make {msg: $"ops trunk moved from ($state.ops_base) to ($trunk) since the change was recorded"} }
+    let pinned = credential-pin
+    if $pinned != $state.ops_base { error make {msg: $"production CREDENTIAL_WORKFLOW_SHA is ($pinned | default unset), not ops trunk ($state.ops_base)"} }
+  } {|merge| [[tree (tree-of $OPS $merge) (tree-of $OPS $state.ops_head)]] } {|merge|
+    let parent = squash-parent $OPS $merge
+    if $parent != $state.ops_base { error make {msg: $"not adopting: the merge ($merge) sits on ($parent), not ops trunk ($state.ops_base)"} }
+    let trunk = ref-sha $OPS heads/trunk
+    if $trunk != $merge { error make {msg: $"not adopting: ops trunk is ($trunk), not the merge ($merge)"} }
+    # With the tree check, the merge is exactly the head on exactly the base whose structure the
+    # start checked, so a deleted or renamed required file cannot be adopted either.
+  }
+}
+
+# One commit on `base` copying the mirrored files the ops change touched, byte for byte.
+def change-mirror-commit [state: record, base: string] {
+  # The mirror matched live ops when the change started; anything else changed it since.
+  require-mirror $state.ops_base $base
+  let entries = changed-mirror $state | each {|pair|
+    let live = file $OPS $pair.ops $state.ops_merge
+    let stored = (send POST $"repos/($CODE)/git/blobs" {content: $live.base64, encoding: base64}).sha
+    if $stored != $live.sha { error make {msg: $"GitHub stored different bytes for ($pair.code)"} }
+    {path: $pair.code, mode: "100644", type: blob, sha: $stored}
+  }
+  let tree = send POST $"repos/($CODE)/git/trees" {base_tree: (tree-of $CODE $base), tree: $entries}
+  (send POST $"repos/($CODE)/git/commits" {message: $"Mirror ops #($state.ops_pr)", tree: $tree.sha, parents: [$base], author: (author)}).sha
+}
+
+# Nothing mirrored changed, so no trunk push deploys the new production pin. Rerun the deploy run
+# of the current trunk instead: a rerun keeps its push event and commit, and its deploy job reads
+# the production variables anew (deploy runs 47459314936 and 47825693682 picked up a changed
+# CREDENTIAL_WORKFLOW_SHA on attempt 2). It skips a revision that is no longer trunk.
+# `deployed` names a later trunk whose own push deploy is checked instead.
+def redeploy [start: record, deployed?: string] {
+  mut state = $start
+  let trunk = ref-sha $CODE heads/trunk
+  if $deployed != null {
+    if $deployed != $trunk { error make {msg: $"($deployed) is not the current trunk ($trunk)"} }
+    wait-workflow $CODE ci.yml $trunk 60min | ignore
+    return (check-deploy $state (wait-workflow $CODE deploy.yml $trunk 60min) $trunk)
+  }
+  if $state.deploy_run == null {
+    require-deployed-trunk $trunk
+    let run = workflow-run $CODE deploy.yml $trunk
+    if ((date now) - ($run.created_at | into datetime)) > 29day {
+      error make {msg: $"deploy run ($run.id) of trunk ($trunk) is from ($run.created_at); GitHub reruns a run only within 30 days. Merge a trunk change, then: mise run rollout -- ops-change --trunk <new trunk>"}
+    }
+    # Recorded before the rerun: only an attempt from this one on is the rerun.
+    $state = save-state ($state | merge {deploy_trunk: $trunk, deploy_run: $run.id, deploy_attempt: ($run.run_attempt + 1)})
+  }
+  if $trunk != $state.deploy_trunk {
+    error make {msg: $"trunk moved from ($state.deploy_trunk) to ($trunk); after checking what moved it: mise run rollout -- ops-change --trunk ($trunk)"}
+  }
+  let run_id = $state.deploy_run
+  let attempt = $state.deploy_attempt
+  # A rerun request whose answer was lost may be sent again; that only deploys the same trunk again.
+  if (api $"repos/($CODE)/actions/runs/($run_id)").run_attempt < $attempt {
+    gh api --method POST $"repos/($CODE)/actions/runs/($run_id)/rerun" | ignore
+    print $"reran deploy run ($run_id) of trunk ($trunk) as attempt ($attempt), so the Worker reads the new production pin"
+  }
+  # Validation runs again before the deploy job.
+  let deploy = wait-for $"attempt ($attempt) of deploy run ($run_id)" 90min {||
+    let run = api $"repos/($CODE)/actions/runs/($run_id)"
+    if $run.run_attempt < $attempt or $run.status != "completed" { return null }
+    if $run.conclusion != "success" { error make {msg: $"deploy run ($run_id) attempt ($run.run_attempt) concluded ($run.conclusion)"} }
+    $run
+  }
+  check-deploy $state $deploy $trunk
+}
+
+def ops-change-step [fresh: bool, number?: int, deployed?: string] {
+  mut state = load-state
+  if $state != null and $state.kind == "ops-change" and $state.done and ($number == null or $number == $state.ops_pr) {
+    print-summary $state
+    return
+  }
+  if $state != null and $state.done {
+    archive-state $state done
+    $state = null
+  }
+  if $state != null and $state.kind != "ops-change" {
+    error make {msg: $"the rollout of ($state.tag | default 'an untagged release') is in progress; finish it, or check it and `mise run rollout -- reset`"}
+  }
+  if $state == null {
+    if $number == null { error make {msg: "start with the reviewed ops pull request: mise run rollout -- ops-change --pr <n>"} }
+    $state = start-ops-change $number
+  } else if $number != null and $number != $state.ops_pr {
+    error make {msg: $"the ops change of #($state.ops_pr) is in progress; finish it, or check it and `mise run rollout -- reset`"}
+  }
+  if $state.ops_merge == null { $state = merge-ops-change $state }
+  if not $state.ops_merged_ci {
+    let trunk = ref-sha $OPS heads/trunk
+    if $trunk != $state.ops_merge { error make {msg: $"ops trunk is ($trunk), not the merge ($state.ops_merge); the probe would test another commit"} }
+    wait-ci $OPS $state.ops_merge
+    $state = save-state ($state | merge {ops_merged_ci: true})
+    print $"ops #($state.ops_pr) merged at ($state.ops_merge) after ($state.ops_review)"
+  }
+  if not $state.production_pinned { $state = probe-ops $state $fresh }
+  require-ops-pinned $state
+  if (changed-mirror $state | is-empty) {
+    $state = finish (redeploy $state $deployed)
+  } else if not $state.mirror_ci {
+    let current = $state
+    open-mirror $state $"ops/change-($state.ops_pr)" $"Mirror ops #($state.ops_pr)" [
+      $"Mirror ops #($state.ops_pr) at ($state.ops_merge): (mirror-files $state | str join ', ')."
+      $"No-seat identity probe ($state.probe_run) succeeded on the exact ops merge commit with the credential job skipped."
+      "Production CREDENTIAL_WORKFLOW_SHA now points to that commit; trunk deployment activates it."
+      $"Ops change merged after ($state.ops_review)."
+      ""
+      "Created by `mise run rollout -- ops-change`."
+    ] $"mirror of ops #($state.ops_pr)" ops-change {|base| change-mirror-commit $current $base }
+    return
+  } else {
+    $state = finish-mirror (merge-mirror $state) $deployed
+  }
   print-summary $state
 }
 
 # --- reporting ----------------------------------------------------------------------------------
 
 def print-summary [state: record] {
-  print $"rollout of ($state.tag) complete"
-  print $"  release ($state.tag) from ($state.source), run ($state.release_run), SHA-256 ($state.sha256)"
+  if $state.kind == "ops-change" {
+    print $"ops change #($state.ops_pr) complete"
+    print $"  ops paths: ($state.ops_files | str join ', ')"
+  } else {
+    print $"rollout of ($state.tag) complete"
+    print $"  release ($state.tag) from ($state.source), run ($state.release_run), SHA-256 ($state.sha256)"
+  }
   print $"  ops ($OPS)#($state.ops_pr) merged at ($state.ops_merge) after ($state.ops_review)"
   print $"  identity probe ($state.probe_run) passed; production CREDENTIAL_WORKFLOW_SHA = ($state.ops_merge)"
-  print $"  mirror #($state.mirror_pr) merged at ($state.mirror_merge) after ($state.mirror_review)"
-  print $"  deploy ($state.deploy_run) of trunk ($state.deploy_trunk) pins ($state.ops_merge); /health matches"
+  if $state.mirror_merge != null {
+    print $"  mirror #($state.mirror_pr) merged at ($state.mirror_merge) after ($state.mirror_review)"
+  } else {
+    print "  nothing mirrored changed; the trunk deploy ran again to read the new pin"
+  }
+  print $"  deploy ($state.deploy_run) attempt ($state.deploy_attempt) of trunk ($state.deploy_trunk) pins ($state.ops_merge); /health matches"
   print $"  agent image: ($state.image)"
   print "The next golem run should log `golem image: loaded from cache`."
 }
@@ -1021,6 +1318,9 @@ def release-step [summary?: string] {
   if $state != null and $state.done {
     archive-state $state done
     $state = null
+  }
+  if $state != null and $state.kind == "ops-change" {
+    error make {msg: $"the ops change of #($state.ops_pr) is in progress; finish it first: mise run rollout -- ops-change"}
   }
   if $state == null {
     if ($summary | default "" | str trim | is-empty) or ($summary | str contains "\n") {
@@ -1049,7 +1349,8 @@ def reset-step [step?: string] {
   if $state.mirror_merge != null { error make {msg: $"the mirror is already merged at ($state.mirror_merge)"} }
   archive-state $state mirror-reset --keep
   save-state ($state | merge {mirror_base: null, mirror_head: null, mirror_branch: null, mirror_pr: null, mirror_ci: false, mirror_review: null, mirror_merge_request: null}) | ignore
-  print "mirror step reset; GitHub is unchanged. Close its pull request and delete its branch, then: mise run rollout -- mirror"
+  let next = if $state.kind == "ops-change" { "ops-change" } else { "mirror" }
+  print $"mirror step reset; GitHub is unchanged. Close its pull request and delete its branch, then: mise run rollout -- ($next)"
 }
 
 # --- lock and commands --------------------------------------------------------------------------
@@ -1098,6 +1399,14 @@ def "main merge-mirror" [
   --trunk: string # current trunk containing the mirror merge, when trunk moved past it
 ] { with-lock merge-mirror {|| merge-mirror-step $trunk } }
 
+# Carries a reviewed ops pull request that pins no runner: merge, probe, production pin, then the
+# mirror or a rerun of the trunk deploy. Rerun it to resume; it stops for review of the mirror.
+def "main ops-change" [
+  --pr: int # the reviewed ops pull request; required to start
+  --fresh # dispatch a new probe after a failed one
+  --trunk: string # current trunk whose deploy to check, when trunk moved past the one recorded
+] { with-lock ops-change {|| ops-change-step $fresh $pr $trunk } }
+
 def "main reset" [
   --step: string # only `mirror`: forget an unmerged mirror commit and pull request, keep everything before it
 ] { with-lock reset {|| reset-step $step } }
@@ -1112,8 +1421,9 @@ def "main unlock" [] {
 
 # Roll a runner change out: release, ops pin, probe, mirror. `status` shows where a rollout is.
 def main [] {
-  print "usage: mise run rollout -- <release '<summary>'|pin-ops|merge-ops|probe|mirror|merge-mirror [--trunk <sha>]|status|reset [--step mirror]|unlock>"
+  print "usage: mise run rollout -- <release '<summary>'|pin-ops|merge-ops|probe|mirror|merge-mirror [--trunk <sha>]|ops-change [--pr <n>] [--fresh] [--trunk <sha>]|status|reset [--step mirror]|unlock>"
   print "Steps run in that order, resume when rerun, and stop for review after pin-ops and mirror."
+  print "ops-change carries a reviewed ops pull request that pins no runner, and stops for review of its mirror."
   print $"state: (state-path)"
   resume-hint (next-step (load-state))
 }

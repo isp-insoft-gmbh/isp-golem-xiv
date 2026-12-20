@@ -343,7 +343,7 @@ A runner change reaches golems through `mise run rollout -- <step>`, one step at
    Only then does it change the `production` variable `CREDENTIAL_WORKFLOW_SHA` from the previous ops `trunk` commit to the merged one; any other current value refuses.
    GitHub has no compare-and-set for variables, so the value is read again right before and after the write.
 5. `mirror` commits live `runner.yml` to `ops/runner.yml` byte for byte, checked by equal Git blob IDs, while the other mirrored files must already be identical.
-   It swaps the digest, and the Mise pin if it changed, in `tools/repair-unbound-test.mjs` so historical workflows still reconstruct, and adds the integrity record under `evidence/`.
+   It adds the integrity record under `evidence/` in the same commit.
    It opens the pull request, waits for `ci` and stops for review.
 6. `merge-mirror` squash-merges through the gate, then requires `ci` and `deploy` passed on the merge commit and the deploy log to show `CREDENTIAL_WORKFLOW_SHA` equal to the merged ops commit and `Deployed isp-golem-xiv at` the merge commit.
    It waits for `/health` to report the merge commit and for `agent-image` on the ops commit to succeed with `golem image: built, cached` or a cache hit.
@@ -363,6 +363,7 @@ Read every comment and thread at the review points before resuming.
 
 `mise run rollout -- status` shows the recorded progress and the next command.
 Each step re-reads GitHub and refuses on drift, such as a moved `trunk`, a changed head or a changed production pin, instead of repairing it.
+What a commit changes is computed from the complete recursive trees of both commits, never from GitHub's comparison, which lists at most 300 files; a tree GitHub cannot list completely, or more `ci` check runs than one page shows, refuses.
 Rerunning a step resumes it without repeating a completed write.
 Progress lives in `isp-golem-xiv-rollout.json` in the clone's Git common directory (`git rev-parse --git-common-dir`), so it survives reboots and every worktree of the clone shares it.
 `reset` archives it next to itself and changes nothing on GitHub.
@@ -377,10 +378,33 @@ A rebased head is not adopted, because the reviewed head no longer matches.
 Close that pull request, delete its branch, run `mise run rollout -- reset --step mirror`, then `mise run rollout -- mirror` builds the mirror on the current `trunk` without repeating earlier steps.
 Ops `trunk` moving before the pin merges also refuses; that needs an owner decision, since the probe and production pin name the exact ops commit.
 
+### Ops changes
+
+Any other reviewed ops pull request, such as a Renovate action or Mise bump, reaches ops `trunk` only through `mise run rollout -- ops-change --pr <n>`, because ops `trunk` is the production `CREDENTIAL_WORKFLOW_SHA`.
+It refuses a change to `RUNNER_RELEASE_URL`, `RUNNER_RELEASE` or `RUNNER_SHA256` in any workflow: those change only through `release`, or by hand for the credential runner.
+It also refuses a change to the host Mise `version` of `runner.yml` or `credential-runner.yml`, or of any workflow that hands its installed Mise to a pinned runner, since that runner's image asserts the exact Mise it was released with; the identity probe skips the credential job, so nothing else would catch it.
+Renovate's ops configuration keeps both of these Mise pins out of its pull requests.
+It also refuses moving the push paths of `agent-image.yml` away from `IMAGE_PATHS` in `tools/rollout.nu`, which decides when it waits for the agent image; change both by hand.
+It records the pull request only while it is open into `trunk`, its head contains ops `trunk`, production pins ops `trunk` and the mirror in `ops/` equals live ops.
+It refuses deleting, renaming or changing the mode or type of a mirrored file or of `credential-runner.yml`, which the rollout reads after the merge; such a structural change needs a hand-made mirror change outside `ops-change`.
+A head behind `trunk` must be brought up to date first, which ends what Codex reviewed.
+It then merges exactly that head through the gate above, or adopts a merge by hand: one squash commit onto the recorded ops `trunk`, with the head's tree, that is still ops `trunk`.
+It probes and pins production exactly as `probe` does.
+If the change touched a mirrored file, it commits those files byte for byte to `ops/`, opens the pull request, waits for `ci` and stops for review.
+Rerunning `ops-change` then merges the mirror through the same gate or adopts a merge by hand, and runs the deploy, pin line and `/health` checks of `merge-mirror`.
+If the change touched no mirrored file, no `trunk` push deploys the new pin, so it reruns the latest deploy run of the current `trunk`, whose deploy job reads the production variables anew.
+That attempt must log the new pin, deploy that `trunk` commit and skip nothing as superseded, and `/health` must report the commit.
+GitHub reruns a run only within 30 days of it; after that, or when `trunk` moved, `ops-change --trunk <current trunk>` checks the deploy of the current `trunk` instead.
+It checks `agent-image` only when the change touched `runner.yml` or `agent-image.yml`, the paths whose push starts it.
+`ops-staging/credential-runner.yml` is a template rather than a mirror, so a credential workflow change opens no mirror pull request.
+`ops-change` shares the state file and lock with `rollout`: neither starts while the other is in progress, and `status`, `reset`, `reset --step mirror` and `unlock` work alike.
+
 Harness and `uv` versions live only in `runner/agent.mise.toml`; the image build reads each exact pin there and asserts the installed tool reports it.
 `runner/container.cjs` sorts provider failures into fixed classes by each harness's own error fields and message text, which the image probes never produce, so review a harness bump's release notes for changed failure messages.
 Renovate, configured in `.github/renovate.json5`, proposes the npm harness pins as one grouped pull request on Monday mornings and never merges it.
 The organization runs the Renovate app on selected repositories; it acts here only while this repository is selected.
+In the private ops repository Renovate proposes only GitHub Actions and Mise pins, as one grouped pull request on the first of each month that names `ops-change` in its body.
+[`ops-staging/renovate.json`](../ops-staging/renovate.json) is the reviewed source of that repository's `renovate.json`; change it here first.
 
 Deploy a router that understands `retry` before pinning a runner that sends it.
 Rolling the router back to a version without retries drops every pending retry and seat pause: older coordinators ignore those journal fields, retire such rows and dispatch paused seats, and the affected `retrying` checks stay as they are.

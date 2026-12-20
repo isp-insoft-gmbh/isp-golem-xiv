@@ -36,6 +36,7 @@ def run-record [world: record, fields: record] {
   let jobs = $fields.jobs | enumerate | each {|j| $j.item | insert id ($id + $j.index + 1) }
   let run = {
     id: $id, status: completed, conclusion: success, run_attempt: 1, display_title: $fields.workflow
+    created_at: (date now | date to-timezone UTC | format date "%Y-%m-%dT%H:%M:%SZ")
     path: $".github/workflows/($fields.workflow)", event: push
   } | merge ($fields | reject jobs logs) | insert jobs $jobs
   let logs = $fields.logs | enumerate | reduce --fold {} {|l, acc| $acc | merge {($"($id + $l.index + 1)"): $l.item} }
@@ -49,23 +50,38 @@ def add-run [world: record, name: string, fields: record] {
   with-repo $made.world $name $repo
 }
 
+# The deploy workflow's jobs and logs for `sha`. Its deploy job reads the production pin when it
+# runs and skips a revision that is no longer trunk, as on a rerun after trunk moved.
+def deploy-fields [world: record, sha: string] {
+  let variable = lookup (repo $world $CODE).variables CREDENTIAL_WORKFLOW_SHA
+  let superseded = (fault $world deploy-superseded) or (lookup (repo $world $CODE).refs heads/trunk) != $sha
+  let deployed = if $superseded { "Skip superseded trunk revision" } else { $"Deployed isp-golem-xiv at ($sha)" }
+  let pin = if (fault $world deploy-stale-pin) { "0" | fill --character 0 --width 40 } else { $variable }
+  let log = [
+    "2026-12-20T10:00:00.0000000Z ##[group]Run current=$(git ls-remote origin refs/heads/trunk | cut -f1)"
+    '2026-12-20T10:00:00.0000000Z   echo "Skip superseded trunk revision"'
+    "2026-12-20T10:00:00.0000000Z env:"
+    "2026-12-20T10:00:00.0000000Z   CLOUDFLARE_API_TOKEN: ***"
+    $"2026-12-20T10:00:00.0000000Z   CREDENTIAL_WORKFLOW_SHA: ($pin)"
+    $"2026-12-20T10:00:01.0000000Z ($deployed)"
+  ] | str join "\n"
+  {
+    workflow: deploy.yml, head_sha: $sha, head_branch: trunk, logs: ["validated" $log]
+    jobs: [{name: validate, conclusion: success, steps: []} {name: deploy, conclusion: success, steps: []}]
+  }
+}
+
+# A deploy that ran for the current trunk updates /health.
+def deployed [world: record, sha: string] {
+  let current = (lookup (repo $world $CODE).refs heads/trunk) == $sha
+  if (fault $world health-stale) or not $current { $world } else { $world | merge {health: $sha} }
+}
+
 # A trunk move starts the push workflows of that repository.
 def trunk-moved [world: record, name: string, sha: string] {
   if $name == $CODE {
-    let variable = lookup (repo $world $CODE).variables CREDENTIAL_WORKFLOW_SHA
-    let deployed = if (fault $world deploy-superseded) { "Skip superseded trunk revision" } else { $"Deployed isp-golem-xiv at ($sha)" }
-    let pin = if (fault $world deploy-stale-pin) { "0" | fill --character 0 --width 40 } else { $variable }
-    let log = [
-      "2026-12-20T10:00:00.0000000Z ##[group]Run current=$(git ls-remote origin refs/heads/trunk | cut -f1)"
-      '2026-12-20T10:00:00.0000000Z   echo "Skip superseded trunk revision"'
-      "2026-12-20T10:00:00.0000000Z env:"
-      "2026-12-20T10:00:00.0000000Z   CLOUDFLARE_API_TOKEN: ***"
-      $"2026-12-20T10:00:00.0000000Z   CREDENTIAL_WORKFLOW_SHA: ($pin)"
-      $"2026-12-20T10:00:01.0000000Z ($deployed)"
-    ] | str join "\n"
     let world = add-run $world $CODE {workflow: ci.yml, head_sha: $sha, head_branch: trunk, jobs: [{name: ci, conclusion: success, steps: []}]}
-    let world = add-run $world $CODE {workflow: deploy.yml, head_sha: $sha, head_branch: trunk, jobs: [{name: validate, conclusion: success, steps: []} {name: deploy, conclusion: success, steps: []}], logs: ["validated" $log]}
-    if (fault $world health-stale) { $world } else { $world | merge {health: $sha} }
+    deployed (add-run $world $CODE (deploy-fields $world $sha)) $sha
   } else {
     let hit = fault $world image-cache-hit
     let steps = [
@@ -165,6 +181,25 @@ def handle-repo [world: record, name: string, method: string, rest: string, quer
     let made = new-id $world tree
     return (ok ($made.world | merge {trees: ($made.world.trees | merge {($made.id): $files})}) {sha: $made.id})
   }
+  if (do $match '^git/blobs/(?<sha>[0-9a-f]+)$') != null and $method == GET {
+    let sha = (do $match '^git/blobs/(?<sha>[0-9a-f]+)$').sha
+    let content = lookup $world.blobs $sha
+    if $content == null { return (fail $world "Not Found (HTTP 404)") }
+    return (ok $world {sha: $sha, encoding: base64, content: ($content | split chars | chunks 60 | each {|c| $c | str join } | str join "\n")})
+  }
+  if (do $match '^git/trees/(?<sha>[0-9a-f]+)$') != null and $method == GET {
+    let id = (do $match '^git/trees/(?<sha>[0-9a-f]+)$').sha
+    let files = lookup $world.trees $id
+    if $files == null { return (fail $world "Not Found (HTTP 404)") }
+    let modes = lookup ($world.tree_modes? | default {}) $id | default {}
+    let blobs = $files | transpose path sha | each {|f| {path: $f.path, mode: (lookup $modes $f.path | default "100644"), type: blob, sha: $f.sha} }
+    # Recursive listings include every directory, whose ID changes with anything below it.
+    let dirs = $blobs | get path | each {|p| $p | path dirname } | where {|d| $d != "" } | uniq | each {|d|
+      let below = $blobs | where {|b| $b.path | str starts-with $"($d)/" } | to json --raw
+      {path: $d, mode: "040000", type: tree, sha: ($below | hash sha256 | str substring 0..39)}
+    }
+    return (ok $world {truncated: (fault $world tree-truncated), tree: ($dirs ++ $blobs)})
+  }
   if $rest == "git/commits" and $method == POST {
     let made = new-commit $world $name $body.parents (lookup $world.trees $body.tree) $body.message
     return (ok $made.world {sha: $made.id})
@@ -172,8 +207,11 @@ def handle-repo [world: record, name: string, method: string, rest: string, quer
   if (do $match '^git/commits/(?<sha>[0-9a-f]+)$') != null {
     let sha = (do $match '^git/commits/(?<sha>[0-9a-f]+)$').sha
     let commit = lookup $repo.commits $sha
-    let tree = $"tree-($sha)" | hash sha256 | str substring 0..39
-    let world = $world | merge {trees: ($world.trees | merge {($tree): $commit.files})}
+    # Git tree IDs are content hashes: commits with the same files and modes share their tree.
+    # A commit's optional `modes` (path: mode) overrides the default 100644.
+    let modes = $commit.modes? | default {}
+    let tree = [($commit.files | transpose path blob | sort-by path) ($modes | transpose path mode | sort-by path)] | to json --raw | hash sha256 | str substring 0..39
+    let world = $world | merge {trees: ($world.trees | merge {($tree): $commit.files}), tree_modes: ($world.tree_modes? | default {} | merge {($tree): $modes})}
     return (ok $world {sha: $sha, tree: {sha: $tree}, parents: ($commit.parents | each {|p| {sha: $p} })})
   }
   if (do $match '^contents/(?<path>.+)$') != null {
@@ -202,7 +240,10 @@ def handle-repo [world: record, name: string, method: string, rest: string, quer
     let before = files-of $repo $range.base
     let after = files-of $repo $range.head
     let paths = ($before | columns) ++ ($after | columns) | uniq | where {|p| (lookup $before $p) != (lookup $after $p) }
-    return (ok $world {status: (if $ahead == 0 { "identical" } else { "ahead" }), ahead_by: $ahead, behind_by: 0, files: ($paths | each {|p| {filename: $p} })})
+    # GitHub lists at most 300 files, in no order a client may rely on; this mock lists them in
+    # reverse, so its cap drops .github/ first.
+    let listed = $paths | sort --reverse | first 300 | each {|p| {filename: $p} }
+    return (ok $world {status: (if $ahead == 0 { "identical" } else { "ahead" }), ahead_by: $ahead, behind_by: 0, files: $listed})
   }
   if $rest == "pulls" and $method == GET {
     let branch = $query.head | split row ":" | last
@@ -236,7 +277,9 @@ def handle-repo [world: record, name: string, method: string, rest: string, quer
     let sha = (do $match '^commits/(?<sha>[0-9a-f]+)/check-runs$').sha
     let conclusion = lookup $world.checks $sha | default success
     let check = if $conclusion == pending { {status: in_progress, conclusion: null} } else { {status: completed, conclusion: $conclusion} }
-    return (ok $world {total_count: 1, check_runs: [({name: ci, head_sha: $sha, app: {slug: github-actions}} | merge $check)]})
+    # Fault: more check runs than one page lists; only the count matters here.
+    let total = if (fault $world checks-paged) { 101 } else { 1 }
+    return (ok $world {total_count: $total, check_runs: [({name: ci, head_sha: $sha, app: {slug: github-actions}} | merge $check)]})
   }
   if (do $match '^actions/workflows/(?<wf>[^/]+)/dispatches$') != null {
     let trunk = lookup $repo.refs heads/trunk
@@ -256,6 +299,17 @@ def handle-repo [world: record, name: string, method: string, rest: string, quer
     let runs = $repo.runs | where workflow == $workflow
       | where {|r| ($query.head_sha? == null or $r.head_sha == $query.head_sha) and ($query.branch? == null or $r.head_branch == $query.branch) and ($query.event? == null or $r.event == $query.event) }
     return (ok $world {workflow_runs: ($runs | reject jobs)})
+  }
+  if (do $match '^actions/runs/(?<id>\d+)/rerun$') != null and $method == POST {
+    let id = (do $match '^actions/runs/(?<id>\d+)/rerun$').id | into int
+    let old = $repo.runs | where id == $id | get 0
+    if $old.workflow != deploy.yml { return (fail $world "mock reruns only deploy runs") }
+    # The next attempt of the same run, with new jobs that read the production pin anew.
+    let made = run-record $world (deploy-fields $world $old.head_sha)
+    let rerun = $old | merge {run_attempt: ($old.run_attempt + 1), status: completed, conclusion: success, jobs: $made.run.jobs}
+    let repo = repo $made.world $name
+    let runs = $repo.runs | each {|r| if $r.id == $id { $rerun } else { $r } }
+    return (ok (deployed (with-repo $made.world $name ($repo | merge {runs: $runs, logs: ($repo.logs | merge $made.logs)})) $old.head_sha) null)
   }
   if (do $match '^actions/runs/(?<id>\d+)/jobs$') != null {
     let id = (do $match '^actions/runs/(?<id>\d+)/jobs$').id | into int
