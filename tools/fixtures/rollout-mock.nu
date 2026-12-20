@@ -149,7 +149,7 @@ def handle-repo [world: record, name: string, method: string, rest: string, quer
   if $rest == "git/tags" and $method == POST {
     let made = new-id $world tag
     let repo = repo $made.world $name
-    let tag = {sha: $made.id, tag: $body.tag, message: $body.message, object: {sha: $body.object, type: commit}}
+    let tag = {sha: $made.id, tag: $body.tag, message: $body.message, tagger: $body.tagger?, object: {sha: $body.object, type: commit}}
     return (ok (with-repo $made.world $name ($repo | merge {tags: ($repo.tags | merge {($made.id): $tag})})) $tag)
   }
   if (do $match '^git/tags/(?<sha>[0-9a-f]+)$') != null {
@@ -215,6 +215,7 @@ def handle-repo [world: record, name: string, method: string, rest: string, quer
   }
   if (do $match '^pulls/(?<n>\d+)/merge$') != null {
     let number = (do $match '^pulls/(?<n>\d+)/merge$').n | into int
+    if (fault $world merge-put-fails) { return (fail $world "Pull Request is not mergeable (HTTP 405)") }
     let pr = $repo.pulls | where number == $number | get 0
     let head = lookup $repo.refs $"heads/($pr.head_ref)"
     if $body.sha != $head { return (fail $world "Head branch was modified. Review and try the merge again. (HTTP 409)") }
@@ -223,6 +224,8 @@ def handle-repo [world: record, name: string, method: string, rest: string, quer
     let made = new-commit $world $name [$trunk] (files-of $repo $head) $"squash #($number)"
     let world = set-ref $made.world $name heads/trunk $made.id
     let world = update-pull $world $name $number {|p| $p | merge {state: MERGED, merged: true, merge_commit_sha: $made.id, head_sha: $head} }
+    # The merge happened, but its answer never arrived.
+    if (fault $world merge-answer-lost) { return (fail $world "Bad Gateway (HTTP 502)") }
     return (ok $world {sha: $made.id, merged: true})
   }
   if (do $match '^pulls/(?<n>\d+)$') != null {
@@ -320,6 +323,13 @@ def handle-gh [world: record, args: list] {
   let world = if $method != GET { $world | merge {calls: ($world.calls ++ [{method: $method, path: $path, body: $body}])} } else { $world }
   if $path == "graphql" { return (handle-graphql $world $fields) }
   if $path == "user" { return (ok $world {login: $world.operator, id: 7}) }
+  # Test controls, never GitHub routes: a commit with its parent's files, and a trunk move onto one.
+  if $path in ["mock/commit" "mock/move-trunk"] {
+    let parent = $body.parent? | default (lookup (repo $world $body.repo).refs heads/trunk)
+    let made = new-commit $world $body.repo [$parent] (files-of (repo $world $body.repo) $parent) "test commit"
+    let world = if $path == "mock/move-trunk" { set-ref $made.world $body.repo heads/trunk $made.id } else { $made.world }
+    return (ok $world {sha: $made.id})
+  }
   let split = $path | split row --number 2 "?"
   let query = $split.1? | default "" | split row "&" | where {|kv| $kv != "" } | each {|kv| $kv | split row --number 2 "=" }
     | reduce --fold {} {|kv, all| $all | merge {($kv.0): ($kv.1? | default "")} }
@@ -337,8 +347,9 @@ def handle-node [world: record, args: list] {
   let tag = $args.1
   let source = $args.2
   let run = (repo $world $CODE).runs | where workflow == release.yml and head_branch == $tag | get 0
+  let tag_object = if (fault $world verify-tag-object-mismatch) { "f" | fill --character f --width 40 } else { lookup (repo $world $CODE).refs $"tags/($tag)" }
   let record = {
-    release: $tag, releaseId: 1, releaseRun: $run.id, source: $source, tagObject: "t", assetId: 2, size: 3
+    release: $tag, releaseId: 1, releaseRun: $run.id, source: $source, tagObject: $tag_object, assetId: 2, size: 3
     sha256: $world.release_sha256, elf: "ELF64 little-endian x86_64", githubDigestMatches: true, sidecarMatches: true
     manifestMatches: true, knownStringsPresent: true
     embeddedMiseAssertion: $"RUN mise --version | grep '^($world.release_mise) '", embeddedMiseAssertionCount: 1

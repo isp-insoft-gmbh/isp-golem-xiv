@@ -2,17 +2,20 @@
 # Checks tools/rollout.nu: its pure checks directly, then the whole state machine against
 # tools/fixtures/rollout-mock.nu, which stands in for GitHub, production health and Node.
 use std/assert
-use rollout.nu [tag-number runner-pins pin-runner swap-repair-pins codex-review review-gate log-lines probe-verdict deploy-verdict image-verdict next-step delete-branch]
+use rollout.nu [tag-number runner-pins pin-runner swap-repair-pins codex-review review-gate adoption-failures merge-attribution log-lines probe-verdict deploy-verdict image-verdict next-step delete-branch]
 
 const CODE = "isp-insoft-gmbh/isp-golem-xiv"
 const OPS = "isp-insoft-gmbh/isp-golem-xiv-ops"
 
 def sha [name: string] { $name | hash sha256 | str substring 0..39 }
 
-def codex-comment [head: string, status: string, --findings] {
+# Codex's summary comment. It reviews once when a pull request opens, so its security review can
+# name an older commit than the head.
+def codex-comment [head: string, status: string, --findings, --security-on: string, --typename: string = "Bot"] {
   let review = {commit_sha: $head, has_any_findings: $findings, has_unresolved_findings: ($findings or $status != "completed"), status: $status}
-  let state = {code_review: $review, security_review: ($review | merge {has_any_findings: null, has_unresolved_findings: (if $findings { true } else { null })})}
-  {author: {login: "chatgpt-codex-connector"}, body: $"<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 ($state | to json --raw) -->\nsummary"}
+  let security = $review | merge {commit_sha: ($security_on | default $head), has_any_findings: null, has_unresolved_findings: (if $findings { true } else { null })}
+  let state = {code_review: $review, security_review: $security}
+  {author: {login: "chatgpt-codex-connector", __typename: $typename}, body: $"<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 ($state | to json --raw) -->\nsummary"}
 }
 
 def pure-checks [root: string] {
@@ -47,34 +50,48 @@ def pure-checks [root: string] {
   assert (not (codex-review [(codex-comment $head failed)] $head).passed)
   assert (not (codex-review [(codex-comment (sha other) completed)] $head).passed)
   assert (not (codex-review [(codex-comment $head completed --findings)] $head).passed)
-  assert (not (codex-review [((codex-comment $head completed) | merge {author: {login: mallory}})] $head).passed)
+  assert (not (codex-review [((codex-comment $head completed) | merge {author: {login: mallory, __typename: Bot}})] $head).passed)
+  assert (not (codex-review [(codex-comment $head completed --typename User)] $head).passed) "a user named like the bot"
+  assert (not (codex-review [(codex-comment $head completed --security-on (sha first-commit))] $head).passed)
   assert (not (codex-review [] $head).passed)
 
   let clean = {
     state: OPEN, headRefOid: $head, baseRefName: trunk, mergeStateStatus: CLEAN, reviewThreads: {totalCount: 0}
     reviews: {totalCount: 0, nodes: []}, comments: {totalCount: 1, nodes: [(codex-comment $head completed)]}
   }
-  assert equal (review-gate $clean $head operator "") {failures: [], review: "Codex review"}
+  assert equal (review-gate $clean $head operator) {failures: [], review: "Codex review"}
   let quota = $clean | merge {comments: {totalCount: 1, nodes: [(codex-comment $head failed)]}}
-  assert equal (review-gate $quota $head operator "").failures.0 ("Codex code review failed on " + $head + ", security review failed on " + $head + "; get a review, or with Oliver's approval pass --review-substitute '<approval reference>'")
-  assert equal (review-gate $quota $head operator "approved in chat") {failures: [], review: "owner-approved substitute: approved in chat"}
-  # A substitute never relaxes the other conditions.
+  assert equal (review-gate $quota $head operator) {failures: [("Codex code review failed on " + $head + ", security review failed on " + $head + "; without that review only a merge by hand is possible, which the step then adopts")], review: null}
+  let first = sha first-commit
+  let reviewed_once = $clean | merge {comments: {totalCount: 1, nodes: [(codex-comment $head completed --security-on $first)]}}
+  assert equal (review-gate $reviewed_once $head operator).failures.0 ("Codex code review completed on " + $head + ", security review completed on " + $first + "; without that review only a merge by hand is possible, which the step then adopts")
+  # A passing Codex review never relaxes the other conditions.
   for broken in [
-    ($quota | merge {mergeStateStatus: BLOCKED})
-    ($quota | merge {headRefOid: (sha moved)})
-    ($quota | merge {reviewThreads: {totalCount: 1}})
-    ($quota | merge {reviews: {totalCount: 1, nodes: [{author: {login: someone}, state: CHANGES_REQUESTED}]}})
-    ($quota | merge {comments: {totalCount: 2, nodes: [(codex-comment $head failed) {author: {login: mallory}, body: "wait"}]}})
-    ($quota | merge {comments: {totalCount: 101, nodes: [(codex-comment $head failed)]}})
-    ($quota | merge {state: CLOSED})
-    ($quota | merge {baseRefName: main})
+    ($clean | merge {mergeStateStatus: BLOCKED})
+    ($clean | merge {mergeStateStatus: BEHIND})
+    ($clean | merge {headRefOid: (sha moved)})
+    ($clean | merge {reviewThreads: {totalCount: 1}})
+    ($clean | merge {reviews: {totalCount: 1, nodes: [{author: {login: someone}, state: CHANGES_REQUESTED}]}})
+    ($clean | merge {comments: {totalCount: 2, nodes: [(codex-comment $head completed) {author: {login: mallory}, body: "wait"}]}})
+    ($clean | merge {comments: {totalCount: 101, nodes: [(codex-comment $head completed)]}})
+    ($clean | merge {state: CLOSED})
+    ($clean | merge {state: MERGED})
+    ($clean | merge {baseRefName: main})
   ] {
-    assert ((review-gate $broken $head operator "approved in chat").failures | is-not-empty)
+    assert ((review-gate $broken $head operator).failures | is-not-empty)
   }
-  assert equal (review-gate ($quota | merge {comments: {totalCount: 2, nodes: [(codex-comment $head failed) {author: {login: operator}, body: "note"}]}}) $head operator "ok").failures []
-  assert equal (review-gate ($clean | merge {reviews: {totalCount: 1, nodes: [{author: {login: someone}, state: APPROVED}]}}) $head operator "").failures []
-  assert equal (review-gate ($clean | merge {state: MERGED, mergeStateStatus: UNKNOWN}) $head operator "" --merged).failures []
-  assert ((review-gate $clean $head operator "" --merged).failures | is-not-empty)
+  assert equal (review-gate ($clean | merge {comments: {totalCount: 2, nodes: [(codex-comment $head completed) {author: {login: operator}, body: "note"}]}}) $head operator).failures []
+  assert equal (review-gate ($clean | merge {reviews: {totalCount: 1, nodes: [{author: {login: someone}, state: APPROVED}]}}) $head operator).failures []
+
+  # A merge by hand is adopted only with the recorded head and content.
+  let merged = {merged: true, merge_commit_sha: (sha merge), head: {sha: $head}}
+  assert equal (adoption-failures $merged $head [[runner.yml (sha blob) (sha blob)]]) []
+  assert equal (adoption-failures ($merged | merge {head: {sha: (sha pushed)}}) $head []) [$"head at merge was (sha pushed), the tool recorded ($head)"]
+  assert equal (adoption-failures $merged $head [[runner.yml (sha other) (sha blob)]]) [$"runner.yml at the merge is (sha other), expected (sha blob)"]
+  assert equal (adoption-failures ($merged | merge {merged: false, merge_commit_sha: null}) $head [] | length) 2
+  assert equal (merge-attribution null (sha merge)) $"merged outside the tool at (sha merge); Codex gate not applied by this tool"
+  assert equal (merge-attribution failed (sha merge)) $"merged outside the tool at (sha merge); Codex gate not applied by this tool"
+  assert ((merge-attribution sent (sha merge)) | str contains "did not record its outcome")
 
   assert equal (log-lines "2026-12-19T03:45:55.9931904Z \u{1b}[36mgolem image: built, cached\u{1b}[0m\r\nplain") ["golem image: built, cached" "plain"]
 
@@ -142,6 +159,32 @@ def file-text [name: string, commit: string, path: string] {
   $world.blobs | transpose key value | where key == $blob | get 0.value | decode base64 | decode utf-8
 }
 def state [] { open --raw $env.GOLEM_ROLLOUT_STATE | decode utf-8 | from json }
+def change-state [change: closure] { do $change (state) | to json | save --force $env.GOLEM_ROLLOUT_STATE }
+def lock-free [] { assert (not ($"($env.GOLEM_ROLLOUT_STATE).lock" | path exists)) "a step left its lock behind" }
+
+# World and state, to try a branch of the rollout and return to where it was.
+def snapshot [] {
+  let state = $env.GOLEM_ROLLOUT_STATE
+  {world: (open --raw (world-path) | decode utf-8), state: (if ($state | path exists) { open --raw $state | decode utf-8 } else { null })}
+}
+def restore [saved: record] {
+  $saved.world | save --force (world-path)
+  if $saved.state == null { rm --force $env.GOLEM_ROLLOUT_STATE } else { $saved.state | save --force $env.GOLEM_ROLLOUT_STATE }
+}
+
+# What a person does on GitHub, through the same mock.
+def hand [method: string, path: string, body: record] {
+  let result = with-env {GOLEM_ROLLOUT_MOCK_INPUT: ($body | to json --raw)} {
+    ^$nu.current-exe --no-config-file $env.GOLEM_ROLLOUT_MOCK gh api --method $method $path --input - | complete
+  }
+  if $result.exit_code != 0 { error make {msg: $"mock ($method) ($path) failed: ($result.stderr)"} }
+  $result.stdout | from json
+}
+def new-commit [repo: string, parent: string] { (hand POST mock/commit {repo: $repo, parent: $parent}).sha }
+def move-trunk [repo: string, parent?: string] { (hand POST mock/move-trunk {repo: $repo, parent: $parent}).sha }
+def hand-merge [repo: string, number: int, head: string] {
+  hand PUT $"repos/($repo)/pulls/($number)/merge" {merge_method: squash, sha: $head} | ignore
+}
 
 # A rerun of the deploy workflow: same run ID, new conclusion and log.
 def rerun-deploy [commit: string, conclusion: string, stale: string, pin: string] {
@@ -168,7 +211,9 @@ def --wrapped refuses [expected: string, ...args] {
   let before = writes | length
   let result = rollout ...$args
   if $result.exit_code == 0 { error make {msg: $"rollout ($args | str join ' ') succeeded, expected refusal: ($expected)\n($result.stdout)"} }
-  if not ($result.stderr | str contains $expected) { error make {msg: $"rollout ($args | str join ' ') refused differently, expected ($expected):\n($result.stderr)"} }
+  # Nu wraps long error lines behind a "|" margin; compare the words, not the layout.
+  let flat = {|text| $text | str replace --all --regex '\s*\n\s*\|?\s*' ' ' }
+  if not (do $flat $result.stderr | str contains (do $flat $expected)) { error make {msg: $"rollout ($args | str join ' ') refused differently, expected ($expected):\n($result.stderr)"} }
   assert equal (writes | length) $before $"rollout ($args | str join ' ') wrote while refusing"
 }
 
@@ -204,7 +249,8 @@ def initial-world [root: string] {
     repos: {
       ($CODE): {
         refs: {"heads/trunk": $code, "tags/v37": $previous}
-        tags: {($previous): {sha: $previous, tag: v37, message: "previous\n", object: {sha: (sha old-source), type: commit}}}
+        # An earlier rollout with the same summary, which ops already pins.
+        tags: {($previous): {sha: $previous, tag: v37, message: "Bump harnesses\n", tagger: {name: "isp-golem-xiv agent"}, object: {sha: (sha old-source), type: commit}}}
         commits: {($code): {parents: [], files: $code_files, message: start}}
         pulls: [], variables: {CREDENTIAL_WORKFLOW_SHA: $ops}, runs: [(do $run 1 ci.yml) (do $run 2 deploy.yml)], logs: {}
       }
@@ -278,6 +324,34 @@ def state-location [root: string] {
   print "rollout: state location passed"
 }
 
+# An interrupted release is adopted wherever trunk moved; a same-summary tag whose release run
+# failed is not, so reset and release again with the same summary cuts a new number.
+def release-adoption [code_start: string] {
+  let start = snapshot
+  let tagger = {name: "isp-golem-xiv agent", email: "agent@example.invalid", date: "2026-12-20T09:00:00Z"}
+  let tag = {tag: v38, message: "Bump harnesses\n", object: $code_start, type: commit, tagger: $tagger}
+  let annotation = hand POST $"repos/($CODE)/git/tags" $tag
+  hand POST $"repos/($CODE)/git/refs" {ref: refs/tags/v38, sha: $annotation.sha} | ignore
+  move-trunk $CODE | ignore
+  let before = writes | length
+  let out = succeeds release "Bump harnesses"
+  assert ($out | str contains $"adopting v38 at ($code_start)")
+  assert equal [(state).tag (state).source (state).tag_object] [v38 $code_start $annotation.sha]
+  assert equal (writes | length) $before "adopting the interrupted release wrote"
+  restore $start
+
+  set-faults [release-fails]
+  let failed = hand POST $"repos/($CODE)/git/tags" $tag
+  hand POST $"repos/($CODE)/git/refs" {ref: refs/tags/v38, sha: $failed.sha} | ignore
+  set-faults []
+  refuses "already released as v38" release "Bump harnesses"
+  let fixed = move-trunk $CODE
+  let out = succeeds release "Bump harnesses"
+  assert ($out | str contains "not adopting v38: its release run failed")
+  assert equal [(state).tag (state).source] [v39 $fixed]
+  restore $start
+}
+
 def state-machine [root: string] {
   let state = $env.GOLEM_ROLLOUT_STATE
   let previous = runner-pins (open --raw ($root | path join ops runner.yml) | decode utf-8)
@@ -285,14 +359,46 @@ def state-machine [root: string] {
   let ops_start = ref-of $OPS heads/trunk
 
   assert ((succeeds status) | str contains "no rollout")
+  # One step at a time: a held lock refuses every step and reset, until reset --force clears it.
+  let lock = $"($state).lock"
+  '{"pid": 1, "command": "probe"}' | save $lock
+  refuses "another rollout step holds" pin-ops
+  refuses "reset refuses unless --force" reset
+  assert ((succeeds status) | str contains "a step holds")
+  assert ((succeeds reset --force) | str contains "removed lock")
+  lock-free
   refuses "comes after release" pin-ops
+  lock-free
   refuses "one-line summary" release
   set-variable $ops_start
   change-world {|w| $w | merge {health: (sha stale)} }
   refuses "/health reports" release "Bump harnesses"
   change-world {|w| $w | merge {health: $code_start} }
+  # No release number is burnt on a rollout that could not get past the pin.
+  set-variable (sha someone-else)
+  refuses "not ops trunk" release "Bump harnesses"
+  set-variable $ops_start
+  let start = snapshot
+  change-world {|w|
+    let repo = repo-of $w $CODE
+    let commit = $repo.commits | transpose key value | where key == $code_start | get 0.value
+    let drift = "ZHJpZnQK"
+    let id = $drift | hash sha256 | str substring 0..39
+    let changed = $commit | merge {files: ($commit.files | merge {"ops/ci.yml": $id})}
+    with-repo ($w | merge {blobs: ($w.blobs | merge {($id): $drift})}) $CODE ($repo | merge {commits: ($repo.commits | merge {($code_start): $changed})})
+  }
+  refuses "reconcile the mirror" release "Bump harnesses"
+  restore $start
+  release-adoption $code_start
 
-  # Release: tag, release run, verified record.
+  # Release: tag, release run, verified record. The record must name the tag object it made.
+  set-faults [verify-tag-object-mismatch]
+  let mismatch = rollout release "Bump harnesses"
+  set-faults []
+  assert ($mismatch.exit_code != 0)
+  assert ($mismatch.stderr | str contains "does not match this rollout")
+  assert ($mismatch.stdout | str contains "not adopting v37: ops already pins v37")
+  lock-free
   let out = succeeds release "Bump harnesses"
   assert ($out | str contains "next: mise run rollout -- pin-ops")
   let released = state
@@ -324,32 +430,68 @@ def state-machine [root: string] {
   let head = $pinned.ops_head
   refuses "no Codex review summary" merge-ops
   change-pull $OPS $pr {|p| $p | merge {comments: [(codex-comment $head failed)]} }
-  refuses "--review-substitute" merge-ops
-  change-pull $OPS $pr {|p| $p | merge {comments: [(codex-comment $head failed) {author: {login: mallory}, body: "hold on"}]} }
-  refuses "unexpected comment by mallory" merge-ops --review-substitute "Oliver approved"
-  change-pull $OPS $pr {|p| $p | merge {comments: [(codex-comment $head failed)], threads: 1} }
-  refuses "review threads" merge-ops --review-substitute "Oliver approved"
+  refuses "only a merge by hand is possible" merge-ops
+  change-pull $OPS $pr {|p| $p | merge {comments: [(codex-comment $head completed --security-on (sha first-commit))]} }
+  refuses $"security review completed on (sha first-commit)" merge-ops
+  change-pull $OPS $pr {|p| $p | merge {comments: [(codex-comment $head completed --typename User)]} }
+  refuses "no Codex review summary" merge-ops
+  let codex = codex-comment $head completed
+  change-pull $OPS $pr {|p| $p | merge {comments: [$codex {author: {login: mallory, __typename: User}, body: "hold on"}]} }
+  refuses "unexpected comment by mallory" merge-ops
+  change-pull $OPS $pr {|p| $p | merge {comments: [$codex], threads: 1} }
+  refuses "review threads" merge-ops
   change-pull $OPS $pr {|p| $p | merge {threads: 0, merge_state: BLOCKED} }
-  refuses "not CLEAN" merge-ops --review-substitute "Oliver approved"
+  refuses "not CLEAN" merge-ops
   change-pull $OPS $pr {|p| $p | merge {merge_state: CLEAN} }
   set-ref $OPS heads/trunk (sha someone-else)
-  refuses "ops trunk moved" merge-ops --review-substitute "Oliver approved"
+  refuses "ops trunk moved" merge-ops
   set-ref $OPS heads/trunk $ops_start
   set-ref $OPS heads/pin/runner-v38 (sha pushed-later)
-  refuses "expected pin/runner-v38@" merge-ops --review-substitute "Oliver approved"
+  refuses "expected pin/runner-v38@" merge-ops
   set-ref $OPS heads/pin/runner-v38 $head
   change-world {|w| $w | merge {checks: {($head): failure}} }
-  refuses "ci concluded failure" merge-ops --review-substitute "Oliver approved"
+  refuses "ci concluded failure" merge-ops
   change-world {|w| $w | merge {checks: {}} }
 
-  let out = succeeds merge-ops --review-substitute "Oliver approved"
+  # Merges by hand: adopted only with the recorded head, and attributed by what the tool sent.
+  let gated = snapshot
+  let pushed = new-commit $OPS $head
+  set-ref $OPS heads/pin/runner-v38 $pushed
+  hand-merge $OPS $pr $pushed
+  refuses $"head at merge was ($pushed)" merge-ops
+  restore $gated
+  change-pull $OPS $pr {|p| $p | merge {comments: [(codex-comment $head failed)]} }
+  hand-merge $OPS $pr $head
+  let out = succeeds merge-ops
+  assert ($out | str contains $"merged outside the tool at ((state).ops_merge); Codex gate not applied by this tool")
+  restore $gated
+  set-faults [merge-answer-lost]
+  let lost = rollout merge-ops
+  set-faults []
+  assert ($lost.exit_code != 0)
+  assert ($lost.stderr | str contains "HTTP 502")
+  assert equal (state).ops_merge_request sent
+  lock-free
+  let out = succeeds merge-ops
+  assert ($out | str contains "this tool sent the merge request but did not record its outcome")
+  restore $gated
+  # The gate passed and GitHub refused the request; a person merged afterwards.
+  set-faults [merge-put-fails]
+  let refused = rollout merge-ops
+  set-faults []
+  assert ($refused.exit_code != 0)
+  assert ($refused.stderr | str contains "(HTTP 405)")
+  assert equal (state).ops_merge_request failed
+  lock-free
+  hand-merge $OPS $pr $head
+  let before = writes | length
+  let out = succeeds merge-ops
   assert ($out | str contains "next: mise run rollout -- probe")
   assert ($out | str contains "ops branch pin/runner-v38: deleted")
   let merged = state
-  assert equal $merged.ops_review "owner-approved substitute: Oliver approved"
+  assert equal $merged.ops_review $"merged outside the tool at ($merged.ops_merge); Codex gate not applied by this tool"
   assert equal $merged.ops_branch_cleanup deleted
-  assert equal (writes | last 2 | select method path body) [
-    {method: PUT, path: $"repos/($OPS)/pulls/($pr)/merge", body: {merge_method: squash, sha: $head}}
+  assert equal (writes | skip $before | select method path body) [
     {method: DELETE, path: $"repos/($OPS)/git/refs/heads/pin/runner-v38", body: null}
   ]
   assert ("heads/pin/runner-v38" not-in (repo-of (world) $OPS | get refs | columns))
@@ -369,6 +511,14 @@ def state-machine [root: string] {
   assert equal (writes | skip $before | get path) [$"repos/($OPS)/actions/workflows/credential-runner.yml/dispatches"]
   set-faults []
   refuses "probe --fresh" probe
+  # An interrupted step dispatched but did not record the run: it is adopted by its unique title.
+  change-state {|s| $s | merge {probe_run: null} }
+  let before = writes | length
+  let adopted = rollout probe
+  assert ($adopted.exit_code != 0)
+  assert ($adopted.stdout | str contains "adopting probe run")
+  assert ($adopted.stderr | str contains "credential job concluded success, not skipped")
+  assert equal (writes | length) $before "adopting the probe dispatched again"
   set-faults [dispatch-without-id]
   let out = succeeds probe --fresh
   set-faults []
@@ -398,7 +548,7 @@ def state-machine [root: string] {
 
   # trunk moved during review: BEHIND refuses; the mirror step is reset and rebuilt on new trunk.
   change-pull $CODE $mirrored.mirror_pr {|p| $p | merge {merge_state: BEHIND} }
-  refuses "not CLEAN" merge-mirror --review-substitute "Oliver approved"
+  refuses "not CLEAN" merge-mirror
   refuses "only" reset --step probe
   let moved = sha later-trunk
   change-world {|w|
@@ -440,11 +590,25 @@ def state-machine [root: string] {
   rerun-deploy $merge failure $stale_pin $stale_pin
   refuses "concluded failure" merge-mirror
   rerun-deploy $merge success $stale_pin $merged.ops_merge
+  # trunk moved past the merge: --trunk names the current trunk, which must contain the merge.
+  let deployed = snapshot
+  let child = move-trunk $CODE
+  refuses $"mise run rollout -- merge-mirror --trunk ($child)" merge-mirror
+  refuses "is not the current trunk" merge-mirror --trunk $merge
+  let sibling = move-trunk $CODE $mirrored.mirror_base
+  refuses "is not strictly ahead" merge-mirror --trunk $sibling
+  let later = move-trunk $CODE $child
+  let out = succeeds merge-mirror --trunk $later
+  assert ($out | str contains $"checking the deploy of trunk ($later), which contains the mirror merge ($merge)")
+  assert equal [(state).done (state).deploy_trunk] [true $later]
+  restore $deployed
   let out = succeeds merge-mirror
   assert ($out | str contains "rollout of v38 complete")
   assert ($out | str contains "agent image: built, cached")
   let finished = state
   assert $finished.done
+  assert equal [$finished.deploy_trunk $finished.mirror_review $finished.mirror_merge_request] [$merge "Codex review" done]
+  lock-free
   assert equal (writes | where method == PUT and path =~ "/merge$" | last | get body) {merge_method: squash, sha: $mirrored.mirror_head}
   idempotent merge-mirror
   assert ((succeeds status) | str contains "done")
@@ -474,5 +638,6 @@ def main [] {
     null
   } catch {|error| $error }
   rm --recursive --force $scratch
-  if $result != null { error make {msg: $result.msg} }
+  # The raw error keeps the failing assertion's span.
+  if $result != null { $result.raw }
 }

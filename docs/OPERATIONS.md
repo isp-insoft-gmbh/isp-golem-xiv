@@ -326,10 +326,12 @@ The private ops repository's plan offers no branch protection, so its pull reque
 
 A runner change reaches golems through `mise run rollout -- <step>`, one step at a time, after the change itself is merged:
 
-1. `release '<summary>'` requires `ci` and `deploy` passed on the current `trunk` and `/health` reporting that commit.
+1. `release '<summary>'` first requires the `production` variable `CREDENTIAL_WORKFLOW_SHA` to equal ops `trunk` and the mirror in `ops/` to be byte-identical to live ops, so no release number is spent on a rollout that could not continue.
+   It requires `ci` and `deploy` passed on the current `trunk` and `/health` reporting that commit.
    It creates the next annotated tag `v<n>` on exactly that commit and waits for its single release run.
    It then runs `tools/verify-release.mjs`, which ties the tag to that source and run, compares the asset's SHA-256 with GitHub's digest, the `.sha256` sidecar and `SHA256SUMS`, and requires the embedded image to assert the Mise version of the source's `agent.Dockerfile`.
-   A release that fails in CI costs its number: fix `trunk`, `reset`, and release again.
+   A release that fails in CI costs its number: fix `trunk`, `reset`, and release again, with the same summary if you like.
+   If an interrupted release left the latest tag annotated by the tool with this summary, that tag is adopted wherever `trunk` moved since, once `ci` and `deploy` passed on its target, unless its release run failed or ops already pins it.
 2. `pin-ops` requires the mirror in `ops/` here to be byte-identical to live ops.
    Through the contents API it commits to `pin/runner-v<n>` only the new `RUNNER_RELEASE_URL` and `RUNNER_SHA256` in `.github/workflows/runner.yml`, plus its Mise `version` when the release's image asserts a new Mise, since the image copies the host's Mise.
    It opens the pull request, waits for `ci` on its head and stops for review.
@@ -345,11 +347,16 @@ A runner change reaches golems through `mise run rollout -- <step>`, one step at
    It opens the pull request, waits for `ci` and stops for review.
 6. `merge-mirror` squash-merges through the gate, then requires `ci` and `deploy` passed on the merge commit and the deploy log to show `CREDENTIAL_WORKFLOW_SHA` equal to the merged ops commit and `Deployed isp-golem-xiv at` the merge commit.
    It waits for `/health` to report the merge commit and for `agent-image` on the ops commit to succeed with `golem image: built, cached` or a cache hit.
+   If `trunk` moved past the merge, the step refuses; after checking what moved it, `merge-mirror --trunk <current trunk>` requires that commit to be the current `trunk` and to contain the merge, and runs the same deploy, pin line, `/health` and image checks on it instead.
 7. The next golem run must log `golem image: loaded from cache`.
 
 The gate requires an open pull request in a `CLEAN` merge state, `ci` green on the exact head, no review threads, no reviews other than approvals and no comments other than Codex's or the operator's.
-It also requires Codex to have completed code and security review of that exact head without unresolved findings.
-Without that review, `--review-substitute '<reference>'` records Oliver's approval of another review; it relaxes no other condition.
+It also requires the Codex bot to have completed code and security review of that exact head without unresolved findings; the tool never merges without that review.
+Codex reviews a pull request only once, when it opens, so its security review names the first commit: any later push leaves the gate unpassable and the merge manual.
+When Codex cannot review, Oliver decides on a merge by hand on GitHub, squashed and with the head unchanged; then rerun the step.
+It adopts that merge only if the head at merge equals the head it recorded, and for ops only if the merged `runner.yml` blob equals the pin it committed, or for the mirror only if the mirrored files are still byte-identical to live ops.
+It prints and records `merged outside the tool at <sha>; Codex gate not applied by this tool`, and every later check runs unchanged.
+If the tool sent its own merge request after the gate passed but never received the answer, it cannot tell that merge from one by hand and records exactly that instead.
 Read every comment and thread at the review points before resuming.
 
 `mise run rollout -- status` shows the recorded progress and the next command.
@@ -357,6 +364,8 @@ Each step re-reads GitHub and refuses on drift, such as a moved `trunk`, a chang
 Rerunning a step resumes it without repeating a completed write.
 Progress lives in `isp-golem-xiv-rollout.json` in the clone's Git common directory (`git rev-parse --git-common-dir`), so it survives reboots and every worktree of the clone shares it.
 `reset` archives it next to itself and changes nothing on GitHub.
+One step runs at a time: each holds `isp-golem-xiv-rollout.json.lock` next to the state until it ends.
+A step killed by a signal leaves the lock behind; once no step runs, delete it or use `reset --force`, and `reset` alone refuses while it exists.
 No step prints secrets or log contents.
 `rollout release` is the normal path; `mise run release` and `mise run verify-release` stay for manual use, such as a release that is not rolled out.
 
