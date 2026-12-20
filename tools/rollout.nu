@@ -380,26 +380,49 @@ def commits-ahead [repo: string, base: string, head: string] {
   $comparison.ahead_by
 }
 
-# Every path whose blob, mode or type differs between two commits, from their complete recursive
-# trees, with its blob on each side (null where it is absent or not a blob). A tree GitHub cannot
-# list completely refuses.
-def changed-paths [repo: string, base: string, head: string] {
-  let entries = {|commit|
-    let tree = api $"repos/($repo)/git/trees/(tree-of $repo $commit)?recursive=1"
-    if $tree.truncated? != false { error make {msg: $"GitHub cannot list the tree of ($repo)@($commit) completely; refusing to judge its changes"} }
-    $tree.tree | where type != tree | each {|entry|
-      {path: $entry.path, key: $"($entry.mode) ($entry.type) ($entry.sha)", blob: (if $entry.type == blob { $entry.sha })}
-    }
+# Every file, symlink and submodule of a commit as {path, mode, type, sha}, from its complete
+# recursive tree; a tree GitHub cannot list completely refuses.
+def tree-entries [repo: string, commit: string] {
+  let tree = api $"repos/($repo)/git/trees/(tree-of $repo $commit)?recursive=1"
+  if $tree.truncated? != false { error make {msg: $"GitHub cannot list the tree of ($repo)@($commit) completely; refusing to judge its changes"} }
+  $tree.tree | where type != tree | select path mode type sha
+}
+
+# Every path whose blob, mode or type differs between two lists of tree entries, with its blob on
+# each side (null where it is absent or not a blob).
+def changed-paths [before: list, after: list] {
+  let side = {|entries, key, blob|
+    $entries | each {|entry| {path: $entry.path, ($key): $"($entry.mode) ($entry.type) ($entry.sha)", ($blob): (if $entry.type == blob { $entry.sha })} }
   }
-  let before = do $entries $base | rename path before before_blob
-  let after = do $entries $head | rename path after after_blob
-  $before | join --outer $after path | where {|entry| $entry.before? != $entry.after? }
+  do $side $before before before_blob | join --outer (do $side $after after after_blob) path
+    | where {|entry| $entry.before? != $entry.after? }
     | each {|entry| {path: $entry.path, before: $entry.before_blob?, after: $entry.after_blob?} } | sort-by path
 }
 
 # What `head` changes on `base`, which it strictly descends from.
 def compare-files [repo: string, base: string, head: string] {
-  {ahead: (commits-ahead $repo $base $head), files: (changed-paths $repo $base $head | get path)}
+  let files = changed-paths (tree-entries $repo $base) (tree-entries $repo $head) | get path
+  {ahead: (commits-ahead $repo $base $head), files: $files}
+}
+
+# The ops paths the rollout reads at the merged ops commit: each mirrored file, which the mirror
+# copies and every later step compares, and the credential workflow the identity probe dispatches.
+export def required-ops-paths [] { $MIRROR | get ops | append $CREDENTIAL_WORKFLOW }
+
+# Why an ops change from tree entries `before` to `after` would leave the rollout unable to finish
+# after its merge: a required path missing, deleted or renamed, or changing its mode or type.
+export def structure-failures [before: list, after: list] {
+  required-ops-paths | each {|path|
+    let old = $before | where path == $path | get -o 0
+    let new = $after | where path == $path | get -o 0
+    if $old == null {
+      $"($path) is missing on ops trunk"
+    } else if $new == null {
+      $"($path) is deleted or renamed"
+    } else if [$new.mode $new.type] != [$old.mode $old.type] {
+      $"($path) changes from ($old.type) ($old.mode) to ($new.type) ($new.mode)"
+    }
+  } | compact
 }
 
 # A blob's text; "" for a path absent on that side.
@@ -1123,9 +1146,12 @@ def start-ops-change [number: int] {
   if not (contains $OPS $base $head) {
     error make {msg: $"ops #($number) at ($head) does not contain ops trunk ($base); bring the branch up to date with trunk first"}
   }
-  let changes = changed-paths $OPS $base $head
+  let before = tree-entries $OPS $base
+  let after = tree-entries $OPS $head
+  let changes = changed-paths $before $after
   let files = $changes | get path
   if ($files | is-empty) { error make {msg: $"ops #($number) changes no file"} }
+  refuse $"ops #($number) changes files the rollout reads after the merge; such a structural change needs a hand-made mirror change outside ops-change:" (structure-failures $before $after)
   refuse $"ops #($number) is not an ops change:" ($changes | each {|change| pin-changes $change.path (blob-text $OPS $change.before) (blob-text $OPS $change.after) } | flatten)
   print $"ops change #($number) at ($head) on ops trunk ($base): ($files | str join ', ')"
   save-state ($EMPTY | merge {kind: ops-change, ops_pr: $number, ops_base: $base, ops_head: $head, ops_files: $files})
@@ -1147,6 +1173,8 @@ def merge-ops-change [state: record] {
     if $parent != $state.ops_base { error make {msg: $"not adopting: the merge ($merge) sits on ($parent), not ops trunk ($state.ops_base)"} }
     let trunk = ref-sha $OPS heads/trunk
     if $trunk != $merge { error make {msg: $"not adopting: ops trunk is ($trunk), not the merge ($merge)"} }
+    # With the tree check, the merge is exactly the head on exactly the base whose structure the
+    # start checked, so a deleted or renamed required file cannot be adopted either.
   }
 }
 

@@ -188,9 +188,11 @@ def handle-repo [world: record, name: string, method: string, rest: string, quer
     return (ok $world {sha: $sha, encoding: base64, content: ($content | split chars | chunks 60 | each {|c| $c | str join } | str join "\n")})
   }
   if (do $match '^git/trees/(?<sha>[0-9a-f]+)$') != null and $method == GET {
-    let files = lookup $world.trees (do $match '^git/trees/(?<sha>[0-9a-f]+)$').sha
+    let id = (do $match '^git/trees/(?<sha>[0-9a-f]+)$').sha
+    let files = lookup $world.trees $id
     if $files == null { return (fail $world "Not Found (HTTP 404)") }
-    let blobs = $files | transpose path sha | each {|f| {path: $f.path, mode: "100644", type: blob, sha: $f.sha} }
+    let modes = lookup ($world.tree_modes? | default {}) $id | default {}
+    let blobs = $files | transpose path sha | each {|f| {path: $f.path, mode: (lookup $modes $f.path | default "100644"), type: blob, sha: $f.sha} }
     # Recursive listings include every directory, whose ID changes with anything below it.
     let dirs = $blobs | get path | each {|p| $p | path dirname } | where {|d| $d != "" } | uniq | each {|d|
       let below = $blobs | where {|b| $b.path | str starts-with $"($d)/" } | to json --raw
@@ -205,9 +207,11 @@ def handle-repo [world: record, name: string, method: string, rest: string, quer
   if (do $match '^git/commits/(?<sha>[0-9a-f]+)$') != null {
     let sha = (do $match '^git/commits/(?<sha>[0-9a-f]+)$').sha
     let commit = lookup $repo.commits $sha
-    # Git tree IDs are content hashes: commits with the same files share their tree.
-    let tree = $commit.files | transpose path blob | sort-by path | to json --raw | hash sha256 | str substring 0..39
-    let world = $world | merge {trees: ($world.trees | merge {($tree): $commit.files})}
+    # Git tree IDs are content hashes: commits with the same files and modes share their tree.
+    # A commit's optional `modes` (path: mode) overrides the default 100644.
+    let modes = $commit.modes? | default {}
+    let tree = [($commit.files | transpose path blob | sort-by path) ($modes | transpose path mode | sort-by path)] | to json --raw | hash sha256 | str substring 0..39
+    let world = $world | merge {trees: ($world.trees | merge {($tree): $commit.files}), tree_modes: ($world.tree_modes? | default {} | merge {($tree): $modes})}
     return (ok $world {sha: $sha, tree: {sha: $tree}, parents: ($commit.parents | each {|p| {sha: $p} })})
   }
   if (do $match '^contents/(?<path>.+)$') != null {

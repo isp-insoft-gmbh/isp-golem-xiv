@@ -2,7 +2,7 @@
 # Checks tools/rollout.nu: its pure checks directly, then the whole state machine against
 # tools/fixtures/rollout-mock.nu, which stands in for GitHub, production health and Node.
 use std/assert
-use rollout.nu [tag-number runner-pins pin-runner pin-changes host-mise image-paths IMAGE_PATHS codex-review review-gate adoption-failures merge-attribution log-lines probe-verdict deploy-verdict image-verdict next-step delete-branch]
+use rollout.nu [tag-number runner-pins pin-runner pin-changes host-mise image-paths required-ops-paths structure-failures IMAGE_PATHS codex-review review-gate adoption-failures merge-attribution log-lines probe-verdict deploy-verdict image-verdict next-step delete-branch]
 
 const CODE = "isp-insoft-gmbh/isp-golem-xiv"
 const OPS = "isp-insoft-gmbh/isp-golem-xiv-ops"
@@ -177,6 +177,17 @@ def pure-checks [root: string] {
   }
   assert equal ($held | sort) [$credential_path $runner_path]
 
+  # After a merge the rollout reads every mirrored ops file and the credential workflow, so each
+  # must stay a regular file at its path.
+  let required = required-ops-paths
+  assert equal ($required | length) 6
+  assert (".github/workflows/credential-runner.yml" in $required)
+  let entries = $required | each {|path| {path: $path, mode: "100644", type: blob, sha: (sha $path)} }
+  assert equal (structure-failures $entries ($entries | each {|e| $e | merge {sha: (sha $"edited ($e.path)")} } | append {path: new.yml, mode: "100644", type: blob, sha: (sha new)})) []
+  assert equal (structure-failures $entries ($entries | skip 1)) [$"($required.0) is deleted or renamed"]
+  assert equal (structure-failures ($entries | skip 1) $entries) [$"($required.0) is missing on ops trunk"]
+  assert equal (structure-failures $entries (($entries | first 1 | each {|e| $e | merge {mode: "120000"} }) ++ ($entries | skip 1))) [$"($required.0) changes from blob 100644 to blob 120000"]
+
   assert equal (next-step null) release
   assert equal (next-step {kind: ops-change, done: false}) ops-change
   print "rollout: pure checks passed"
@@ -250,6 +261,20 @@ def change-commit-files [repo: string, commit: string, files: record] {
 }
 def change-commit-file [repo: string, commit: string, path: string, content: string] {
   change-commit-files $repo $commit {($path): $content}
+}
+# Changes a commit in place with `change` on its record of files and modes.
+def change-commit [repo: string, commit: string, change: closure] {
+  change-world {|w|
+    let r = repo-of $w $repo
+    let c = $r.commits | transpose key value | where key == $commit | get 0.value
+    with-repo $w $repo ($r | merge {commits: ($r.commits | merge {($commit): (do $change $c)})})
+  }
+}
+def drop-commit-file [repo: string, commit: string, path: string] {
+  change-commit $repo $commit {|c| $c | merge {files: ($c.files | reject $path)} }
+}
+def set-commit-mode [repo: string, commit: string, path: string, mode: string] {
+  change-commit $repo $commit {|c| $c | merge {modes: ($c.modes? | default {} | merge {($path): $mode})} }
 }
 def change-commit-parents [repo: string, commit: string, parents: list] {
   change-world {|w|
@@ -839,6 +864,23 @@ def ops-change-flow [root: string] {
   assert (not ($state | path exists)) "a refused start recorded state"
   restore $start
 
+  # A file the rollout reads after the merge that is deleted, renamed or changes its mode needs a
+  # hand-made mirror change; ops-change refuses it before anything merges.
+  let lint = ".github/actionlint.yaml"
+  let lint_text = file-text $OPS $ops_start $lint
+  for structural in [
+    [{"renovate.json": "{}\n"} {|head| drop-commit-file $OPS $head $lint } "needs a hand-made mirror change outside ops-change: - .github/actionlint.yaml is deleted or renamed"]
+    [{".github/lint/actionlint.yaml": $lint_text} {|head| drop-commit-file $OPS $head $lint } ".github/actionlint.yaml is deleted or renamed"]
+    [{"renovate.json": "{}\n"} {|head| set-commit-mode $OPS $head $lint "100755" } ".github/actionlint.yaml changes from blob 100644 to blob 100755"]
+    [{"renovate.json": "{}\n"} {|head| drop-commit-file $OPS $head ".github/workflows/credential-runner.yml" } ".github/workflows/credential-runner.yml is deleted or renamed"]
+  ] {
+    let pull = ops-pull renovate/structure $structural.0
+    do $structural.1 $pull.head
+    refuses $structural.2 ops-change --pr $pull.number
+    assert (not ($state | path exists)) "a refused start recorded state"
+    restore $start
+  }
+
   # Nothing mirrored: renovate.json added and the credential workflow changed.
   # The credential workflow's mise-action digest may move; its Mise version may not (above).
   let credential_action = replaced $credential (first-match $credential 'jdx/mise-action@(?<value>[0-9a-f]{40})') (sha credential-mise-action)
@@ -959,6 +1001,11 @@ def ops-change-flow [root: string] {
   restore $unmerged
   hand-merge $OPS $mirrored.number $mirrored.head
   change-commit-file $OPS (ref-of $OPS heads/trunk) ".github/workflows/ci.yml" "other bytes\n"
+  refuses-unchanged "tree at the merge is" ops-change
+  restore $unmerged
+  # A merge by hand that dropped a mirrored file is not the checked head, so it is not adopted.
+  hand-merge $OPS $mirrored.number $mirrored.head
+  drop-commit-file $OPS (ref-of $OPS heads/trunk) ".github/actionlint.yaml"
   refuses-unchanged "tree at the merge is" ops-change
   restore $unmerged
   hand-merge $OPS $mirrored.number $mirrored.head

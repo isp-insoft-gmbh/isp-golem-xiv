@@ -386,6 +386,7 @@ It also refuses a change to the host Mise `version` of `runner.yml` or `credenti
 Renovate's ops configuration keeps both of these Mise pins out of its pull requests.
 It also refuses moving the push paths of `agent-image.yml` away from `IMAGE_PATHS` in `tools/rollout.nu`, which decides when it waits for the agent image; change both by hand.
 It records the pull request only while it is open into `trunk`, its head contains ops `trunk`, production pins ops `trunk` and the mirror in `ops/` equals live ops.
+It refuses deleting, renaming or changing the mode or type of a mirrored file or of `credential-runner.yml`, which the rollout reads after the merge; such a structural change needs a hand-made mirror change outside `ops-change`.
 A head behind `trunk` must be brought up to date first, which ends what Codex reviewed.
 It then merges exactly that head through the gate above, or adopts a merge by hand: one squash commit onto the recorded ops `trunk`, with the head's tree, that is still ops `trunk`.
 It probes and pins production exactly as `probe` does.
