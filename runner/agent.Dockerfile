@@ -18,9 +18,24 @@ COPY container.cjs /opt/golem/container.cjs
 COPY pi-report.js /opt/golem/pi-report.js
 COPY codex-result-schema.json /opt/golem/codex-result-schema.json
 ENV MISE_DATA_DIR=/opt/mise MISE_CONFIG_DIR=/opt/mise-config MISE_CACHE_DIR=/opt/mise-cache MISE_YES=1 CI=1 NPM_CONFIG_YES=true
+# Tool versions are read from agent.mise.toml, so bumping one is a one-line change there.
+# `pin` takes the key as written in that file and requires exactly one exact x.y.z pin;
+# each tool must then report exactly that version.
 RUN mise --version | grep '^2026.11.14 ' \
     && mise install \
-    && mise exec -- claude --version | grep -F '2.1.353 (Claude Code)' \
+    && pin() { \
+      lines="$(awk -v key="$1" '$1 == key && $2 == "=" { print }' /opt/mise-config/config.toml)"; \
+      version="$(printf '%s\n' "$lines" | sed -n -E 's/^[^=]+= (\{ *version = )?"([0-9]+\.[0-9]+\.[0-9]+)"([ ,].*)?$/\2/p')"; \
+      if [ "$(printf '%s\n' "$lines" | grep -c .)" != 1 ] || [ "$(printf '%s\n' "$version" | grep -c .)" != 1 ]; then \
+        echo "agent.mise.toml must pin $1 exactly once as x.y.z" >&2; return 1; \
+      fi; \
+      printf '%s\n' "$version"; \
+    } \
+    && claude="$(pin '"npm:@anthropic-ai/claude-code"')" \
+    && pi="$(pin '"npm:@earendil-works/pi-coding-agent"')" \
+    && codex="$(pin '"npm:@openai/codex"')" \
+    && uv="$(pin uv)" \
+    && mise exec -- claude --version | grep -Fx -- "$claude (Claude Code)" \
     && mise exec -- claude --help >/tmp/claude-help \
     && grep -F -- '--print' /tmp/claude-help \
     && grep -F -- '--output-format' /tmp/claude-help \
@@ -32,17 +47,17 @@ RUN mise --version | grep '^2026.11.14 ' \
     && grep -F -- '--allowedTools' /tmp/claude-help \
     && grep -F -- '--settings' /tmp/claude-help \
     && rm -f /tmp/claude-help \
-    && mise exec -- pi --version | grep -F '1.10.0' \
+    && mise exec -- pi --version | grep -Fx -- "$pi" \
     && PI_OFFLINE=1 mise exec -- pi --help >/tmp/pi-help \
     && for flag in --mode --no-session --session-dir --approve --extension --no-themes --provider --model; \
          do grep -F -- "$flag" /tmp/pi-help; done \
     && rm -rf /tmp/pi-help /root/.pi \
-    && mise exec -- codex --version | grep -F 'codex-cli 0.179.0' \
+    && mise exec -- codex --version | grep -Fx -- "codex-cli $codex" \
     && mise exec -- codex exec --help >/tmp/codex-help \
     && for flag in --json --output-schema --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox \
          --ephemeral --ignore-user-config --dangerously-bypass-hook-trust --color --config --model; do grep -F -- "$flag" /tmp/codex-help; done \
     && rm -rf /tmp/codex-help /root/.codex \
-    && mise exec -- uv --version | grep -F 'uv 0.13.7' \
+    && mise exec -- uv --version | awk -v version="$uv" '$1 == "uv" && $2 == version { found = 1 } END { exit !found }' \
     && python3 --version \
     && mkdir -p /workspace /home/agent /golem-codex /golem-pi /opt/golem/mise-bin \
     && ln -s /usr/local/bin/mise /opt/golem/mise-bin/mise \
@@ -175,7 +190,7 @@ RUN --network=none set -eu; \
 # offline, with an invented sign-in in Pi's format in /golem-pi whose expiry is far ahead, so
 # Pi does not refresh. With only an Anthropic token, no model resolves and startup exits 1:
 # the entry forwards no Anthropic token on a Codex seat. With the file, Pi selects
-# openai-codex, its default model (gpt-6.2-sol in Pi 1.10.0) without --model and the requested
+# openai-codex, its default model (gpt-6.2-sol in the pinned Pi; a Pi bump that changes it fails here) without --model and the requested
 # one with --provider/--model, and the request fails without network, reported as an assistant error
 # event while exiting 0; the file is left as it was. This proves the agent directory, the file
 # shape and the flags, not authentication, refresh or write-back (those require a live run).

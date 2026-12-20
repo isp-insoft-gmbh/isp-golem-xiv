@@ -86,8 +86,12 @@ description = "Check the development prerequisites mise cannot install; before s
 run = "nu --no-config-file tools/doctor.nu"
 
 [tasks.release]
-description = "Push next annotated v<n> tag; CI validates and publishes"
+description = "Manually push the next annotated v<n> tag; `mise run rollout -- release` is the normal path"
 run = "nu --no-config-file tools/release.nu"
+
+[tasks.rollout]
+description = "Release a runner and roll it out to golems step by step; `status` shows the next step"
+run = "nu --no-config-file tools/rollout.nu"
 
 [tasks.gh-settings]
 description = "Apply .github/settings.nuon to the GitHub repositories"

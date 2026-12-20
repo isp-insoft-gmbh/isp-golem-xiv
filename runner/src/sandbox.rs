@@ -1590,10 +1590,59 @@ mod tests {
         assert!(dockerfile.contains(&format!("{PI_HOME}/auth.json")));
         assert!(dockerfile.contains(&format!("COPY codex-result-schema.json {CODEX_SCHEMA}")));
         assert!(dockerfile.contains("/opt/golem/codex-entry"));
-        assert!(
-            include_str!("../agent.mise.toml").contains("\"npm:@openai/codex\" = \"0.179.0\""),
-            "codex pinned exactly"
-        );
+    }
+
+    /// A tool bump is one line in agent.mise.toml: the image build reads each exact pin from
+    /// there and asserts the installed tool reports it, so the Dockerfile repeats no version.
+    #[test]
+    fn image_asserts_every_tool_pin_it_reads_from_agent_mise_toml() {
+        let config: toml::Table = toml::from_str(include_str!("../agent.mise.toml")).unwrap();
+        let tools = config["tools"].as_table().unwrap();
+        let dockerfile = include_str!("../agent.Dockerfile");
+        let checks = [
+            (
+                "npm:@anthropic-ai/claude-code",
+                "claude=\"$(pin '\"npm:@anthropic-ai/claude-code\"')\"",
+                "claude --version | grep -Fx -- \"$claude (Claude Code)\"",
+            ),
+            (
+                "npm:@earendil-works/pi-coding-agent",
+                "pi=\"$(pin '\"npm:@earendil-works/pi-coding-agent\"')\"",
+                "pi --version | grep -Fx -- \"$pi\"",
+            ),
+            (
+                "npm:@openai/codex",
+                "codex=\"$(pin '\"npm:@openai/codex\"')\"",
+                "codex --version | grep -Fx -- \"codex-cli $codex\"",
+            ),
+            (
+                "uv",
+                "uv=\"$(pin uv)\"",
+                "uv --version | awk -v version=\"$uv\" '$1 == \"uv\" && $2 == version",
+            ),
+        ];
+        assert_eq!(tools.len(), checks.len(), "every pinned tool is asserted");
+        for (name, read, assertion) in checks {
+            let pin = &tools[name];
+            let version = pin.get("version").unwrap_or(pin).as_str().unwrap();
+            let parts: Vec<_> = version.split('.').collect();
+            assert!(
+                parts.len() == 3
+                    && parts
+                        .iter()
+                        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())),
+                "{name} is pinned exactly: {version}"
+            );
+            assert!(
+                dockerfile.contains(read),
+                "{name} read from agent.mise.toml"
+            );
+            assert!(dockerfile.contains(assertion), "{name} version asserted");
+            assert!(
+                !dockerfile.contains(version),
+                "{name} {version} repeated in the Dockerfile"
+            );
+        }
     }
 
     #[test]
