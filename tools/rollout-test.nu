@@ -2,7 +2,7 @@
 # Checks tools/rollout.nu: its pure checks directly, then the whole state machine against
 # tools/fixtures/rollout-mock.nu, which stands in for GitHub, production health and Node.
 use std/assert
-use rollout.nu [tag-number runner-pins pin-runner pin-changes image-paths IMAGE_PATHS codex-review review-gate adoption-failures merge-attribution log-lines probe-verdict deploy-verdict image-verdict next-step delete-branch]
+use rollout.nu [tag-number runner-pins pin-runner pin-changes host-mise image-paths IMAGE_PATHS codex-review review-gate adoption-failures merge-attribution log-lines probe-verdict deploy-verdict image-verdict next-step delete-branch]
 
 const CODE = "isp-insoft-gmbh/isp-golem-xiv"
 const OPS = "isp-insoft-gmbh/isp-golem-xiv-ops"
@@ -152,6 +152,30 @@ def pure-checks [root: string] {
   assert equal (image-paths $image) $IMAGE_PATHS
   assert equal (pin-changes $image_path $image $"($image)# bumped\n") []
   assert equal (pin-changes $image_path $image (replaced $image ($IMAGE_PATHS | str join ", ") ($IMAGE_PATHS | append mise.toml | str join ", ")) | length) 1
+
+  # Every workflow that hands its Mise to a pinned runner keeps that Mise as the release pinned it;
+  # the credential workflow may still bump the mise-action digest itself, ci.yml its own Mise.
+  let credential_path = ".github/workflows/credential-runner.yml"
+  let ci = open --raw ($root | path join ops ci.yml) | decode utf-8
+  assert equal (host-mise $workflow) [$pins.mise]
+  assert equal (host-mise $image) ['${{ steps.pin.outputs.mise }}']
+  assert equal (host-mise $ci) null
+  let credential_mise = host-mise $credential
+  assert equal ($credential_mise | length) 1
+  let mise_action = first-match $credential 'jdx/mise-action@(?<value>[0-9a-f]{40})'
+  assert equal (pin-changes $credential_path $credential (replaced $credential $mise_action (sha other-mise-action))) []
+  let credential_bump = replaced $credential $"version: ($credential_mise.0)" "version: 1999.1.1"
+  assert equal (host-mise $credential_bump) ["1999.1.1"]
+  assert equal (pin-changes $credential_path $credential $credential_bump | length) 1
+  assert equal (pin-changes ".github/workflows/ci.yml" $ci (replaced $ci (first-match $ci 'version: "(?<value>[^"]+)"') "1999.1.1")) []
+  # Nor does Renovate bump such a literal Mise pin on its own.
+  let held = open ($root | path join ops-staging renovate.json) | get packageRules
+    | where {|rule| $rule.enabled? == false and $rule.matchDepTypes? == [uses-with] } | get matchFileNames | flatten
+  for pinned in [[$runner_path $workflow] [$credential_path $credential] [$image_path $image]] {
+    let literal = host-mise $pinned.1 | default [] | any {|version| $version !~ '\$\{\{' }
+    if $literal { assert ($pinned.0 in $held) $"Renovate may bump the host Mise of ($pinned.0)" }
+  }
+  assert equal ($held | sort) [$credential_path $runner_path]
 
   assert equal (next-step null) release
   assert equal (next-step {kind: ops-change, done: false}) ops-change
@@ -776,6 +800,7 @@ def ops-change-flow [root: string] {
     [".github/workflows/runner.yml" (replaced $workflow $pins.sha256 (1..32 | each { "aa" } | str join)) "changes a runner binary pin"]
     [".github/workflows/runner.yml" (replaced $workflow $"version: ($pins.mise)" "version: 1999.1.1") "changes the host Mise version"]
     [".github/workflows/credential-runner.yml" (replaced $credential (first-match $credential '(?m)^\s+(?<value>RUNNER_RELEASE: v\d+)$') "RUNNER_RELEASE: v0") "changes a runner binary pin"]
+    [".github/workflows/credential-runner.yml" (replaced $credential $"version: ((host-mise $credential).0)" "version: 1999.1.1") "changes the host Mise version"]
     [".github/workflows/agent-image.yml" (replaced $image ($IMAGE_PATHS | str join ", ") ($IMAGE_PATHS | append mise.toml | str join ", ")) "changes its push paths away from IMAGE_PATHS"]
   ] {
     let pin = ops-pull renovate/pin {($change.0): $change.1}
@@ -785,7 +810,9 @@ def ops-change-flow [root: string] {
   }
 
   # Nothing mirrored: renovate.json added and the credential workflow changed.
-  let change = ops-pull renovate/configure {"renovate.json": "{}\n", ".github/workflows/credential-runner.yml": $"($credential)# bumped\n"}
+  # The credential workflow's mise-action digest may move; its Mise version may not (above).
+  let credential_action = replaced $credential (first-match $credential 'jdx/mise-action@(?<value>[0-9a-f]{40})') (sha credential-mise-action)
+  let change = ops-pull renovate/configure {"renovate.json": "{}\n", ".github/workflows/credential-runner.yml": $credential_action}
   # A runner rollout in progress, a drifted production pin and a head behind ops trunk refuse.
   {version: 1, tag: v39, summary: "Next"} | to json | save --force $state
   refuses "the rollout of v39 is in progress" ops-change --pr $change.number

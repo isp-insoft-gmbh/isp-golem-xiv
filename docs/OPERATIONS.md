@@ -380,7 +380,9 @@ Ops `trunk` moving before the pin merges also refuses; that needs an owner decis
 ### Ops changes
 
 Any other reviewed ops pull request, such as a Renovate action or Mise bump, reaches ops `trunk` only through `mise run rollout -- ops-change --pr <n>`, because ops `trunk` is the production `CREDENTIAL_WORKFLOW_SHA`.
-It refuses a change to `RUNNER_RELEASE_URL`, `RUNNER_RELEASE` or `RUNNER_SHA256` in any workflow, and to the host Mise version in `runner.yml`, which the pinned release's image asserts: those change only through `release`.
+It refuses a change to `RUNNER_RELEASE_URL`, `RUNNER_RELEASE` or `RUNNER_SHA256` in any workflow: those change only through `release`, or by hand for the credential runner.
+It also refuses a change to the host Mise `version` of `runner.yml` or `credential-runner.yml`, or of any workflow that hands its installed Mise to a pinned runner, since that runner's image asserts the exact Mise it was released with; the identity probe skips the credential job, so nothing else would catch it.
+Renovate's ops configuration keeps both of these Mise pins out of its pull requests.
 It also refuses moving the push paths of `agent-image.yml` away from `IMAGE_PATHS` in `tools/rollout.nu`, which decides when it waits for the agent image; change both by hand.
 It records the pull request only while it is open into `trunk`, its head contains ops `trunk`, production pins ops `trunk` and the mirror in `ops/` equals live ops.
 A head behind `trunk` must be brought up to date first, which ends what Codex reviewed.

@@ -15,8 +15,8 @@
   "prConcurrentLimit": 1,
   "packageRules": [
     {
-      "description": "The host Mise version in runner.yml is a runner pin that the pinned release's agent image asserts; only `mise run rollout -- release` changes it.",
-      "matchFileNames": [".github/workflows/runner.yml"],
+      "description": "The host Mise versions in runner.yml and credential-runner.yml are runner pins that each pinned release's agent image asserts; they change only with a verified release, never on their own.",
+      "matchFileNames": [".github/workflows/runner.yml", ".github/workflows/credential-runner.yml"],
       "matchDepTypes": ["uses-with"],
       "enabled": false
     },

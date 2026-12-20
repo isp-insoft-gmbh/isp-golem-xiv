@@ -116,17 +116,29 @@ export def image-paths [workflow: string] {
   $workflow | parse --regex '(?m)^    paths: \[(?<paths>[^\]]+)\]$' | get paths | each {|paths| $paths | split row ", " } | flatten
 }
 
+# The Mise `version` inputs of the mise-action steps of a workflow that hands its installed Mise
+# to a pinned runner, as runner.yml and credential-runner.yml do with `--prepare "$(command -v
+# mise)"`: the runner's embedded image asserts that exact Mise. Null for any other workflow.
+export def host-mise [workflow: string] {
+  if not ($workflow | str contains '"$(command -v mise)"') { return null }
+  let jobs = $workflow | from yaml | default {} | get -o jobs | default {}
+  $jobs | values | each {|job| $job.steps? | default [] } | flatten
+    | where {|step| ($step.uses? | default "") starts-with "jdx/mise-action@" }
+    | each {|step| $step.with?.version? | default "" | into string }
+}
+
 # Why an ops change may not carry this change of `path`. Runner binary pins, and the host Mise
-# version the pinned runner's agent image asserts, change only through `rollout release`, which
-# verifies the release first. Push paths of agent-image.yml other than IMAGE_PATHS would leave
-# this tool waiting for the wrong image runs and fail its own test on the mirror.
+# version a pinned runner's agent image asserts, change only with a verified release: through
+# `rollout release` for runner.yml, by hand for credential-runner.yml. Push paths of
+# agent-image.yml other than IMAGE_PATHS would leave this tool waiting for the wrong image runs
+# and fail its own test on the mirror.
 export def pin-changes [path: string, before: string, after: string] {
   let binary = {|text| $text | lines | where {|line| $line =~ '^\s*RUNNER_(RELEASE_URL|RELEASE|SHA256):' } | each {|line| $line | str trim } }
-  let mise = if $path == $RUNNER_WORKFLOW { (runner-pins $before).mise != (runner-pins $after).mise } else { false }
+  let mise = (host-mise $before) != (host-mise $after)
   let triggers = $path == ".github/workflows/agent-image.yml" and (image-paths $after) != $IMAGE_PATHS
   [
     [((do $binary $before) != (do $binary $after)) $"($path) changes a runner binary pin; pinning a runner is the job of `mise run rollout -- release`"]
-    [$mise $"($path) changes the host Mise version the pinned runner's image asserts; that is the job of `mise run rollout -- release`"]
+    [$mise $"($path) changes the host Mise version its pinned runner's image asserts; that is a runner or credential runner pin change, outside ops-change"]
     [$triggers $"($path) changes its push paths away from IMAGE_PATHS in tools/rollout.nu; change both by hand, outside ops-change"]
   ] | where {|check| $check.0 } | each {|check| $check.1 }
 }
