@@ -343,7 +343,7 @@ A runner change reaches golems through `mise run rollout -- <step>`, one step at
    Only then does it change the `production` variable `CREDENTIAL_WORKFLOW_SHA` from the previous ops `trunk` commit to the merged one; any other current value refuses.
    GitHub has no compare-and-set for variables, so the value is read again right before and after the write.
 5. `mirror` commits live `runner.yml` to `ops/runner.yml` byte for byte, checked by equal Git blob IDs, while the other mirrored files must already be identical.
-   It swaps the digest, and the Mise pin if it changed, in `tools/repair-unbound-test.mjs` so historical workflows still reconstruct, and adds the integrity record under `evidence/`.
+   It adds the integrity record under `evidence/` in the same commit.
    It opens the pull request, waits for `ci` and stops for review.
 6. `merge-mirror` squash-merges through the gate, then requires `ci` and `deploy` passed on the merge commit and the deploy log to show `CREDENTIAL_WORKFLOW_SHA` equal to the merged ops commit and `Deployed isp-golem-xiv at` the merge commit.
    It waits for `/health` to report the merge commit and for `agent-image` on the ops commit to succeed with `golem image: built, cached` or a cache hit.
@@ -381,6 +381,7 @@ Ops `trunk` moving before the pin merges also refuses; that needs an owner decis
 
 Any other reviewed ops pull request, such as a Renovate action or Mise bump, reaches ops `trunk` only through `mise run rollout -- ops-change --pr <n>`, because ops `trunk` is the production `CREDENTIAL_WORKFLOW_SHA`.
 It refuses a change to `RUNNER_RELEASE_URL`, `RUNNER_RELEASE` or `RUNNER_SHA256` in any workflow, and to the host Mise version in `runner.yml`, which the pinned release's image asserts: those change only through `release`.
+It also refuses moving the push paths of `agent-image.yml` away from `IMAGE_PATHS` in `tools/rollout.nu`, which decides when it waits for the agent image; change both by hand.
 It records the pull request only while it is open into `trunk`, its head contains ops `trunk`, production pins ops `trunk` and the mirror in `ops/` equals live ops.
 A head behind `trunk` must be brought up to date first, which ends what Codex reviewed.
 It then merges exactly that head through the gate above, or adopts a merge by hand: one squash commit onto the recorded ops `trunk`, with the head's tree, that is still ops `trunk`.

@@ -14,7 +14,6 @@ const OWNER = "isp-insoft-gmbh"
 const HEALTH = "https://isp-golem-xiv.isp-insoft-gmbh.workers.dev/health"
 const RUNNER_WORKFLOW = ".github/workflows/runner.yml"
 const CREDENTIAL_WORKFLOW = ".github/workflows/credential-runner.yml"
-const REPAIR_TEST = "tools/repair-unbound-test.mjs"
 const AGENT = "isp-golem-xiv agent"
 const CODEX_BOT = "chatgpt-codex-connector"
 # The probe job ignores both inputs, which the workflow requires; these match earlier manual probes.
@@ -112,33 +111,23 @@ export def pin-runner [workflow: string, tag: string, sha256: string, mise: stri
   $pinned
 }
 
-# tools/repair-unbound-test.mjs reconstructs historical workflows from the live one, so it names
-# the current digest and Mise pin; swap them, each of which must occur exactly once.
-export def swap-repair-pins [text: string, old: record, new: record] {
-  mut swapped = $text
-  let pairs = [
-    [("          RUNNER_SHA256: " + $old.sha256 + "\\n'") ("          RUNNER_SHA256: " + $new.sha256 + "\\n'")]
-    [("const currentMiseLine = '          version: " + $old.mise + "\\n';") ("const currentMiseLine = '          version: " + $new.mise + "\\n';")]
-  ]
-  for pair in $pairs {
-    if $pair.0 == $pair.1 { continue }
-    if (($swapped | split row $pair.0 | length) - 1) != 1 {
-      error make {msg: $"($REPAIR_TEST) must contain exactly once: ($pair.0)"}
-    }
-    $swapped = $swapped | str replace $pair.0 $pair.1
-  }
-  $swapped
+# The push paths that start the agent-image workflow, from its one-line `paths: [...]`.
+export def image-paths [workflow: string] {
+  $workflow | parse --regex '(?m)^    paths: \[(?<paths>[^\]]+)\]$' | get paths | each {|paths| $paths | split row ", " } | flatten
 }
 
 # Why an ops change may not carry this change of `path`. Runner binary pins, and the host Mise
 # version the pinned runner's agent image asserts, change only through `rollout release`, which
-# verifies the release first.
+# verifies the release first. Push paths of agent-image.yml other than IMAGE_PATHS would leave
+# this tool waiting for the wrong image runs and fail its own test on the mirror.
 export def pin-changes [path: string, before: string, after: string] {
   let binary = {|text| $text | lines | where {|line| $line =~ '^\s*RUNNER_(RELEASE_URL|RELEASE|SHA256):' } | each {|line| $line | str trim } }
   let mise = if $path == $RUNNER_WORKFLOW { (runner-pins $before).mise != (runner-pins $after).mise } else { false }
+  let triggers = $path == ".github/workflows/agent-image.yml" and (image-paths $after) != $IMAGE_PATHS
   [
     [((do $binary $before) != (do $binary $after)) $"($path) changes a runner binary pin; pinning a runner is the job of `mise run rollout -- release`"]
     [$mise $"($path) changes the host Mise version the pinned runner's image asserts; that is the job of `mise run rollout -- release`"]
+    [$triggers $"($path) changes its push paths away from IMAGE_PATHS in tools/rollout.nu; change both by hand, outside ops-change"]
   ] | where {|check| $check.0 } | each {|check| $check.1 }
 }
 
@@ -898,10 +887,10 @@ def changed-mirror [state: record] { $MIRROR | where {|pair| $pair.ops in $state
 # The command that merges and checks the mirror of this state.
 def resume-step [state: record] { if $state.kind == "ops-change" { "ops-change" } else { "merge-mirror" } }
 
-# What the mirror commit changes: a rollout's runner pin, repair test and integrity record, or the
-# mirrored files an ops change touched.
+# What the mirror commit changes: a rollout's runner pin and integrity record, or the mirrored
+# files an ops change touched.
 def mirror-files [state: record] {
-  if $state.kind == "ops-change" { changed-mirror $state | get code | sort } else { [ops/runner.yml $REPAIR_TEST $state.evidence_name] | sort }
+  if $state.kind == "ops-change" { changed-mirror $state | get code | sort } else { [ops/runner.yml $state.evidence_name] | sort }
 }
 
 def verify-mirror-commit [state: record, base: string, commit: string] {
@@ -933,7 +922,6 @@ def mirror-commit [state: record, base: string] {
     error make {msg: "ops/runner.yml on trunk is not the pre-rollout live workflow"}
   }
   if (api-or-null $"repos/($CODE)/contents/($state.evidence_name)?ref=($base)") != null { error make {msg: $"($state.evidence_name) already exists on trunk"} }
-  let repair = swap-repair-pins (file $CODE $REPAIR_TEST $base).text $state.ops_previous {sha256: $state.sha256, mise: $state.mise}
   let blob = {|base64| (send POST $"repos/($CODE)/git/blobs" {content: $base64, encoding: base64}).sha }
   let runner = do $blob $live.base64
   if $runner != $live.sha { error make {msg: "GitHub stored different bytes for ops/runner.yml"} }
@@ -941,7 +929,6 @@ def mirror-commit [state: record, base: string] {
     base_tree: (api $"repos/($CODE)/git/commits/($base)").tree.sha
     tree: [
       {path: ops/runner.yml, mode: "100644", type: blob, sha: $runner}
-      {path: $REPAIR_TEST, mode: "100644", type: blob, sha: (do $blob ($repair | encode base64))}
       {path: $state.evidence_name, mode: "100644", type: blob, sha: (do $blob ($state.evidence | encode base64))}
     ]
   }

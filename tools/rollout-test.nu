@@ -2,12 +2,23 @@
 # Checks tools/rollout.nu: its pure checks directly, then the whole state machine against
 # tools/fixtures/rollout-mock.nu, which stands in for GitHub, production health and Node.
 use std/assert
-use rollout.nu [tag-number runner-pins pin-runner swap-repair-pins pin-changes IMAGE_PATHS codex-review review-gate adoption-failures merge-attribution log-lines probe-verdict deploy-verdict image-verdict next-step delete-branch]
+use rollout.nu [tag-number runner-pins pin-runner pin-changes image-paths IMAGE_PATHS codex-review review-gate adoption-failures merge-attribution log-lines probe-verdict deploy-verdict image-verdict next-step delete-branch]
 
 const CODE = "isp-insoft-gmbh/isp-golem-xiv"
 const OPS = "isp-insoft-gmbh/isp-golem-xiv-ops"
 
 def sha [name: string] { $name | hash sha256 | str substring 0..39 }
+
+# Edits derive from today's files, never from pinned literals, so the tests hold after a real
+# Renovate bump lands in ops/. `text` with every `from` replaced by `to`, which must change it.
+def replaced [text: string, from: string, to: string] {
+  let changed = $text | str replace --all $from $to
+  assert ($from != $to and $changed != $text) $"cannot replace ($from)"
+  $changed
+}
+
+# The `value` capture of the first match of `pattern`.
+def first-match [text: string, pattern: string] { $text | parse --regex $pattern | get 0.value }
 
 # Codex's summary comment. It reviews once when a pull request opens, so its security review can
 # name an older commit than the head.
@@ -36,14 +47,6 @@ def pure-checks [root: string] {
   assert error { pin-runner $workflow $next "short" $pins.mise }
   assert error { runner-pins ($workflow | str replace "RUNNER_SHA256" "RUNNER_DIGEST") }
   assert error { runner-pins $"($workflow)\n          version: 2026.1.1\n" }
-
-  let repair = open --raw ($root | path join tools repair-unbound-test.mjs) | decode utf-8
-  let swapped = swap-repair-pins $repair $pins {sha256: $digest, mise: $pins.mise}
-  assert ($swapped | str contains $"RUNNER_SHA256: ($digest)\\n'")
-  assert (not ($swapped | str contains $pins.sha256))
-  let mise_swapped = swap-repair-pins $repair $pins {sha256: $digest, mise: "2027.1.2"}
-  assert ($mise_swapped | str contains "const currentMiseLine = '          version: 2027.1.2\\n';")
-  assert error { swap-repair-pins $repair ($pins | merge {sha256: $digest}) {sha256: $pins.sha256, mise: $pins.mise} }
 
   let head = sha head
   assert (codex-review [(codex-comment $head completed)] $head).passed
@@ -131,17 +134,24 @@ def pure-checks [root: string] {
   assert equal (image-verdict $hit "") "cache hit"
   assert error { image-verdict ($hit | merge {conclusion: failure}) "" }
 
-  # An ops change may bump action digests, never a runner binary pin or the image's host Mise.
+  # An ops change may bump action digests, never a runner binary pin, the image's host Mise or the
+  # image's triggers.
   let runner_path = ".github/workflows/runner.yml"
-  assert equal (pin-changes $runner_path $workflow ($workflow | str replace "actions/cache/restore@55cc" "actions/cache/restore@66cc")) []
+  let cache = first-match $workflow 'actions/cache/restore@(?<value>[0-9a-f]{40})'
+  assert equal (pin-changes $runner_path $workflow (replaced $workflow $cache (sha other-cache))) []
   assert equal (pin-changes $runner_path $workflow $pinned | length) 1
-  assert equal (pin-changes $runner_path $workflow $bumped | length) 2
+  assert equal (pin-changes $runner_path $workflow (replaced $pinned $"version: ($pins.mise)" "version: 1999.1.1") | length) 2
   assert equal (pin-changes renovate.json "" "{}\n") []
   let credential = open --raw ($root | path join ops-staging credential-runner.yml) | decode utf-8
-  assert equal (pin-changes ".github/workflows/credential-runner.yml" $credential ($credential | str replace "RUNNER_RELEASE: v30" "RUNNER_RELEASE: v31") | length) 1
-  # Only pushes of these paths start agent-image, so only they get an image check.
-  let triggers = open --raw ($root | path join ops agent-image.yml) | decode utf-8 | parse --regex '(?m)^    paths: \[(?<paths>[^\]]+)\]$' | get 0.paths | split row ", "
-  assert equal $triggers $IMAGE_PATHS
+  let release = first-match $credential '(?m)^\s+(?<value>RUNNER_RELEASE: v\d+)$'
+  assert equal (pin-changes ".github/workflows/credential-runner.yml" $credential (replaced $credential $release "RUNNER_RELEASE: v0") | length) 1
+  # Only pushes of these paths start agent-image, so only they get an image check, and an ops
+  # change may not move them.
+  let image = open --raw ($root | path join ops agent-image.yml) | decode utf-8
+  let image_path = ".github/workflows/agent-image.yml"
+  assert equal (image-paths $image) $IMAGE_PATHS
+  assert equal (pin-changes $image_path $image $"($image)# bumped\n") []
+  assert equal (pin-changes $image_path $image (replaced $image ($IMAGE_PATHS | str join ", ") ($IMAGE_PATHS | append mise.toml | str join ", ")) | length) 1
 
   assert equal (next-step null) release
   assert equal (next-step {kind: ops-change, done: false}) ops-change
@@ -274,7 +284,6 @@ def initial-world [root: string] {
   let read = {|path| open --raw ($root | path join $path) | encode base64 }
   # The mocked ops repository pins a fixed earlier release (v37, whose tag the world below holds),
   # not whatever the checkout pins today, so the tests stay the same after every real rollout.
-  let real = runner-pins (open --raw ($root | path join ops runner.yml) | decode utf-8)
   let fixture_sha256 = 1..32 | each { "ef" } | str join
   let fixture = {|path|
     let text = open --raw ($root | path join $path) | decode utf-8
@@ -282,7 +291,6 @@ def initial-world [root: string] {
       "ops/runner.yml" => ($text
         | str replace --regex '(?m)^( {10}RUNNER_RELEASE_URL: https://github\.com/isp-insoft-gmbh/isp-golem-xiv/releases/download/)v\d+$' '${1}v37'
         | str replace --regex '(?m)^( {10}RUNNER_SHA256: )[0-9a-f]{64}$' ('${1}' + $fixture_sha256))
-      "tools/repair-unbound-test.mjs" => ($text | str replace --all $real.sha256 $fixture_sha256)
       _ => $text
     } | encode base64
   }
@@ -294,11 +302,10 @@ def initial-world [root: string] {
     [".github/actionlint.yaml" ops/actionlint.yaml]
     ["mise.toml" ops/mise.toml]
   ] | insert content {|pair| do $fixture $pair.code }
-  let repair = do $fixture tools/repair-unbound-test.mjs
   let credential = do $read ops-staging/credential-runner.yml
   let id = {|content| $content | hash sha256 | str substring 0..39 }
-  let blobs = $mirrored | get content | append [$repair $credential] | reduce --fold {} {|c, all| $all | merge {(do $id $c): $c} }
-  let code_files = $mirrored | reduce --fold {"tools/repair-unbound-test.mjs": (do $id $repair)} {|pair, all| $all | merge {($pair.code): (do $id $pair.content)} }
+  let blobs = $mirrored | get content | append [$credential] | reduce --fold {} {|c, all| $all | merge {(do $id $c): $c} }
+  let code_files = $mirrored | reduce --fold {} {|pair, all| $all | merge {($pair.code): (do $id $pair.content)} }
   let ops_files = $mirrored | reduce --fold {".github/workflows/credential-runner.yml": (do $id $credential)} {|pair, all| $all | merge {($pair.ops): (do $id $pair.content)} }
   let code = sha code-trunk
   let ops = sha ops-trunk
@@ -323,15 +330,14 @@ def initial-world [root: string] {
   }
 }
 
-# Runs the real repair test against the mirrored runner.yml and swapped repair test.
-def repair-test-passes [root: string, runner: string, repair: string] {
+# Runs this checkout's repair test against a mirrored ops/runner.yml.
+def repair-test-passes [root: string, runner: string] {
   let copy = $nu.temp-dir | path join $"isp-golem-xiv-rollout-repair-(random uuid)"
   mkdir ($copy | path join tools fixtures) ($copy | path join router src) ($copy | path join ops)
-  cp ($root | path join tools repair-unbound.mjs) ($copy | path join tools)
-  cp ($root | path join tools fixtures repair-reviewed-coordinator.js.gz) ($copy | path join tools fixtures)
+  cp ($root | path join tools repair-unbound.mjs) ($root | path join tools repair-unbound-test.mjs) ($copy | path join tools)
+  cp ($root | path join tools fixtures repair-reviewed-coordinator.js.gz) ($root | path join tools fixtures repair-runner-v3.yml) ($copy | path join tools fixtures)
   cp ($root | path join router src coordinator.js) ($copy | path join router src)
   $runner | save ($copy | path join ops runner.yml)
-  $repair | save ($copy | path join tools repair-unbound-test.mjs)
   let result = ^node ($copy | path join tools repair-unbound-test.mjs) | complete
   rm --recursive --force $copy
   if $result.exit_code != 0 { error make {msg: $"repair test failed on the mirrored files:\n($result.stderr)"} }
@@ -631,7 +637,7 @@ def state-machine [root: string] {
   assert equal (writes | last | select method body) {method: PATCH, body: {name: CREDENTIAL_WORKFLOW_SHA, value: $merged.ops_merge}}
   idempotent probe
 
-  # Mirror: one commit with the live workflow, the swapped repair test and the record.
+  # Mirror: one commit with the live workflow and the record, on which the repair test still passes.
   set-ref $OPS heads/trunk (sha someone-else)
   refuses "ops trunk moved" mirror
   set-ref $OPS heads/trunk $merged.ops_merge
@@ -641,9 +647,7 @@ def state-machine [root: string] {
   let runner = file-text $CODE $mirrored.mirror_head ops/runner.yml
   assert equal $runner (file-text $OPS $merged.ops_merge ".github/workflows/runner.yml")
   assert equal (file-text $CODE $mirrored.mirror_head $mirrored.evidence_name) $released.evidence
-  let repair = file-text $CODE $mirrored.mirror_head tools/repair-unbound-test.mjs
-  assert ($repair | str contains (world).release_sha256)
-  repair-test-passes $root $runner $repair
+  repair-test-passes $root $runner
   idempotent mirror
 
   # trunk moved during review: BEHIND refuses; the mirror step is reset and rebuilt on new trunk.
@@ -754,13 +758,14 @@ def state-machine [root: string] {
 # A reviewed ops pull request that pins no runner: `ops-change` merges it through the gate or adopts
 # a merge by hand, probes the merged ops commit and pins production, then mirrors the mirrored files
 # it changed, or reruns the trunk deploy when it changed none.
-def ops-change-flow [] {
+def ops-change-flow [root: string] {
   let state = $env.GOLEM_ROLLOUT_STATE
   let lock = $"($state).lock"
   let ops_start = ref-of $OPS heads/trunk
   let code_start = ref-of $CODE heads/trunk
   let workflow = file-text $OPS $ops_start ".github/workflows/runner.yml"
   let credential = file-text $OPS $ops_start ".github/workflows/credential-runner.yml"
+  let image = file-text $OPS $ops_start ".github/workflows/agent-image.yml"
   assert equal (production-pin) $ops_start
   refuses "ops-change --pr <n>" ops-change
 
@@ -768,9 +773,10 @@ def ops-change-flow [] {
   let start = snapshot
   let pins = runner-pins $workflow
   for change in [
-    [".github/workflows/runner.yml" ($workflow | str replace $pins.sha256 (1..32 | each { "aa" } | str join)) "changes a runner binary pin"]
-    [".github/workflows/runner.yml" ($workflow | str replace $"version: ($pins.mise)" "version: 2027.1.1") "changes the host Mise version"]
-    [".github/workflows/credential-runner.yml" ($credential | str replace "RUNNER_RELEASE: v30" "RUNNER_RELEASE: v31") "changes a runner binary pin"]
+    [".github/workflows/runner.yml" (replaced $workflow $pins.sha256 (1..32 | each { "aa" } | str join)) "changes a runner binary pin"]
+    [".github/workflows/runner.yml" (replaced $workflow $"version: ($pins.mise)" "version: 1999.1.1") "changes the host Mise version"]
+    [".github/workflows/credential-runner.yml" (replaced $credential (first-match $credential '(?m)^\s+(?<value>RUNNER_RELEASE: v\d+)$') "RUNNER_RELEASE: v0") "changes a runner binary pin"]
+    [".github/workflows/agent-image.yml" (replaced $image ($IMAGE_PATHS | str join ", ") ($IMAGE_PATHS | append mise.toml | str join ", ")) "changes its push paths away from IMAGE_PATHS"]
   ] {
     let pin = ops-pull renovate/pin {($change.0): $change.1}
     refuses $change.2 ops-change --pr $pin.number
@@ -876,8 +882,13 @@ def ops-change-flow [] {
   idempotent ops-change
 
   # A mirrored change merged by hand: adopted only exactly, then mirrored and deployed by trunk CI.
+  # It bumps the cache actions in runner.yml, whose mirror the repair test must still accept.
   let ops_now = ref-of $OPS heads/trunk
+  let runner_now = file-text $OPS $ops_now ".github/workflows/runner.yml"
+  let cache = first-match $runner_now 'actions/cache/restore@(?<value>[0-9a-f]{40} # \S+)'
+  let bumped = $"(sha bumped-cache) # vNext"
   let mirrored = ops-pull renovate/actions {
+    ".github/workflows/runner.yml": (replaced $runner_now $cache $bumped)
     ".github/workflows/ci.yml": $"(file-text $OPS $ops_now '.github/workflows/ci.yml')# bumped\n"
     ".github/workflows/agent-image.yml": $"(file-text $OPS $ops_now '.github/workflows/agent-image.yml')# bumped\n"
   }
@@ -911,9 +922,12 @@ def ops-change-flow [] {
   assert ($out | str contains $"merged outside the tool at ($opened.ops_merge); Codex gate not applied by this tool")
   assert ($out | str contains $"REVIEW POINT: mirror of ops #($mirrored.number)")
   assert ($out | str contains "Resume after review: mise run rollout -- ops-change")
-  for path in [ci.yml agent-image.yml] {
+  for path in [ci.yml agent-image.yml runner.yml] {
     assert equal (file-text $CODE $opened.mirror_head $"ops/($path)") (file-text $OPS $opened.ops_merge $".github/workflows/($path)")
   }
+  let runner_mirror = file-text $CODE $opened.mirror_head ops/runner.yml
+  assert (($runner_mirror | str contains $bumped) and not ($runner_mirror | str contains $cache))
+  repair-test-passes $root $runner_mirror
   assert equal (production-pin) $opened.ops_merge
   refuses "no Codex review summary" ops-change
   change-pull $CODE $opened.mirror_pr {|p| $p | merge {comments: [(codex-comment $opened.mirror_head completed)]} }
@@ -947,7 +961,7 @@ def main [] {
     } {
       initial-world $root | to json | save $env.GOLEM_ROLLOUT_WORLD
       state-machine $root
-      ops-change-flow
+      ops-change-flow $root
     }
     null
   } catch {|error| $error }

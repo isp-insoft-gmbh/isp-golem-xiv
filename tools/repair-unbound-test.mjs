@@ -7,57 +7,12 @@ const delivery = 'f37f6672-d908-4ffa-6488-c011eb2f94c7';
 const generation = '3bdb4eb1-d440-4262-80ef-387193452211';
 const input = {delivery, run: 41774622060, apply: false};
 const tagSHA = '7'.repeat(40), fileSHA = '8'.repeat(40), head = '9'.repeat(40);
-// Reconstruct historical bytes as the live pin advances; exact digests still gate both profiles.
-const currentWorkflow = await readFile(new URL('../ops/runner.yml', import.meta.url));
-// Later download, digest, Mise-pin and runner-label changes are reverted exactly; each match must occur once.
-const removeOnce = (text, fragment, count = 1) => {
-  assert.equal(text.split(fragment).length - 1, count, 'unexpected live workflow drift');
-  return text.replaceAll(fragment, '');
-};
-let historicalText = currentWorkflow.toString('utf8');
-const currentMiseLine = '          version: 2026.11.14\n';
-assert.equal(historicalText.split(currentMiseLine).length - 1, 1, 'unexpected live Mise pin drift');
-historicalText = historicalText.replace(currentMiseLine, '          version: 2026.10.21\n');
-const currentRunnerLabel = '    runs-on: blacksmith-2vcpu-ubuntu-2404\n';
-assert.equal(historicalText.split(currentRunnerLabel).length - 1, 1, 'unexpected live runner label drift');
-historicalText = historicalText.replace(currentRunnerLabel, '    runs-on: ubuntu-24.04\n');
-historicalText = removeOnce(historicalText, '          RUNNER_SHA256: f0e852df9bfbd08b13d739ff1bed9e23ecf44462387ad35e950d8dd340193bc5\n');
-historicalText = removeOnce(historicalText, [
-  '      - name: Name the agent image cache\n',
-  '        id: image\n',
-  '        if: steps.mise.outcome == \'success\'\n',
-  '        continue-on-error: true\n',
-  '        shell: bash\n',
-  '        run: \'"$RUNNER_TEMP/golem-runner-linux-x86_64" --image-key "$(command -v mise)"\'\n',
-  '      - name: Restore the agent image an earlier run built\n',
-  '        id: image-cache\n',
-  '        if: steps.image.outcome == \'success\'\n',
-  '        continue-on-error: true\n',
-  '        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0\n',
-  '        with:\n',
-  '          key: ${{ steps.image.outputs.key }}\n',
-  '          path: ${{ runner.temp }}/golem-agent-image.tar\n',
-].join(''));
-historicalText = removeOnce(historicalText, ' "$RUNNER_TEMP/golem-agent-image.tar"');
-historicalText = removeOnce(historicalText, [
-  '      # Saved before any step holds a seat or runs an agent, so no agent can write an image a later run loads.\n',
-  '      - name: Keep a newly built agent image for later runs\n',
-  '        if: steps.prepare.outcome == \'success\' && steps.image.outcome == \'success\' && steps.image-cache.outputs.cache-hit != \'true\'\n',
-  '        continue-on-error: true\n',
-  '        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0\n',
-  '        with:\n',
-  '          key: ${{ steps.image.outputs.key }}\n',
-  '          path: ${{ runner.temp }}/golem-agent-image.tar\n',
-].join(''));
-historicalText = removeOnce(historicalText, '          printf \'%s  golem-runner-linux-x86_64\\n\' "$RUNNER_SHA256" | sha256sum --check --strict -\n');
-historicalText = removeOnce(historicalText, '        timeout-minutes: 10\n');
-historicalText = removeOnce(historicalText, '          # Idempotent GETs only: 408/429/5xx/timeouts retry within a bounded window; checksum still gates.\n');
-historicalText = removeOnce(historicalText, '            --retry 4 --retry-delay 5 --retry-max-time 180 --connect-timeout 20 --max-time 60 \\\n', 2);
-const workflowV3 = Buffer.from(historicalText.replace(
-  /(RUNNER_RELEASE_URL: https:\/\/github\.com\/isp-insoft-gmbh\/isp-golem-xiv\/releases\/download\/)v[0-9]+(?=\n)/,
-  '$1v3',
-));
+// The exact reviewed v3 workflow bytes, kept as a fixture rather than rebuilt from the live
+// ops/runner.yml: ops workflow changes, such as action digest bumps, must not break this proof.
+const workflowV3 = await readFile(new URL('./fixtures/repair-runner-v3.yml', import.meta.url));
 assert.equal(digest(workflowV3), 'b6dde8ad547a36bf97ffb97e55fc6bd72a2380fbbf10ab01ef461c3e3d8a95ea');
+// The live workflow downloads a later release, which a repair must never treat as reviewed.
+const currentWorkflow = await readFile(new URL('../ops/runner.yml', import.meta.url));
 const workflow = Buffer.from(workflowV3.toString('utf8').replace(
   'RUNNER_RELEASE_URL: https://github.com/isp-insoft-gmbh/isp-golem-xiv/releases/download/v3\n',
   'RUNNER_RELEASE_URL: https://github.com/isp-insoft-gmbh/isp-golem-xiv/releases/download/v2\n',
@@ -186,6 +141,10 @@ function mock(mode = '', makeSnapshot = snapshot) {
   return {io, s, writes, evidence, get healthReads() { return healthReads; }};
 }
 
+for (const makeSnapshot of [snapshot, snapshotV3]) {
+  const s = makeSnapshot(); s.workflow = currentWorkflow;
+  assert.throws(() => verify(s, input), /unreviewed workflow/);
+}
 {
   const s = snapshot(); s.log = s.log.replaceAll('\t2026-', '\t\uFEFF2026-');
   assert.doesNotThrow(() => verify(s, input));
