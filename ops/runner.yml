@@ -32,8 +32,8 @@ jobs:
       - name: Download pinned public runner
         timeout-minutes: 10
         env:
-          RUNNER_RELEASE_URL: https://github.com/isp-insoft-gmbh/isp-golem-xiv/releases/download/v37
-          RUNNER_SHA256: 84a26e2ef1f8d27e25bbb2c587d890845fd68fc85d53fee7ac484be72afed2b9
+          RUNNER_RELEASE_URL: https://github.com/isp-insoft-gmbh/isp-golem-xiv/releases/download/v38
+          RUNNER_SHA256: f0e852df9bfbd08b13d739ff1bed9e23ecf44462387ad35e950d8dd340193bc5
         shell: bash
         run: |
           set -euo pipefail
