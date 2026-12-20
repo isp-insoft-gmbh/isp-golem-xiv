@@ -1,0 +1,33 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": [
+    "Renovate proposes only GitHub Actions and Mise pins, grouped in one pull request early on the first of each month, and never merges it.",
+    "Ops trunk is the production credential workflow pin, so every merge goes through `mise run rollout -- ops-change` in isp-insoft-gmbh/isp-golem-xiv."
+  ],
+  "extends": ["config:recommended"],
+  "enabledManagers": ["github-actions", "mise"],
+  "dependencyDashboard": {"enabled": false},
+  "automerge": false,
+  "timezone": "Europe/Berlin",
+  "schedule": ["* 0-5 1 * *"],
+  "minimumReleaseAge": "7 days",
+  "separateMajorMinor": false,
+  "prConcurrentLimit": 1,
+  "packageRules": [
+    {
+      "description": "The host Mise version in runner.yml is a runner pin that the pinned release's agent image asserts; only `mise run rollout -- release` changes it.",
+      "matchFileNames": [".github/workflows/runner.yml"],
+      "matchDepTypes": ["uses-with"],
+      "enabled": false
+    },
+    {
+      "matchManagers": ["github-actions", "mise"],
+      "groupName": "ops pins",
+      "groupSlug": "ops-pins",
+      "prBodyNotes": [
+        "Merge only with `mise run rollout -- ops-change --pr <this pull request>` in isp-insoft-gmbh/isp-golem-xiv: it merges this exact head after a clean Codex review, or adopts a squash merge by hand, then probes the merged commit, rotates production `CREDENTIAL_WORKFLOW_SHA` and redeploys the router.",
+        "A merge that skips it moves ops trunk away from the production pin and leaves credential runs unavailable until a reviewed pin update."
+      ]
+    }
+  ]
+}

@@ -2,7 +2,7 @@
 # Checks tools/rollout.nu: its pure checks directly, then the whole state machine against
 # tools/fixtures/rollout-mock.nu, which stands in for GitHub, production health and Node.
 use std/assert
-use rollout.nu [tag-number runner-pins pin-runner swap-repair-pins codex-review review-gate adoption-failures merge-attribution log-lines probe-verdict deploy-verdict image-verdict next-step delete-branch]
+use rollout.nu [tag-number runner-pins pin-runner swap-repair-pins pin-changes IMAGE_PATHS codex-review review-gate adoption-failures merge-attribution log-lines probe-verdict deploy-verdict image-verdict next-step delete-branch]
 
 const CODE = "isp-insoft-gmbh/isp-golem-xiv"
 const OPS = "isp-insoft-gmbh/isp-golem-xiv-ops"
@@ -131,7 +131,20 @@ def pure-checks [root: string] {
   assert equal (image-verdict $hit "") "cache hit"
   assert error { image-verdict ($hit | merge {conclusion: failure}) "" }
 
+  # An ops change may bump action digests, never a runner binary pin or the image's host Mise.
+  let runner_path = ".github/workflows/runner.yml"
+  assert equal (pin-changes $runner_path $workflow ($workflow | str replace "actions/cache/restore@55cc" "actions/cache/restore@66cc")) []
+  assert equal (pin-changes $runner_path $workflow $pinned | length) 1
+  assert equal (pin-changes $runner_path $workflow $bumped | length) 2
+  assert equal (pin-changes renovate.json "" "{}\n") []
+  let credential = open --raw ($root | path join ops-staging credential-runner.yml) | decode utf-8
+  assert equal (pin-changes ".github/workflows/credential-runner.yml" $credential ($credential | str replace "RUNNER_RELEASE: v30" "RUNNER_RELEASE: v31") | length) 1
+  # Only pushes of these paths start agent-image, so only they get an image check.
+  let triggers = open --raw ($root | path join ops agent-image.yml) | decode utf-8 | parse --regex '(?m)^    paths: \[(?<paths>[^\]]+)\]$' | get 0.paths | split row ", "
+  assert equal $triggers $IMAGE_PATHS
+
   assert equal (next-step null) release
+  assert equal (next-step {kind: ops-change, done: false}) ops-change
   print "rollout: pure checks passed"
 }
 
@@ -211,6 +224,14 @@ def change-commit-parents [repo: string, commit: string, parents: list] {
 def hand-merge [repo: string, number: int, head: string] {
   hand PUT $"repos/($repo)/pulls/($number)/merge" {merge_method: squash, sha: $head} | ignore
 }
+# A pull request into ops trunk from a new branch whose one commit sets `changes` (path: content).
+def ops-pull [branch: string, changes: record] {
+  let head = new-commit $OPS (ref-of $OPS heads/trunk)
+  for change in ($changes | transpose path content) { change-commit-file $OPS $head $change.path $change.content }
+  set-ref $OPS $"heads/($branch)" $head
+  {number: (hand POST $"repos/($OPS)/pulls" {head: $branch, base: trunk}).number, head: $head}
+}
+def production-pin [] { repo-of (world) $CODE | get variables.CREDENTIAL_WORKFLOW_SHA }
 
 # A rerun of the deploy workflow: same run ID, new conclusion and log.
 def rerun-deploy [commit: string, conclusion: string, stale: string, pin: string] {
@@ -730,6 +751,182 @@ def state-machine [root: string] {
   print "rollout: mocked state machine passed"
 }
 
+# A reviewed ops pull request that pins no runner: `ops-change` merges it through the gate or adopts
+# a merge by hand, probes the merged ops commit and pins production, then mirrors the mirrored files
+# it changed, or reruns the trunk deploy when it changed none.
+def ops-change-flow [] {
+  let state = $env.GOLEM_ROLLOUT_STATE
+  let lock = $"($state).lock"
+  let ops_start = ref-of $OPS heads/trunk
+  let code_start = ref-of $CODE heads/trunk
+  let workflow = file-text $OPS $ops_start ".github/workflows/runner.yml"
+  let credential = file-text $OPS $ops_start ".github/workflows/credential-runner.yml"
+  assert equal (production-pin) $ops_start
+  refuses "ops-change --pr <n>" ops-change
+
+  # Runner pins, and the host Mise the pinned image asserts, are the job of `rollout release`.
+  let start = snapshot
+  let pins = runner-pins $workflow
+  for change in [
+    [".github/workflows/runner.yml" ($workflow | str replace $pins.sha256 (1..32 | each { "aa" } | str join)) "changes a runner binary pin"]
+    [".github/workflows/runner.yml" ($workflow | str replace $"version: ($pins.mise)" "version: 2027.1.1") "changes the host Mise version"]
+    [".github/workflows/credential-runner.yml" ($credential | str replace "RUNNER_RELEASE: v30" "RUNNER_RELEASE: v31") "changes a runner binary pin"]
+  ] {
+    let pin = ops-pull renovate/pin {($change.0): $change.1}
+    refuses $change.2 ops-change --pr $pin.number
+    assert (not ($state | path exists)) "a refused start recorded state"
+    restore $start
+  }
+
+  # Nothing mirrored: renovate.json added and the credential workflow changed.
+  let change = ops-pull renovate/configure {"renovate.json": "{}\n", ".github/workflows/credential-runner.yml": $"($credential)# bumped\n"}
+  # A runner rollout in progress, a drifted production pin and a head behind ops trunk refuse.
+  {version: 1, tag: v39, summary: "Next"} | to json | save --force $state
+  refuses "the rollout of v39 is in progress" ops-change --pr $change.number
+  rm $state
+  set-variable (sha someone-else)
+  refuses "not ops trunk" ops-change --pr $change.number
+  set-variable $ops_start
+  let current = snapshot
+  set-variable (move-trunk $OPS)
+  refuses "bring the branch up to date with trunk first" ops-change --pr $change.number
+  restore $current
+  assert (not ($state | path exists)) "a refused start recorded state"
+
+  # The first run records the change; without a Codex review the gate refuses, and runner steps wait.
+  refuses "no Codex review summary" ops-change --pr $change.number
+  let recorded = state
+  assert equal [$recorded.kind $recorded.ops_base $recorded.ops_head $recorded.ops_files] [ops-change $ops_start $change.head [".github/workflows/credential-runner.yml" renovate.json]]
+  refuses $"the ops change of #($change.number) is in progress" release "Next"
+  refuses $"the ops change of #($change.number) is in progress" pin-ops
+  refuses $"the ops change of #($change.number) is in progress" ops-change --pr ($change.number + 1)
+  assert ((succeeds status) | str contains "next: mise run rollout -- ops-change")
+  {pid: 999999999, host: elsewhere, command: probe} | to json --raw | save $lock
+  refuses "another rollout step holds" ops-change
+  rm $lock
+
+  # Drift before the merge refuses.
+  change-pull $OPS $change.number {|p| $p | merge {comments: [(codex-comment $change.head completed)]} }
+  set-ref $OPS heads/trunk (sha someone-else)
+  refuses "ops trunk moved" ops-change
+  set-ref $OPS heads/trunk $ops_start
+  set-variable (sha someone-else)
+  refuses "production CREDENTIAL_WORKFLOW_SHA is" ops-change
+  set-variable $ops_start
+  set-ref $OPS heads/renovate/configure (sha pushed-later)
+  refuses $"recorded ($change.head) into trunk" ops-change
+  set-ref $OPS heads/renovate/configure $change.head
+
+  # The gate passes and the tool merges; a failed probe leaves production as it was.
+  set-faults [probe-fails]
+  let failed = rollout ops-change
+  set-faults []
+  assert ($failed.exit_code != 0)
+  assert ($failed.stderr | str contains "identity probe refused; production pin unchanged")
+  lock-free
+  let merged = state
+  assert equal [$merged.ops_review $merged.ops_merge_request (production-pin) (ref-of $OPS heads/trunk)] ["Codex review" done $ops_start $merged.ops_merge]
+  assert equal (writes | where method == PUT and path == $"repos/($OPS)/pulls/($change.number)/merge" | get body) [{merge_method: squash, sha: $change.head}]
+  refuses "mise run rollout -- ops-change --fresh" ops-change
+
+  # GitHub reruns a run only within 30 days.
+  let probed = snapshot
+  change-world {|w|
+    let repo = repo-of $w $CODE
+    let runs = $repo.runs | each {|r| if $r.workflow == "deploy.yml" and $r.head_sha == $code_start { $r | merge {created_at: "2026-01-01T00:00:00Z"} } else { $r } }
+    with-repo $w $CODE ($repo | merge {runs: $runs})
+  }
+  let old = rollout ops-change --fresh
+  assert ($old.exit_code != 0)
+  assert ($old.stderr | str contains "GitHub reruns a run only within 30 days")
+  assert equal [(state).production_pinned (state).deploy_run (writes | where path =~ '/rerun$' | length)] [true null 0]
+  restore $probed
+
+  # The rerun deploy reads a stale pin: refused, and resuming refuses again without a second rerun.
+  set-faults [deploy-stale-pin]
+  let stale = rollout ops-change --fresh
+  assert ($stale.exit_code != 0)
+  assert ($stale.stderr | str contains "deploy used CREDENTIAL_WORKFLOW_SHA")
+  let rerun = state
+  assert equal [$rerun.production_pinned (production-pin) $rerun.deploy_trunk $rerun.deploy_attempt] [true $merged.ops_merge $code_start 2]
+  assert equal (writes | where path =~ '/rerun$' | length) 1
+  refuses "deploy used CREDENTIAL_WORKFLOW_SHA" ops-change
+  set-faults []
+
+  # Trunk moved past the rerun: the deploy of the current trunk is checked with --trunk.
+  let rerun_done = snapshot
+  let later = move-trunk $CODE
+  refuses $"mise run rollout -- ops-change --trunk ($later)" ops-change
+  refuses "is not the current trunk" ops-change --trunk $code_start
+  succeeds ops-change --trunk $later | ignore
+  assert equal [(state).done (state).deploy_trunk] [true $later]
+  restore $rerun_done
+
+  # After another rerun by hand, the latest attempt carries the pin.
+  let run = (state).deploy_run
+  hand POST $"repos/($CODE)/actions/runs/($run)/rerun" {} | ignore
+  let out = succeeds ops-change
+  assert ($out | str contains $"ops change #($change.number) complete")
+  assert ($out | str contains "nothing mirrored changed")
+  assert ($out | str contains "agent image: not rebuilt")
+  let done = state
+  assert equal [$done.done $done.deploy_run $done.deploy_attempt $done.mirror_pr] [true $run 3 null]
+  assert equal (writes | where path =~ '/rerun$' | length) 2 "the tool's rerun and the one by hand"
+  lock-free
+  idempotent ops-change
+
+  # A mirrored change merged by hand: adopted only exactly, then mirrored and deployed by trunk CI.
+  let ops_now = ref-of $OPS heads/trunk
+  let mirrored = ops-pull renovate/actions {
+    ".github/workflows/ci.yml": $"(file-text $OPS $ops_now '.github/workflows/ci.yml')# bumped\n"
+    ".github/workflows/agent-image.yml": $"(file-text $OPS $ops_now '.github/workflows/agent-image.yml')# bumped\n"
+  }
+  refuses "no Codex review summary" ops-change --pr $mirrored.number
+  assert equal (ls ($state | path dirname) | where name =~ $"ops-change-($change.number)-done" | length) 1
+  let unmerged = snapshot
+  let pushed = new-commit $OPS $mirrored.head
+  set-ref $OPS heads/renovate/actions $pushed
+  hand-merge $OPS $mirrored.number $pushed
+  refuses-unchanged $"head at merge was ($pushed)" ops-change
+  restore $unmerged
+  hand-merge $OPS $mirrored.number $mirrored.head
+  change-commit-file $OPS (ref-of $OPS heads/trunk) ".github/workflows/ci.yml" "other bytes\n"
+  refuses-unchanged "tree at the merge is" ops-change
+  restore $unmerged
+  hand-merge $OPS $mirrored.number $mirrored.head
+  move-trunk $OPS | ignore
+  refuses-unchanged "not adopting: ops trunk is" ops-change
+  restore $unmerged
+  let moved = move-trunk $OPS
+  hand-merge $OPS $mirrored.number $mirrored.head
+  refuses-unchanged $"sits on ($moved), not ops trunk ($ops_now)" ops-change
+  restore $unmerged
+  hand-merge $OPS $mirrored.number $mirrored.head
+  change-commit-parents $OPS (ref-of $OPS heads/trunk) [$ops_now $mirrored.head]
+  refuses-unchanged "is not a squash merge: it has 2 parents" ops-change
+  restore $unmerged
+  hand-merge $OPS $mirrored.number $mirrored.head
+  let out = succeeds ops-change
+  let opened = state
+  assert ($out | str contains $"merged outside the tool at ($opened.ops_merge); Codex gate not applied by this tool")
+  assert ($out | str contains $"REVIEW POINT: mirror of ops #($mirrored.number)")
+  assert ($out | str contains "Resume after review: mise run rollout -- ops-change")
+  for path in [ci.yml agent-image.yml] {
+    assert equal (file-text $CODE $opened.mirror_head $"ops/($path)") (file-text $OPS $opened.ops_merge $".github/workflows/($path)")
+  }
+  assert equal (production-pin) $opened.ops_merge
+  refuses "no Codex review summary" ops-change
+  change-pull $CODE $opened.mirror_pr {|p| $p | merge {comments: [(codex-comment $opened.mirror_head completed)]} }
+  let out = succeeds ops-change
+  assert ($out | str contains "agent image: built, cached")
+  let finished = state
+  assert equal [$finished.done $finished.mirror_review $finished.deploy_trunk $finished.deploy_attempt] [true "Codex review" $finished.mirror_merge 1]
+  assert equal (writes | where path =~ '/rerun$' | length) 2 "the mirror merge deploys without a rerun"
+  idempotent ops-change
+  succeeds reset | ignore
+  print "rollout: mocked ops change passed"
+}
+
 def main [] {
   let root = $env.FILE_PWD | path dirname
   pure-checks $root
@@ -750,6 +947,7 @@ def main [] {
     } {
       initial-world $root | to json | save $env.GOLEM_ROLLOUT_WORLD
       state-machine $root
+      ops-change-flow
     }
     null
   } catch {|error| $error }

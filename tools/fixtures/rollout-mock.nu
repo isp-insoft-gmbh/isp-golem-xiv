@@ -36,6 +36,7 @@ def run-record [world: record, fields: record] {
   let jobs = $fields.jobs | enumerate | each {|j| $j.item | insert id ($id + $j.index + 1) }
   let run = {
     id: $id, status: completed, conclusion: success, run_attempt: 1, display_title: $fields.workflow
+    created_at: (date now | date to-timezone UTC | format date "%Y-%m-%dT%H:%M:%SZ")
     path: $".github/workflows/($fields.workflow)", event: push
   } | merge ($fields | reject jobs logs) | insert jobs $jobs
   let logs = $fields.logs | enumerate | reduce --fold {} {|l, acc| $acc | merge {($"($id + $l.index + 1)"): $l.item} }
@@ -49,23 +50,38 @@ def add-run [world: record, name: string, fields: record] {
   with-repo $made.world $name $repo
 }
 
+# The deploy workflow's jobs and logs for `sha`. Its deploy job reads the production pin when it
+# runs and skips a revision that is no longer trunk, as on a rerun after trunk moved.
+def deploy-fields [world: record, sha: string] {
+  let variable = lookup (repo $world $CODE).variables CREDENTIAL_WORKFLOW_SHA
+  let superseded = (fault $world deploy-superseded) or (lookup (repo $world $CODE).refs heads/trunk) != $sha
+  let deployed = if $superseded { "Skip superseded trunk revision" } else { $"Deployed isp-golem-xiv at ($sha)" }
+  let pin = if (fault $world deploy-stale-pin) { "0" | fill --character 0 --width 40 } else { $variable }
+  let log = [
+    "2026-12-20T10:00:00.0000000Z ##[group]Run current=$(git ls-remote origin refs/heads/trunk | cut -f1)"
+    '2026-12-20T10:00:00.0000000Z   echo "Skip superseded trunk revision"'
+    "2026-12-20T10:00:00.0000000Z env:"
+    "2026-12-20T10:00:00.0000000Z   CLOUDFLARE_API_TOKEN: ***"
+    $"2026-12-20T10:00:00.0000000Z   CREDENTIAL_WORKFLOW_SHA: ($pin)"
+    $"2026-12-20T10:00:01.0000000Z ($deployed)"
+  ] | str join "\n"
+  {
+    workflow: deploy.yml, head_sha: $sha, head_branch: trunk, logs: ["validated" $log]
+    jobs: [{name: validate, conclusion: success, steps: []} {name: deploy, conclusion: success, steps: []}]
+  }
+}
+
+# A deploy that ran for the current trunk updates /health.
+def deployed [world: record, sha: string] {
+  let current = (lookup (repo $world $CODE).refs heads/trunk) == $sha
+  if (fault $world health-stale) or not $current { $world } else { $world | merge {health: $sha} }
+}
+
 # A trunk move starts the push workflows of that repository.
 def trunk-moved [world: record, name: string, sha: string] {
   if $name == $CODE {
-    let variable = lookup (repo $world $CODE).variables CREDENTIAL_WORKFLOW_SHA
-    let deployed = if (fault $world deploy-superseded) { "Skip superseded trunk revision" } else { $"Deployed isp-golem-xiv at ($sha)" }
-    let pin = if (fault $world deploy-stale-pin) { "0" | fill --character 0 --width 40 } else { $variable }
-    let log = [
-      "2026-12-20T10:00:00.0000000Z ##[group]Run current=$(git ls-remote origin refs/heads/trunk | cut -f1)"
-      '2026-12-20T10:00:00.0000000Z   echo "Skip superseded trunk revision"'
-      "2026-12-20T10:00:00.0000000Z env:"
-      "2026-12-20T10:00:00.0000000Z   CLOUDFLARE_API_TOKEN: ***"
-      $"2026-12-20T10:00:00.0000000Z   CREDENTIAL_WORKFLOW_SHA: ($pin)"
-      $"2026-12-20T10:00:01.0000000Z ($deployed)"
-    ] | str join "\n"
     let world = add-run $world $CODE {workflow: ci.yml, head_sha: $sha, head_branch: trunk, jobs: [{name: ci, conclusion: success, steps: []}]}
-    let world = add-run $world $CODE {workflow: deploy.yml, head_sha: $sha, head_branch: trunk, jobs: [{name: validate, conclusion: success, steps: []} {name: deploy, conclusion: success, steps: []}], logs: ["validated" $log]}
-    if (fault $world health-stale) { $world } else { $world | merge {health: $sha} }
+    deployed (add-run $world $CODE (deploy-fields $world $sha)) $sha
   } else {
     let hit = fault $world image-cache-hit
     let steps = [
@@ -172,7 +188,8 @@ def handle-repo [world: record, name: string, method: string, rest: string, quer
   if (do $match '^git/commits/(?<sha>[0-9a-f]+)$') != null {
     let sha = (do $match '^git/commits/(?<sha>[0-9a-f]+)$').sha
     let commit = lookup $repo.commits $sha
-    let tree = $"tree-($sha)" | hash sha256 | str substring 0..39
+    # Git tree IDs are content hashes: commits with the same files share their tree.
+    let tree = $commit.files | transpose path blob | sort-by path | to json --raw | hash sha256 | str substring 0..39
     let world = $world | merge {trees: ($world.trees | merge {($tree): $commit.files})}
     return (ok $world {sha: $sha, tree: {sha: $tree}, parents: ($commit.parents | each {|p| {sha: $p} })})
   }
@@ -256,6 +273,17 @@ def handle-repo [world: record, name: string, method: string, rest: string, quer
     let runs = $repo.runs | where workflow == $workflow
       | where {|r| ($query.head_sha? == null or $r.head_sha == $query.head_sha) and ($query.branch? == null or $r.head_branch == $query.branch) and ($query.event? == null or $r.event == $query.event) }
     return (ok $world {workflow_runs: ($runs | reject jobs)})
+  }
+  if (do $match '^actions/runs/(?<id>\d+)/rerun$') != null and $method == POST {
+    let id = (do $match '^actions/runs/(?<id>\d+)/rerun$').id | into int
+    let old = $repo.runs | where id == $id | get 0
+    if $old.workflow != deploy.yml { return (fail $world "mock reruns only deploy runs") }
+    # The next attempt of the same run, with new jobs that read the production pin anew.
+    let made = run-record $world (deploy-fields $world $old.head_sha)
+    let rerun = $old | merge {run_attempt: ($old.run_attempt + 1), status: completed, conclusion: success, jobs: $made.run.jobs}
+    let repo = repo $made.world $name
+    let runs = $repo.runs | each {|r| if $r.id == $id { $rerun } else { $r } }
+    return (ok (deployed (with-repo $made.world $name ($repo | merge {runs: $runs, logs: ($repo.logs | merge $made.logs)})) $old.head_sha) null)
   }
   if (do $match '^actions/runs/(?<id>\d+)/jobs$') != null {
     let id = (do $match '^actions/runs/(?<id>\d+)/jobs$').id | into int
